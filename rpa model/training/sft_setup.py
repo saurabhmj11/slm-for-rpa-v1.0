@@ -462,8 +462,11 @@ RENDER_EXTRA = ("long_train.jsonl", "business2_train.jsonl", "targeted_train.jso
 # when a detail only the user knows is missing) and the long business processes, then the clarify / targeted / fix
 # files. TOPUP_REPLAY of the tokens replay all the other files in the full mix's proportions, so nothing learned is
 # forgotten. Shares of files that are missing go to the others in proportion.
-TOPUP_SHARES = {"beginner_train.jsonl": 0.35, "long_train.jsonl": 0.20, "business2_train.jsonl": 0.20,
-                "clarify_train.jsonl": 0.06, "targeted_train.jsonl": 0.04, "fix_train.jsonl": 0.03,
+# decomposition_train / wording_train (the long multi-app processes and the messy wording, both newer than most
+# models) have their own shares: in the replay alone they got 0.02-0.03 views (97% of their rows unseen).
+TOPUP_SHARES = {"beginner_train.jsonl": 0.30, "long_train.jsonl": 0.18, "business2_train.jsonl": 0.15,
+                "decomposition_train.jsonl": 0.08, "wording_train.jsonl": 0.06,
+                "clarify_train.jsonl": 0.05, "targeted_train.jsonl": 0.03, "fix_train.jsonl": 0.03,
                 "feedback_train.jsonl": 0.02}
 TOPUP_REPLAY = 0.10
 # A refine (notebook MODE "refine", NVIDIA GPU) continues the finished Colab model (v5: 12000 steps) for REFINE_STEPS
@@ -472,9 +475,12 @@ TOPUP_REPLAY = 0.10
 # (beginner wording, the long business processes, clarify / targeted / fix, the user's own feedback). REFINE_REPLAY of
 # the tokens replay every other file in the full mix's proportions so nothing learned is forgotten (the shares of
 # missing files go to the others in proportion, so with no feedback the replay is about 18.6%).
-REFINE_SHARES = {"v5_train.jsonl": 0.14, "session_train.jsonl": 0.08, "beginner_train.jsonl": 0.20,
-                 "long_train.jsonl": 0.13, "business2_train.jsonl": 0.08, "clarify_train.jsonl": 0.05,
-                 "targeted_train.jsonl": 0.06, "fix_train.jsonl": 0.05, "feedback_train.jsonl": 0.03}
+# decomposition_train / wording_train get their own shares too: in the replay alone a 1500-step refine showed them
+# 0.25-0.33 views (67-75% of their rows never seen); with 0.09 / 0.07 they get about 2 views each.
+REFINE_SHARES = {"v5_train.jsonl": 0.14, "session_train.jsonl": 0.08, "decomposition_train.jsonl": 0.09,
+                 "wording_train.jsonl": 0.07, "beginner_train.jsonl": 0.14, "long_train.jsonl": 0.10,
+                 "business2_train.jsonl": 0.06, "clarify_train.jsonl": 0.04, "targeted_train.jsonl": 0.04,
+                 "fix_train.jsonl": 0.03, "feedback_train.jsonl": 0.03}
 REFINE_REPLAY = 0.18
 
 

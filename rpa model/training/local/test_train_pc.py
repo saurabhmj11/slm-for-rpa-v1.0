@@ -73,8 +73,8 @@ def test_topup_mixture_is_beginner_and_business_first():
     total = sum(tok.values())
     assert abs(total - b) / b < 0.02, (total, b)
     focus = sum(tok[n] for n in ("beginner_train.jsonl", "long_train.jsonl", "business2_train.jsonl"))
-    assert focus / total > 0.7, focus / total
-    assert tok["beginner_train.jsonl"] / total > 0.3
+    assert focus / total > 0.6, focus / total
+    assert tok["beginner_train.jsonl"] / total > 0.28
     assert all(v[n] > 0 for n in v)                                  # replay keeps every file in the mix
     full = T.plan_mixture(STATS, b)                                   # the full mix at the same budget
     ftok = {n: full[n] * STATS[n][0] * STATS[n][1] for n in full}
@@ -643,7 +643,7 @@ def test_refine_plan_shares():
     assert 0.15 <= T.REFINE_REPLAY <= 0.20
     for n in ("v5_train.jsonl", "session_train.jsonl", "beginner_train.jsonl", "long_train.jsonl",
               "business2_train.jsonl", "clarify_train.jsonl", "targeted_train.jsonl", "fix_train.jsonl",
-              "feedback_train.jsonl"):
+              "feedback_train.jsonl", "decomposition_train.jsonl", "wording_train.jsonl"):
         assert n in T.REFINE_SHARES, n
     b = T.budget(P.REFINE_STEPS, P.TOKENS_PER_STEP)
     v = T.plan_topup(REFINE_STATS, b, T.REFINE_SHARES, T.REFINE_REPLAY)
@@ -651,7 +651,7 @@ def test_refine_plan_shares():
     total = sum(tok.values())
     assert abs(total - b) / b < 0.02, (total, b)
     replay = sum(t_ for n, t_ in tok.items() if n not in T.REFINE_SHARES) / total
-    assert 0.15 <= replay <= 0.21, replay                                  # ~18.6% (no feedback file here)
+    assert 0.15 <= replay <= 0.23, replay        # ~22% (no feedback, decomposition, wording files here)
     assert all(v[n] > 0 for n in v)                                        # every file stays in the mix
     assert v["v5_train.jsonl"] >= 2 and v["session_train.jsonl"] >= 2     # the newest rows are seen several times
     assert tok["v5_train.jsonl"] / total > 0.12 and tok["session_train.jsonl"] / total > 0.06
@@ -665,6 +665,24 @@ def test_refine_plan_shares():
         vr, _, _, _ = T.plan_for_local(d, "refine", 10, P.TOKENS_PER_STEP)
         vt, _, _, _ = T.plan_for_local(d, "topup", 10, P.TOKENS_PER_STEP)
         assert vr["session_train.jsonl"] > vt["session_train.jsonl"] and vr != vt
+
+
+def test_topup_and_refine_show_decomposition_and_wording():
+    """decomposition_train / wording_train used to get only the replay share: a refine showed them 0.25-0.33 views
+    (67-75% of the rows never seen), a top-up 0.02-0.03. Their own shares now; the replay still covers the rest."""
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160)})
+    assert abs(sum(T.TOPUP_SHARES.values()) + T.TOPUP_REPLAY - 1.0) < 1e-9
+    for n in ("decomposition_train.jsonl", "wording_train.jsonl"):
+        assert n in T.TOPUP_SHARES and n in T.REFINE_SHARES, n
+    r = T.plan_topup(s, T.budget(P.REFINE_STEPS, P.TOKENS_PER_STEP), T.REFINE_SHARES, T.REFINE_REPLAY)
+    assert r["decomposition_train.jsonl"] >= 1.5 and r["wording_train.jsonl"] >= 1.5, r
+    t = T.plan_topup(s, T.budget(P.TOPUP_STEPS, P.TOKENS_PER_STEP))
+    assert t["decomposition_train.jsonl"] >= 0.3 and t["wording_train.jsonl"] >= 0.3, t
+    for v, b, rp in ((r, T.budget(P.REFINE_STEPS, P.TOKENS_PER_STEP), T.REFINE_REPLAY),
+                     (t, T.budget(P.TOPUP_STEPS, P.TOKENS_PER_STEP), T.TOPUP_REPLAY)):
+        shares = T.REFINE_SHARES if v is r else T.TOPUP_SHARES
+        replay = sum(v[n] * s[n][0] * s[n][1] for n in v if n not in shares) / b
+        assert rp * 0.8 <= replay <= rp * 1.3 and all(v[n] > 0 for n in v), (replay, rp)
 
 
 def fake_train_setup(rpa):
