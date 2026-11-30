@@ -791,7 +791,7 @@ def test_chunks_pass_colabs_base_learning_rates(monkeypatch):
 
 def session_rows(n):
     rows = (RPA / "data/extra_sft/session_train.jsonl").read_text(encoding="utf-8").splitlines()
-    assert len(rows) == 733
+    assert len(rows) == 725                      # data/extra_sft/README.md: 675 flows + 50 questions
     return "\n".join(rows[:n]) + "\n"
 
 
