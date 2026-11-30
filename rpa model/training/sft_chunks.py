@@ -832,6 +832,34 @@ def colab_sft(base_dir, data, steps, chunks, seq, device_batch, tokens_per_step,
     return {"status": "finished", "installed": str(ck / tag), "state": state, "trained_now": trained}
 
 
+# ------------------------------------------------------------------------------------------- legacy Colab cell 10
+def legacy_refusal(base_dir):
+    """Why legacy Colab cell 10 (self-improvement with plain prompts, OLD_FORMAT_CELLS) must not run here, or None.
+    It retrains with nanochat's UNPATCHED chat_sft.py from the base model and moves chatsft_checkpoints aside, so it
+    would replace the OOA model (context + plan format, trained by cell 7) with a plain-prompt one. It refuses when
+    that model is installed (a checkpoint meta with the OOA keys) or an SFT run of cell 7 is on Drive."""
+    base_dir = Path(base_dir)
+    found = []
+    ck = base_dir / "chatsft_checkpoints"
+    if ck.is_dir():
+        for m in sorted(ck.glob("*/meta_*.json")):
+            try:
+                meta = json.loads(m.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(meta, dict) and any(k in meta for k in ("ooa_colab", "trained_window", "tokenizer_sha1")):
+                found.append(f"the OOA model {m.parent} (step {meta.get('step')})")
+                break
+    if (base_dir / "sft_run" / "state.json").exists():
+        found.append(f"the SFT run of cell 7 ({base_dir / 'sft_run'})")
+    if not found:
+        return None
+    return ("cell 10 REFUSED, nothing was changed: it is a legacy cell (plain prompts, plain-JSON answers) that "
+            "retrains with nanochat's unpatched chat_sft.py and moves chatsft_checkpoints aside, so it would replace "
+            + " and ".join(found) + " with a plain-prompt model. Set OLD_FORMAT_CELLS = False in cell 1. Use cell 7 "
+            "(SFT), cell 9 (RL) or the PC notebook to train the OOA model further.")
+
+
 # ------------------------------------------------------------------------------------------- Colab cells 6 / 6d
 CELL6_CODE = ("build_catalog.py", "build_sft_data.py", "gen_flows.py", "data_filter.py", "ooa_reward.py", "repair.py",
               "ooa_format.py", "safety.py", "beginner_score.py")

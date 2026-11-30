@@ -370,6 +370,31 @@ def test_state_json_atomic_with_backup():
     assert 'state"].write_text(' not in src and "state_f.write_text(" not in src and "state_f.read_text(" not in src
 
 
+def test_legacy_cell_10_refuses_to_replace_the_ooa_model():
+    """Cell 10 (legacy, OLD_FORMAT_CELLS) retrains with the unpatched chat_sft.py and moves chatsft_checkpoints aside:
+    with the OOA model installed or a cell 7 run on Drive it stops first and changes nothing."""
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d)
+        assert SC.legacy_refusal(base) is None
+        m = base / "chatsft_checkpoints" / "d8"
+        m.mkdir(parents=True)
+        (m / "meta_000100.json").write_text(json.dumps({"step": 100}), encoding="utf-8")
+        assert SC.legacy_refusal(base) is None                               # an old plain-format model
+        (m / "meta_000200.json").write_text(json.dumps({"step": 200, "trained_window": 4096}), encoding="utf-8")
+        why = SC.legacy_refusal(base)
+        assert why and "REFUSED" in why and "nothing was changed" in why and "OLD_FORMAT_CELLS = False" in why
+        shutil.rmtree(base / "chatsft_checkpoints")
+        (base / "sft_run").mkdir()
+        (base / "sft_run" / "state.json").write_text("{}", encoding="utf-8")
+        assert "SFT run of cell 7" in SC.legacy_refusal(base)
+    import colab_rl_cells
+    cells = []
+    colab_rl_cells.build(lambda t: None, lambda t: None, cells.append)
+    c10 = next(c for c in cells if "#@title 10." in c)
+    i = c10.index("_SC10.legacy_refusal(")
+    assert i < c10.index("raise SystemExit(_why10)") < c10.index("!cp ") and i < c10.index("shutil.move(")
+
+
 def test_drive_full_is_a_clear_stop(monkeypatch=None):
     """Drive full while a chunk is saved: no traceback, the .part folder removed, the state unchanged, the message
     says to empty the trash; the next try retrains only that chunk."""

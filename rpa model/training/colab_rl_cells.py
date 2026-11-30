@@ -95,7 +95,12 @@ print("cell 8 will test:", EVAL_SOURCE)
 
     gated('''
 #@title 10. Self-improvement rounds: attempt fresh requests, keep verified wins, learn from failures, retrain
-import json, os, shutil
+import json, os, shutil, sys
+sys.path.insert(0, "/content/ooa")
+import sft_chunks as _SC10
+_why10 = _SC10.legacy_refusal(os.environ["NANOCHAT_BASE_DIR"])   # never replace the OOA model of cell 7
+if _why10:
+    raise SystemExit(_why10)
 os.environ["OOA_CATALOG"] = f"{DRIVE_DIR}/sft/catalog.jsonl"
 os.environ["OOA_SCHEMA"] = "/content/platform/contracts/flow-schema/flow.v1.json"
 !cp /content/ooa/ooa_self_improve.py /content/nanochat/scripts/ooa_self_improve.py
