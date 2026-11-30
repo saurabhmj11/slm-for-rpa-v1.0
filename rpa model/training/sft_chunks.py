@@ -879,7 +879,7 @@ def legacy_refusal(base_dir):
 # ------------------------------------------------------------------------------------------- Colab cells 6 / 6d
 CELL6_CODE = ("build_catalog.py", "build_sft_data.py", "gen_flows.py", "data_filter.py", "ooa_reward.py", "repair.py",
               "ooa_format.py", "safety.py", "beginner_score.py")
-CELL6D_CODE = ("render_dataset.py", "ooa_format.py", "retrieval.py", "repair.py", "beginner_score.py")
+CELL6D_CODE = ("render_dataset.py", "ooa_format.py", "retrieval.py", "repair.py", "beginner_score.py", "kind_eval.py")
 CELL6_OUT = ("sft/catalog.jsonl", "sft/val.jsonl", "sft/eval.jsonl", "sft/eval_synth.jsonl", "sft/eval_pattern.jsonl",
              "sft/synth_train.jsonl", "sft/synth_pattern.jsonl", "sft/train_catalog.jsonl")
 CELL6D_OUT = ("sft_render/render_report.json", "sft_render/examples.jsonl", "sft_render/val.jsonl",

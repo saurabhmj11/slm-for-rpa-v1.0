@@ -64,7 +64,10 @@ def run_quiet(cmd):
 REPO_EXTRA = ("data", "extra_sft")                             # "rpa model"/data/extra_sft: new raw files shipped
 COPY_RE = re.compile(r" \(\d+\)(\.[^./]+)?$")                  # "long_train (1).jsonl": a second upload
 ANSWER_FORMAT = "compact"                                      # Colab cell 1 ANSWER_FORMAT
-GOLD_DROPOUT = 0.5                                             # Colab cell 1 GOLD_DROPOUT
+GOLD_DROPOUT = 0.2                                             # Colab cell 1 GOLD_DROPOUT (new renders)
+GOLD_DROPOUTS_OK = (GOLD_DROPOUT, 0.5)                         # data rendered with either fits (0.5: the renders
+                                                               # before; a Colab run in progress keeps its data)
+VAL_PER_KIND = 40                                              # Colab cell 1 VAL_PER_KIND (val_kinds.jsonl)
 THINK_FILES = ()                                               # Colab cell 1 THINK_FILES (thinking answers)
 FILTER_CAP = 60                                                # Colab cell 6: data_filter.py --cap 60
 
@@ -83,8 +86,11 @@ def render_problems(report, seq, files=None, fillable=()):
     fillable: missing files that are fine because they are rendered here (render_extras). -> list of reasons (empty:
     it fits)."""
     st = (report or {}).get("settings") or {}
-    want = {"answer_format": ANSWER_FORMAT, "gold_dropout": GOLD_DROPOUT, "max_tokens": row_tokens(seq)}
+    want = {"answer_format": ANSWER_FORMAT, "max_tokens": row_tokens(seq)}
     bad = [f"{k} {st.get(k)!r} (needed {v!r})" for k, v in want.items() if st.get(k) != v]
+    if st.get("gold_dropout") not in GOLD_DROPOUTS_OK:
+        bad.append(f"gold_dropout {st.get('gold_dropout')!r} (needed {GOLD_DROPOUT!r}"
+                   + "".join(f" or {g!r}" for g in GOLD_DROPOUTS_OK[1:]) + ")")
     if files is not None:
         bad += [f"no {f}" for f in T.RENDER_EXTRA if f not in files and f not in fillable]
     return bad
@@ -509,6 +515,7 @@ def render_extras(rpa, data, sources, log=print):
            "--dropout-frac", ",".join(str(x) for x in st.get("dropout_frac", (0.2, 0.45))),
            *(["--think", *st["think"]] if st.get("think") else []),
            "--context-version", st.get("context_version") or "ctx-v1",   # a render that does not say it: ctx-v1
+           "--val-per-kind", 0,                      # the render's validation set stays the one Colab made
            "--extra", *[sources[n] for n in T.RENDER_EXTRA if n in sources]]
     rc = run_step(cmd, log)
     if rc != 0:
@@ -553,7 +560,7 @@ def render_local(rpa, seq=4096, log=print, platform=None, filter_here=True, repo
         "cell 6d; 30-60 minutes) ...")
     rc = run_step([sys.executable, tr / "render_dataset.py", src, tmp, "--catalog", sft / "catalog.jsonl",
                    "--max-chars", row_chars(seq), "--max-tokens", row_tokens(seq),
-                   "--answer-format", ANSWER_FORMAT, "--gold-dropout", GOLD_DROPOUT,
+                   "--answer-format", ANSWER_FORMAT, "--gold-dropout", GOLD_DROPOUT, "--val-per-kind", VAL_PER_KIND,
                    *(["--think", *THINK_FILES] if THINK_FILES else []), "--extra", *extra], log)
     if rc != 0:
         raise SystemExit("render_dataset.py failed (see above)")
@@ -587,6 +594,10 @@ def add_feedback(rpa, data, log=print):
         seq = json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"]["max_tokens"] + 28
     except (OSError, ValueError, KeyError, TypeError):
         seq = 4096
+    try:                                                       # the gold dropout the data was rendered with
+        gd = json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"]["gold_dropout"]
+    except (OSError, ValueError, KeyError, TypeError):
+        gd = GOLD_DROPOUT
     try:                                                       # the context builder the data was rendered with
         ctxv = json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"].get("context_version")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -598,7 +609,7 @@ def add_feedback(rpa, data, log=print):
         think = False
     r = run_quiet([sys.executable, rpa / "training" / "render_dataset.py", work / "empty", work / "out",
                    "--catalog", data / "catalog.jsonl", "--max-chars", row_chars(seq), "--max-tokens", row_tokens(seq),
-                   "--answer-format", ANSWER_FORMAT, "--gold-dropout", GOLD_DROPOUT,
+                   "--answer-format", ANSWER_FORMAT, "--gold-dropout", gd, "--val-per-kind", 0,
                    *(["--think", "all"] if think else []), "--context-version", ctxv or "ctx-v1", "--extra", rec])
     out = work / "out" / "feedback_records.jsonl"
     if r.returncode != 0 or not out.exists():

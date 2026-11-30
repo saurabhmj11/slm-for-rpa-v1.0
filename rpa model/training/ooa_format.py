@@ -2502,8 +2502,18 @@ def input_variables(flow):
             if isinstance(v, dict) and v.get("name") and v.get("direction") == "input"]
 
 
-GOLD_DROPOUT = 0.5               # share of flow rows whose context misses some of the needed actions (render default)
-GOLD_DROPOUT_FRAC = (0.2, 0.45)  # share of the needed actions such a row misses (at least one)
+# Gold dropout: share of flow rows whose context misses some of the needed actions (render default for NEW renders).
+# 0.2, measured against serving (ctx-v2 context without the gold actions, 2026-11-30, data/extra_sft examples): rows
+# whose context misses at least one needed action: 11% of training-style requests (16% of 6+-action ones; 3% of the
+# needed actions on average), 15% of the beginner set (10% of the must actions), 51% of the plain-wording business
+# processes (22%), which the step builder also builds step by step with retrieval per step. 0.5 x 20-45% hid ~16% of
+# the needed actions on average, more than all but the hardest set, and taught the model to write actions from memory
+# in half the rows; 0.2 (~6.5% hidden) stays near what serving misses. Renders before kept GOLD_DROPOUT_V1: data made
+# with either is accepted (GOLD_DROPOUTS_OK; a run in progress keeps its data).
+GOLD_DROPOUT = 0.2
+GOLD_DROPOUT_V1 = 0.5            # the render default until 2026-11-30
+GOLD_DROPOUTS_OK = (GOLD_DROPOUT, GOLD_DROPOUT_V1)
+GOLD_DROPOUT_FRAC = (0.2, 0.45)  # share of the needed actions such a row misses (at least one; serving: 22-43%)
 NEVER_DROPPED = CORE_ALWAYS      # core/loop and core/if are always offered at serving too
 
 

@@ -2,8 +2,8 @@
 
     python render_dataset.py SRC_DIR OUT_DIR --catalog CATALOG.jsonl [--k 12] [--seed 7] [--extra FILE ...]
                              [--variables-rate 0.3] [--reply-context 0.5] [--max-chars 6500] [--max-tokens 2020]
-                             [--no-parts] [--answer-format compact|full] [--gold-dropout 0.5] [--dropout-frac 0.2,0.45]
-                             [--examples-from EARLIER/examples.jsonl] [--think NAME ... | all]
+                             [--no-parts] [--answer-format compact|full] [--gold-dropout 0.2] [--dropout-frac 0.2,0.45]
+                             [--examples-from EARLIER/examples.jsonl] [--think NAME ... | all] [--val-per-kind 40]
 
 Reads every chat file SRC_DIR/*.jsonl ({"messages": [...]} rows, e.g. sft_clean/) and every neutral-record file given
 with --extra ({"kind": "flow"|"fix"|"clarify", ...}), and writes OUT_DIR/<same name>.jsonl in chat format:
@@ -24,7 +24,8 @@ with --extra ({"kind": "flow"|"fix"|"clarify", ...}), and writes OUT_DIR/<same n
     parts). What still does not fit is skipped and counted.
   - --answer-format compact (default): the flow after "Flow:" is ooa_format.compact_flow (no variables list, no step
     ids / descriptions / notes; the server rebuilds them with expand_flow). full: the flow as stored (plan-v1).
-  - --gold-dropout (default 0.5) of the flow / fix rows get a context that misses --dropout-frac (20-45%) of the
+  - --gold-dropout (default ooa_format.GOLD_DROPOUT, 0.2 for new renders; 0.5 before, see the measurement there) of
+    the flow / fix rows get a context that misses --dropout-frac (20-45%) of the
     needed actions (never core/loop, core/if; ooa_format.drop_gold), so the model learns to write an action it knows
     when retrieval did not offer it. Plan and flow still use the right action.
   - --think NAME ...: the flow / fix / rewrite / clarify rows of these files (output names, e.g. v5_train.jsonl, or
@@ -36,10 +37,16 @@ with --extra ({"kind": "flow"|"fix"|"clarify", ...}), and writes OUT_DIR/<same n
 Every training row (chat files and --extra records alike) whose request is close to a test prompt is dropped and
 counted ("skipped_test_leak"; beginner_score.LeakFilter, the rule the generators and data_filter.py use).
 Files named val*.jsonl / eval*.jsonl are held out: rendered the same way, never used as examples.
+--val-per-kind N (default VAL_PER_KIND; 0 = none): a stratified validation set, OUT_DIR/val_kinds.jsonl (kind_eval.py):
+N rows (at most VAL_MAX_SHARE of them) of every task kind (flow, fix, clarify, rewrite, part, step_builder, think, reply) taken out of the training
+files before the example index is built (smallest seeded hash per kind), so they are never trained on and never shown
+as examples; every training row with the same request, or the same answer of VAL_SAME_FLOW_MIN+ actions, is dropped
+too. Rendered like the training rows; each carries "ooa_val": {"kind", "file"}. Counted in render_report.json "val_kinds".
 Also writes OUT_DIR/examples.jsonl (the example index the server loads), OUT_DIR/catalog.jsonl and
 OUT_DIR/render_report.json. Standard library only; one pass to load, one to render (about 60k rows in a few minutes).
 """
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -54,6 +61,11 @@ import retrieval             # noqa: E402
 import repair as RP          # noqa: E402
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval"))
 import beginner_score as BS  # noqa: E402  (Colab: next to this file)
+import kind_eval as KE       # noqa: E402
+
+VAL_PER_KIND = 40            # rows of each task kind in val_kinds.jsonl (8 kinds: ~300 of ~60k rows)
+VAL_MAX_SHARE = 0.1          # ... but at most this share of the kind's training rows
+VAL_SAME_FLOW_MIN = 3        # a training row whose answer is a held-out row's flow of this many actions or more goes too
 
 SKIP_FILES = {"catalog.jsonl", "examples.jsonl", "train_catalog.jsonl"}
 
@@ -157,10 +169,105 @@ def drop_test_leaks(loaded, guard, log=print):
     return removed
 
 
+def _norm(text):
+    return " ".join(str(text or "").lower().split())
+
+
+def _answer_sig(flow):
+    """What the answer decides (ooa_format.compact_flow: no ids, descriptions, variables list), hashed."""
+    return F.flow_signature(F.compact_flow(flow))
+
+
+def item_stratum(item, think_file, max_chars, max_tokens=F.MAX_ROW_TOKENS, cat=None, answer_format=F.ANSWER_COMPACT):
+    """The task kind a loaded item stands for in the validation set (kind_eval.KINDS), or None. A flow whose request +
+    answer alone fill over 3/4 of the row is "part": with its context it is written as its parts (if it fits after
+    all, its rows are labelled with the kind they get)."""
+    rec = item.get("record")
+    if rec is None:
+        return "reply" if item.get("type") == "chat" else None
+    kind, flow = rec.get("kind"), rec.get("flow")
+    style = rec.get("style") if isinstance(rec.get("style"), list) else [rec.get("style")]
+    if "step_builder" in style or str(rec.get("source") or "").startswith("steps:"):
+        return "step_builder"
+    think = rec["think"] if isinstance(rec.get("think"), bool) else think_file
+    if think and kind in ("flow", "fix", "clarify", "rewrite"):
+        return "think"
+    if kind == "clarify" or (not isinstance(flow, dict) and rec.get("question")):
+        return "clarify"
+    if kind in ("flow", "rewrite") and isinstance(flow, dict) and len(json.dumps(flow)) > max_chars // 4:
+        bare = {"messages": [{"role": "user", "content": str(rec.get("request") or "")},
+                             {"role": "assistant", "content": F.render_flow_answer(flow, cat, answer_format)}]}
+        if not F.row_fits(bare, max_chars * 3 // 4, max_tokens * 3 // 4):
+            return "part"
+    return kind if kind in ("flow", "fix", "rewrite") and isinstance(flow, dict) else None
+
+
+def pick_val(loaded, per_kind, seed, think, max_chars, log=print, max_tokens=F.MAX_ROW_TOKENS, cat=None,
+             answer_format=F.ANSWER_COMPACT):
+    """The stratified validation set: per_kind training items of every kind (smallest seeded hash) get item["val"] =
+    their kind and stay in place (rendered with their file's random stream, written to val_kinds.jsonl); every other
+    training item with the same request, or the same answer of VAL_SAME_FLOW_MIN+ actions, is removed.
+    -> {"per_kind": {kind: items}, "same_request_or_answer_removed": n, "same": same(request, flow) -> bool: a part
+    the render must not train on either}."""
+    if not per_kind or per_kind <= 0:
+        return {}
+    cands = {}
+    for fi, (name, items, _) in enumerate(loaded):
+        if held_out(name):
+            continue
+        tf = "all" in (think or ()) or name in (think or ())
+        for ii, it in enumerate(items):
+            req = request_of(it) if it.get("type") != "bad" else ""
+            kind = item_stratum(it, tf, max_chars, max_tokens, cat, answer_format) if req else None
+            if kind:
+                h = hashlib.sha1(f"{seed}:{kind}:{name}:{ii}:{req}".encode("utf-8")).hexdigest()
+                cands.setdefault(kind, []).append((h, fi, ii))
+    chosen = {}
+    for kind in KE.KINDS:          # never more than VAL_MAX_SHARE of a kind's rows (a small file keeps most of its rows)
+        n = min(per_kind, int(len(cands.get(kind, [])) * VAL_MAX_SHARE))
+        for _, fi, ii in sorted(cands.get(kind, []))[:n]:
+            chosen[(fi, ii)] = kind
+    reqs, sigs = set(), set()
+
+    def hold(req, flow):
+        reqs.add(_norm(req))
+        if isinstance(flow, dict) and len(F.actions_of(flow)) >= VAL_SAME_FLOW_MIN:
+            sigs.add(_answer_sig(flow))
+    for (fi, ii), kind in chosen.items():
+        it = loaded[fi][1][ii]
+        flow = (it.get("record") or {}).get("flow")
+        hold(request_of(it), flow)
+        if isinstance(flow, dict):     # its parts too (if it is split): sibling variants share part requests
+            for req, part, _ in F.split_flow(flow, cat):
+                hold(req, part)
+    removed = 0
+    for fi, (name, items, bad) in enumerate(loaded):
+        if held_out(name):
+            continue
+        keep = []
+        for ii, it in enumerate(items):
+            if (fi, ii) in chosen:
+                keep.append(dict(it, val=chosen[(fi, ii)]))
+                continue
+            if it.get("type") != "bad":
+                flow = (it.get("record") or {}).get("flow")
+                if _norm(request_of(it)) in reqs or (sigs and isinstance(flow, dict) and _answer_sig(flow) in sigs):
+                    removed += 1
+                    continue
+            keep.append(it)
+        loaded[fi] = (name, keep, bad)
+    per = {k: sum(1 for v in chosen.values() if v == k) for k in KE.KINDS}
+    log(f"validation set ({KE.VAL_FILE}): {len(chosen)} rows held out of training "
+        f"({', '.join(f'{k} {v}' for k, v in per.items())}); {removed} training rows with the same request or answer "
+        "removed")
+    return {"per_kind": per, "same_request_or_answer_removed": removed,
+            "same": lambda req, flow: _norm(req) in reqs or (isinstance(flow, dict) and _answer_sig(flow) in sigs)}
+
+
 def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.3, reply_context=0.5,
            max_chars=F.MAX_ROW_CHARS, parts=True, log=print, max_tokens=F.MAX_ROW_TOKENS, answer_format=F.ANSWER_COMPACT,
            gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=(), guard="auto",
-           tokenizer=None, context_version=F.CONTEXT_NEW):
+           tokenizer=None, context_version=F.CONTEXT_NEW, val_per_kind=0):
     """context_version: the context builder (ooa_format.CONTEXT_VERSIONS; recorded in render_report.json settings, where
     the server reads which context the model was trained on). New renders: ooa_format.CONTEXT_NEW.
     examples_from: an examples.jsonl of an earlier render (e.g. Colab's sft_render); its requests come first in the
@@ -169,7 +276,9 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
     think: output file names whose rows get thinking answers ("all": every file).
     guard: a beginner_score.LeakFilter ("auto": the eval sets next to beginner_score.py; None: no test-leak filter).
     tokenizer: the model's tokenizer folder: rows are measured with it exactly (else ooa_format.row_tokens' scaled
-    estimate; also when it cannot be loaded, with a warning)."""
+    estimate; also when it cannot be loaded, with a warning).
+    val_per_kind: rows of each task kind held out into val_kinds.jsonl (pick_val; 0: none, the default here; the
+    command line's default is VAL_PER_KIND)."""
     token_count = f"approx x{F.TOKEN_FACTOR}"
     if tokenizer:
         count, why = F.tokenizer_counter(tokenizer)
@@ -184,13 +293,14 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
     try:
         return _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log,
                        max_tokens, answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count,
-                       context_version)
+                       context_version, val_per_kind)
     finally:
         F.set_token_counter(None)
 
 
 def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log, max_tokens,
-            answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count, context_version=F.CONTEXT_V1):
+            answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count, context_version=F.CONTEXT_V1,
+            val_per_kind=0):
     if context_version not in F.CONTEXT_VERSIONS:
         raise SystemExit(f"render_dataset: unknown context version {context_version!r} ({', '.join(F.CONTEXT_VERSIONS)})")
     t0 = time.time()
@@ -227,6 +337,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
             raise SystemExit("render_dataset: no test prompts found next to beginner_score.py (eval sets): the "
                              "test-leak filter needs them")
     leaks = drop_test_leaks(loaded, guard, log)
+    val_info = pick_val(loaded, val_per_kind, seed, think, max_chars, log, max_tokens, cat, answer_format)
 
     pairs = []
     for name, items, _ in loaded:
@@ -234,7 +345,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
             continue
         for it in items:
             rec = it.get("record")
-            if rec and rec.get("kind") in ("flow", "rewrite") and isinstance(rec.get("flow"), dict):
+            if rec and not it.get("val") and rec.get("kind") in ("flow", "rewrite") and isinstance(rec.get("flow"), dict):
                 pairs.append((rec["request"], rec["flow"]))
     ex_index = F.ExampleIndex.from_flows(pairs)
     if examples_from:
@@ -253,12 +364,16 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                            "clauses": {"min": F.CLAUSE_MIN, "k": F.CLAUSE_K, "votes": F.CLAUSE_VOTES,
                                        "whole_votes": F.WHOLE_VOTES, "max_actions": F.MAX_CONTEXT_ACTIONS}},
               "files": {}, "examples": len(ex_index), "session_fixes": fixes[0]}
+    val_same = val_info.pop("same", None)
+    val_f = open(out / KE.VAL_FILE, "w", encoding="utf-8") if val_info else None
+    val_rows, val_long = {}, 0
     for name, items, bad in loaded:
         rng = random.Random(f"{seed}:{name}")
         think_file = "all" in (think or ()) or name in (think or ())
-        c = {"rows": len(items) + leaks.get(name, 0), "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "kept": 0, "reply_with_context": 0,
+        n_val = sum(1 for it in items if it.get("val"))
+        c = {"rows": len(items) + leaks.get(name, 0) - n_val, "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "kept": 0, "reply_with_context": 0,
              "part": 0, "split_long": 0, "think": 0,
-             "skipped_too_long": 0, "skipped_unusable": bad, "skipped_test_leak": leaks.get(name, 0),
+             "skipped_too_long": 0, "skipped_unusable": bad, "skipped_same_as_val": 0, "skipped_test_leak": leaks.get(name, 0),
              "max_chars": 0, "chars": 0}
         with open(out / name, "w", encoding="utf-8") as f:
             for it in items:
@@ -297,6 +412,9 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                     # too long for the window: teach it in parts, the way the server builds a long flow
                     rows = []
                     for req, part, carried in F.split_flow(rec["flow"], cat):
+                        if val_same and not it.get("val") and val_same(req, part):
+                            c["skipped_same_as_val"] += 1      # a held-out row's part: never trained on
+                            continue
                         prec = {"kind": "flow", "request": req, "flow": part, "variables": carried}
                         if rec_think:            # as the server's think_prefix gives a part: its request, no facts
                             prec.update(understand=req, facts=[])
@@ -306,6 +424,16 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                             rows.append((prow, "part"))
                     c["split_long"] += 1 if rows else 0
                     rows = rows or [(row, kind)]
+                if it.get("val"):                # the validation set: never in this file (kind_eval.py)
+                    for row, kind in rows:
+                        if not F.row_fits(row, max_chars, max_tokens):
+                            val_long += 1
+                            continue
+                        vk = it["val"] if it["val"] in ("step_builder", "think", "clarify") else \
+                            {"kept": "reply", "reply_with_context": "reply"}.get(kind, kind)
+                        val_rows[vk] = val_rows.get(vk, 0) + 1
+                        val_f.write(json.dumps(dict(row, ooa_val={"kind": vk, "file": name}), ensure_ascii=False) + "\n")
+                    continue
                 for row, kind in rows:
                     n = F.row_chars(row)
                     if not F.row_fits(row, max_chars, max_tokens):
@@ -325,12 +453,18 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
             f"kept {c['kept']}, reply+context {c['reply_with_context']}, part {c['part']} from {c['split_long']} long flows), "
             f"{c['skipped_too_long']} too long, "
             f"{c['skipped_unusable']} unusable, {c['skipped_test_leak']} close to a test prompt")
+    if val_f:
+        val_f.close()
+        report["val_kinds"] = dict(val_info, file=KE.VAL_FILE, rows=val_rows, skipped_too_long=val_long)
+        log(f"{KE.VAL_FILE}: {sum(val_rows.values())} rows ({', '.join(f'{k} {v}' for k, v in sorted(val_rows.items()))})")
+    elif (out / KE.VAL_FILE).exists():
+        (out / KE.VAL_FILE).unlink()            # never an older render's set next to this one
     cat_out = out / "catalog.jsonl"
     if Path(catalog).resolve() != cat_out.resolve():
         shutil.copyfile(catalog, cat_out)
     report["totals"] = {k2: sum(f[k2] for f in report["files"].values())
                         for k2 in ("rows", "written", "flow", "fix", "clarify", "rewrite", "think", "kept", "reply_with_context", "part", "split_long",
-                                   "skipped_too_long", "skipped_unusable", "skipped_test_leak")}
+                                   "skipped_too_long", "skipped_unusable", "skipped_test_leak", "skipped_same_as_val")}
     report["seconds"] = round(time.time() - t0, 1)
     with open(out / "render_report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)
@@ -366,6 +500,8 @@ def main(argv=None):
                          "Check before the flow), or 'all'")
     ap.add_argument("--examples-from", default=None,
                     help="examples.jsonl of an earlier render: its requests join the example index first")
+    ap.add_argument("--val-per-kind", type=int, default=VAL_PER_KIND,
+                    help=f"rows of each task kind held out of training into {KE.VAL_FILE} (0 = none)")
     ap.add_argument("--context-version", choices=F.CONTEXT_VERSIONS, default=F.CONTEXT_NEW,
                     help="the context builder: ctx-v2 (new runs) = broad recall + reranked actions with example inputs; "
                          "ctx-v1 = the context models trained before it got (an extra file for such a model's render)")
@@ -373,7 +509,8 @@ def main(argv=None):
     frac = tuple(float(x) for x in a.dropout_frac.split(","))
     render(a.src, a.out, a.catalog, a.k, a.seed, a.extra, a.variables_rate, a.reply_context, a.max_chars, not a.no_parts,
            max_tokens=a.max_tokens, answer_format=a.answer_format, gold_dropout=a.gold_dropout, dropout_frac=frac,
-           examples_from=a.examples_from, think=a.think, tokenizer=a.tokenizer, context_version=a.context_version)
+           examples_from=a.examples_from, think=a.think, tokenizer=a.tokenizer, context_version=a.context_version,
+           val_per_kind=a.val_per_kind)
 
 
 if __name__ == "__main__":

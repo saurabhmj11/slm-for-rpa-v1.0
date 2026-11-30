@@ -62,7 +62,7 @@ PACKING = 0.9                        # share of each 4096-token row that holds c
 MARGIN = 1.1                         # the list is a little longer than the budget: chat_sft stops early when its
                                      # list runs out, so the step count, not the list, must end training
 CHARS_PER_TOKEN = 2.8                # rendered rows (measured 2.7-3.0 with the 16k tokenizer)
-SKIP = ("catalog.jsonl", "examples.jsonl", "val.jsonl", "render_report.json", "rl_train.jsonl", "rl_val.jsonl")
+SKIP = ("catalog.jsonl", "examples.jsonl", "val.jsonl", "val_kinds.jsonl", "render_report.json", "rl_train.jsonl", "rl_val.jsonl")
 
 
 def file_stats(folder, names=None, chars_per_token=CHARS_PER_TOKEN):
@@ -459,7 +459,12 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
     lines += ["_seen = [0] * len(train_tasks)",
               "train_dataset = TaskMixture(train_tasks)",
               'print0(f"OOA training mixture: {len(train_dataset):,} rows from {len(train_tasks)} files")',
-              f"val_dataset = TaskMixture([OOADialogues({sft_dir + '/val.jsonl'!r})])"]
+              # the validation loss reads the held-out families (val.jsonl) and, in a render that has it, the
+              # stratified per-kind set (val_kinds.jsonl, render_dataset.py / kind_eval.py: never trained on); data
+              # rendered before it (a run in progress) has no such file and validates exactly as it did
+              f"val_dataset = TaskMixture([OOADialogues({sft_dir + '/val.jsonl'!r})]"
+              f" + ([OOADialogues({sft_dir + '/val_kinds.jsonl'!r})] if _os.path.exists({sft_dir + '/val_kinds.jsonl'!r})"
+              " else []))"]
     return "\n".join(lines)
 
 

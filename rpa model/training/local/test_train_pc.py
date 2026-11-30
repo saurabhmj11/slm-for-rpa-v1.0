@@ -190,6 +190,9 @@ def test_drive_render_must_fit_the_run():
         old = dict(V4, gold_dropout=0.0, answer_format="full")
         assert len(D.render_problems({"settings": old}, 4096, set(T.RENDER_EXTRA))) == 2
         assert D.render_problems({"settings": V4}, 4096, set(T.RENDER_EXTRA)) == []
+        # new renders use gold dropout 0.2; data rendered with 0.5 (a Colab run in progress) still fits
+        assert D.render_problems({"settings": dict(V4, gold_dropout=0.2)}, 4096, set(T.RENDER_EXTRA)) == []
+        assert D.render_problems({"settings": dict(V4, gold_dropout=0.3)}, 4096, set(T.RENDER_EXTRA)) != []
         assert D.render_problems({}, 4096) != []
 
 
@@ -354,7 +357,7 @@ RPA = HERE.parent.parent
 PC_FILES = ["training/local/data_pc.py", "training/local/train_pc.py", "training/local/eval_pc.py",
             "training/local/setup_pc.py", "training/make_local_notebook.py", "training/sft_setup.py",
             "training/sft_chunks.py",
-            "training/render_dataset.py", "training/data_filter.py", "training/ooa_format.py",
+            "training/render_dataset.py", "training/kind_eval.py", "training/data_filter.py", "training/ooa_format.py",
             "training/ingest_feedback.py", "training/ooa_task.py", "training/ooa_reward.py", "training/repair.py",
             "training/retrieval.py", "training/safety.py", "assistant/model_backend.py", "assistant/app.py",
             "assistant/constrained.py", "assistant/knowledge.py", "assistant/runner_bridge.py",

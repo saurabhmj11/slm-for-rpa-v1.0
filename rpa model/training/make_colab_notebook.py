@@ -33,6 +33,7 @@ files = {
     "data_filter.py": (H / "data_filter.py").read_text(encoding="utf-8"),
     "ooa_format.py": (H / "ooa_format.py").read_text(encoding="utf-8"),
     "render_dataset.py": (H / "render_dataset.py").read_text(encoding="utf-8"),
+    "kind_eval.py": (H / "kind_eval.py").read_text(encoding="utf-8"),
     "sft_setup.py": (H / "sft_setup.py").read_text(encoding="utf-8"),
     "sft_chunks.py": (H / "sft_chunks.py").read_text(encoding="utf-8"),
     "safety.py": (H / "safety.py").read_text(encoding="utf-8"),
@@ -166,8 +167,15 @@ THINK_FILES = ()           # cell 6d: files whose answers think first (Understan
                            # flow or the question; render_dataset.py --think), e.g. ("v5_train.jsonl", "session_train.jsonl")
                            # or ("all",); () = plan-first answers only. Train a mix only on a fresh SFT (the server reads
                            # it from render_report.json and gives such a model's parts a thinking start)
-GOLD_DROPOUT = 0.5         # cell 6d: share of flow rows whose context misses 20-45% of the needed actions (retrieval misses
-                           # them at serving too); 0 = the needed actions are always listed (the old data)
+GOLD_DROPOUT = 0.2         # cell 6d: share of flow rows whose context misses 20-45% of the needed actions (retrieval misses
+                           # them at serving too: 11-15% of requests with the ctx-v2 context, 51% of whole business
+                           # processes; ooa_format.GOLD_DROPOUT). Was 0.5 (half the rows guessed actions from memory):
+                           # data rendered with 0.5 is still used by a run in progress on it; a NEW render uses this.
+                           # 0 = the needed actions are always listed (the old data)
+VAL_PER_KIND = 40          # cell 6d: rows of each task kind (flow, fix, clarify, rewrite, part, step-builder part, think,
+                           # reply) held out of training into sft_render/val_kinds.jsonl (never trained on): cell 7's
+                           # validation loss reads them, cell 8 scores them per kind. 0 = no such set
+VAL_KIND_EVAL = 10         # cell 8: how many of each kind it generates and scores (about 2-5 s each on a T4)
 OLD_FORMAT_CELLS = False   # cells 10-13 (self-improvement, autoresearch, whole-assistant demo) still use plain prompts and
                            # plain-JSON answers capped at 1024 tokens: they must not run against a model trained on the new
                            # format, so they are off. True runs them anyway (only for a model trained on the old format)
@@ -484,8 +492,9 @@ import os, json
 # parts (window = SFT_SEQ tokens). Variables are written $name$ as the platform now saves them. About 10-20 minutes
 # (per-clause retrieval votes for long requests are the slow part).
 # ANSWER_FORMAT "compact": the flow after "Flow:" has no variables list, step ids or descriptions (about 45% fewer answer
-# tokens on long flows); code rebuilds them. GOLD_DROPOUT: half the flow rows miss 20-45% of the needed actions in the
-# context, as at serving, so the model learns to write an action it knows when it is not listed.
+# tokens on long flows); code rebuilds them. GOLD_DROPOUT: that share of the flow rows (0.2) miss 20-45% of the needed
+# actions in the context, as at serving, so the model learns to write an action it knows when it is not listed.
+# VAL_PER_KIND: a stratified validation set of every task kind, held out of training (sft_render/val_kinds.jsonl).
 import glob, shutil
 _src = f"{DRIVE_DIR}/sft_clean" if CLEAN_DATA and os.path.exists(f"{DRIVE_DIR}/sft_clean/filter_report.json") else f"{DRIVE_DIR}/sft"
 _extra = [f"{DRIVE_DIR}/sft/{f}" for f in NEW_FILES if os.path.exists(f"{DRIVE_DIR}/sft/{f}")]
@@ -503,7 +512,8 @@ if RENDER:
     _want6d = {"cell6": hashlib.sha1(open(_st6, "rb").read()).hexdigest()[:12] if os.path.exists(_st6) else None,
                "src": _src, "extra": sorted([os.path.basename(f), os.path.getsize(f)] for f in _extra),
                "code": _SC.code_sig("/content/ooa", _SC.CELL6D_CODE), "max_chars": ROW_CHARS, "max_tokens": ROW_TOKENS,
-               "answer_format": ANSWER_FORMAT, "gold_dropout": GOLD_DROPOUT}
+               "answer_format": ANSWER_FORMAT, "gold_dropout": GOLD_DROPOUT,
+               "val_per_kind": globals().get("VAL_PER_KIND", 0)}
     if THINK_FILES:
         _want6d["think"] = sorted(THINK_FILES)
     # rows are measured with the base model's own tokenizer (exact; the estimate undercounted, and chat_sft skipped
@@ -525,7 +535,8 @@ if RENDER:
         _x = " ".join(_extra)
         _th = ("--think " + " ".join(THINK_FILES)) if THINK_FILES else ""
         _tk = f"--tokenizer {_tk6d}" if "tokenizer" in _want6d else ""
-        !cd /content/ooa && python render_dataset.py {_src} {DRIVE_DIR}/sft_render --catalog {DRIVE_DIR}/sft/catalog.jsonl --max-chars {ROW_CHARS} --max-tokens {ROW_TOKENS} --answer-format {ANSWER_FORMAT} --gold-dropout {GOLD_DROPOUT} {_th} {_tk} --extra {_x}
+        _vpk = _want6d["val_per_kind"]
+        !cd /content/ooa && python render_dataset.py {_src} {DRIVE_DIR}/sft_render --catalog {DRIVE_DIR}/sft/catalog.jsonl --max-chars {ROW_CHARS} --max-tokens {ROW_TOKENS} --answer-format {ANSWER_FORMAT} --gold-dropout {GOLD_DROPOUT} --val-per-kind {_vpk} {_th} {_tk} --extra {_x}
         # catalog question rows stay as they are
         shutil.copy(f"{_src}/train_catalog.jsonl", f"{DRIVE_DIR}/sft_render/train_catalog.jsonl")
         _r = json.load(open(f"{DRIVE_DIR}/sft_render/render_report.json"))
@@ -781,6 +792,17 @@ if NEW_FORMAT and os.path.exists(_BEG):
         print(("OK   " if _r["right"] else _r["outcome"][:12].ljust(12)), row["kind"][:4], ",".join(row["style"])[:22].ljust(22),
               row["prompt"][:48], "->", (_a.get("question") or _a.get("clear") or str(_acts[:4]))[:70])
     print(f"beginner set (BARE model) | {_B.summary_text(_B.summarize(_brows, _bres))} | answers restating the request: {_bclear}")
+# Per-kind validation: rows of every task kind held out of training by cell 6d (val_kinds.jsonl, kind_eval.py), the
+# prompt exactly as rendered (context included): right answer kind, exact actions (flow kinds), the kind's form
+_VK = f"{DRIVE_DIR}/sft_render/val_kinds.jsonl"
+_VKN = globals().get("VAL_KIND_EVAL", 10)
+if NEW_FORMAT and os.path.exists(_VK) and _VKN:
+    import kind_eval as _KE
+    print(f"\n=== Per-kind validation ({_VKN} per kind, never trained on), BARE model ===")
+    _KE.run(_KE.load(_VK, _VKN),
+            lambda p: run_cli(p).split("Assistant:", 1)[-1].split("<|assistant_end|>")[0].strip())
+elif NEW_FORMAT:
+    print("\nper-kind validation: no sft_render/val_kinds.jsonl (data rendered before it; cell 6d makes it for a new run)")
 if ASSISTANT_EVAL:
     # the same pipeline as the PC app and Studio: the model can only write real action / input names (catalog lock),
     # a loop guard stops repetition, typo-level repair is applied, the platform rules verify, up to 2 retries
