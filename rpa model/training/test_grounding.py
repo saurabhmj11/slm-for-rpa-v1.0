@@ -632,6 +632,49 @@ def test_round6_unasked_steps_apps_and_words():
     assert FX.round6_texts(w, []) is None and FX.G._PAREN_PATH.sub("", "a PDF (C:\\Admin\\c.pdf)") == "a PDF"
 
 
+def test_round7_folders_schedules_subjects_columns():
+    """A folder prefix of the source file is not the user's folder; 'Reports/Weekly' is no schedule; a made-up
+    subject filter is an input; an unasked sprint clause goes; no made-up column in the rewrite; 'let X know'
+    is not 'the count and hash'; a clarify keeps 'the usual people' and 'every Monday'."""
+    assert G.judge("D:\\Scans\\Payslips", G.norm("split D:\\Scans\\payslips_all.pdf by 1")) == "invented"
+    assert G.judge("C:\\Scans\\Cheques", G.norm("split C:\\Scans\\cheques.pdf by 1")) == "invented"
+    assert G.judge("D:\\Scans", G.norm("split D:\\Scans\\payslips_all.pdf by 1")) == "said"
+    assert not G.schedule_said("Weekly", "save a copy on OneDrive under Reports/Weekly")
+    assert G.schedule_said("Weekly", "every week save a copy on OneDrive under Reports/Weekly")
+    r = rec("move all the Jira notifications in my outlook into Inbox/Jira",
+            [{"id": "s1", "action": "ooa.outlook_desktop/move_all", "description": "Move the Jira notifications to x",
+              "args": {"folder": "Inbox", "subject_contains": "[JIRA]", "to_folder": "Inbox/Jira"}},
+             {"id": "s2", "action": "ooa.jira/search", "args": {"jql": "sprint in openSprints() AND status = 'Done'"}}],
+            clear="Move every email of Inbox with '[JIRA]' in the subject to Inbox/Jira in desktop Outlook.")
+    r, a = fixed(r)
+    assert a["s1"] == {"subject_contains": "$subject_text", "to_folder": "Inbox/Jira"}, a["s1"]
+    assert a["s2"]["jql"] == "status = 'Done'", a["s2"]
+    assert r["clear"] == "Move the Jira notifications to Inbox/Jira in desktop Outlook.", r["clear"]
+    m = rec("When someone claims more than 15,000 in D:\\F\\c.xlsx, I email their manager.",
+            [{"id": "s1", "action": "core/if", "args": {"condition": "$c.Amount > 15000"}},
+             {"id": "s2", "action": "ooa.email/send", "args": dict(MAIL, to="$c.ManagerEmail", subject="Claim",
+                                                                    body="${c.Employee} claimed ${c.Amount}.")}],
+            clear="Read D:\\F\\c.xlsx; for each one where Amount is over 15,000, email their manager (ManagerEmail).")
+    m, _ = fixed(m)
+    assert m["clear"] == "Read D:\\F\\c.xlsx; for each one over 15,000, email their manager.", m["clear"]
+    h = rec("Encrypt D:\\p.csv, hash it, push it to the SFTP /inbound and let a@ourfirm.com know",
+            [{"id": "s1", "action": "core/log", "args": {"message": "Done."}}],
+            clear="Encrypt D:\\p.csv, hash it, upload it to /inbound and send a@ourfirm.com the count and hash.")
+    h, _ = fixed(h)
+    assert h["clear"].endswith("and let a@ourfirm.com know."), h["clear"]
+    c = {"kind": "clarify", "request": "plot the sales figures every Monday and send it to the usual people",
+         "missing": ["data"], "question": "Where does the sales data come from?",
+         "understand": "Make a chart of the sales numbers and email it to the right person. Not said: the data."}
+    FX.fix_record(c)
+    assert c["understand"] == "Make a chart of the sales numbers and email it to the usual people every Monday. " \
+                              "Not said: the data.", c["understand"]
+    d = {"kind": "clarify", "request": "read the rate from the portal daily and share it in #pricing",
+         "missing": ["website"], "question": "Which website?",
+         "understand": "Check the rate on the portal every day and post it in #pricing. Not said: which portal."}
+    FX.fix_record(d)
+    assert "daily" not in d["understand"], d["understand"]
+
+
 def test_extra_sft_files_are_grounded():
     """The shipped files: no made-up detail, no bare reference in text, every clarify has 'missing', and the fix
     has nothing left to do."""

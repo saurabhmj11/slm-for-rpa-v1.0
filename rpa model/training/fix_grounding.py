@@ -1340,9 +1340,26 @@ class PreFix:
                     _drop_unused_input(fl, g[1:])
                 self.notes.append(f"'their own group' -> ${loops[s.get('id')]}.{col}")
             if action == "ooa.outlook_desktop/move_all" and a.get("folder") == "Inbox" and \
-                    not re.search(r"inbox", req, re.I):
+                    not re.search(r"inbox", req.replace(str(a.get("to_folder") or "\0"), " "), re.I):
                 del a["folder"]
+                self.text_subs.append((re.compile(r"\s+(?:of|in|from) (?:the )?Inbox\b(?!/)"), ""))
                 self.notes.append("default folder Inbox dropped")
+            if action == "ooa.datatable/filter" and isinstance(a.get("column"), str) and \
+                    isinstance(a.get("value"), str) and not G._said_col(a["column"], hay_full) and \
+                    re.search(r"\b" + re.escape(a["value"]) + r"\s+parts\b", req, re.I):
+                raise Unfixable(f"made_up_value filter {a['column']} = {a['value']}")   # 'the spare parts'
+            sc = a.get("subject_contains")
+            if action == "ooa.outlook_desktop/move_all" and isinstance(sc, str) and not sc.startswith("$") and \
+                    G.norm(sc).replace("-", " ") not in G.norm(req).replace("-", " "):
+                what = re.sub(r"^Move (?:all |every )?(?:the )?|\s+to\s+.*$", "", str(s.get("description") or "")).strip()
+                a["subject_contains"] = "$" + _add_input(fl, "subject_text", "Text the subject of " +
+                                                         (what if what.startswith("the ") else "the " + (what or "mails")) +
+                                                         " contains.")
+                what = what if what.startswith("the ") else "the " + (what or "mails")
+                self.text_subs.insert(0, (re.compile(r"\bevery (?:email|mail|message)(?: (?:of|in|from) Inbox)? with '" +
+                                                     re.escape(sc) + r"' in the subject\b"), what))
+                self.text_subs.append((re.compile(r"\s+with '" + re.escape(sc) + r"' in the subject\b"), ""))
+                self.notes.append(f"made-up subject text {sc!r} -> input")
             f = a.get("fields") if isinstance(a.get("fields"), dict) else {}
             cc = f.get("close_code")
             if isinstance(cc, str) and not cc.startswith("$") and not re.search(r"close code|close_code", req, re.I):
@@ -1388,7 +1405,8 @@ class PreFix:
                     d = str(v.get("description") or "").rstrip(".")
                     m = re.search(r"\(it returns ([^;)]*)", d)
                     if m:
-                        d = d[:m.end(1)] + ", " + col + d[m.end(1):]
+                        cols = [c for c in m.group(1).split(", ") if c.lower() != col.lower()] + [col]
+                        d = d[:m.start(1)] + ", ".join(cols) + d[m.end(1):]
                     elif d.endswith(")"):
                         d = d[:-1] + "; it returns " + col + ")"
                     else:
@@ -1618,6 +1636,9 @@ class PreFix:
                     self.text_subs.append((re.compile(r"\b" + re.escape(p) + r" "), ""))
             if re.search(r"this week|is hafte", self.req, re.I):
                 new = new.replace("created >= -7d", "created >= startOfWeek()")
+            if not re.search(r"sprint", self.req + " " + self.known, re.I):
+                new = re.sub(r"\s*\bsprint in openSprints\(\)\s*AND\s+|\s+AND\s+sprint in openSprints\(\)", " ", new,
+                             flags=re.I).strip()
             if new != v:
                 a[k] = new
                 self.notes.append(f"jql {v!r} -> {new!r}")
@@ -1721,9 +1742,10 @@ TEXT_FIXES = [
     (r"\b(each|every) (new )?(scanned )?PDFs\b", r"\1 \2\3PDF", r"^$"),
     # round 6: facts a text states that the request never gives (grounding_check.FACT_PHRASES)
     (r"\bERP ", "", r"\berp\b"),
-    (r"\bsend (\S+) the count and (?:the )?hash\b", r"let \1 know", r"\bcount\b|\bhash\b"),
-    (r"\b(Email [\w .@-]+?) the count and the hash\b", r"\1 the result", r"\bcount\b|\bhash\b"),
-    (r"\bthe count and the hash\b", "the result", r"\bcount\b|\bhash\b"),
+    (r"\bsend (\S+) the count and (?:the )?hash\b", r"let \1 know", r"\bcount\b"),
+    (r"\b(Email [\w .@-]+?) the count and the hash\b", r"\1 the result", r"\bcount\b"),
+    (r"\bthe count and (?:the )?hash\b", "the result", r"\bcount\b"),
+    (r"\bthe logistics mailbox\b", "the mailbox", r"logistic"),
     (r"\bbank (statements?)\b", r"\1", r"bank"),
     (r"\bthe partner API\b", "the API", r"partner"),
     (r"\bthe partner accepted\b", "the API accepted", r"partner"),
@@ -1731,8 +1753,8 @@ TEXT_FIXES = [
     (r"\bwith the partner\b", "for the API", r"partner"),
     (r"\bthe (?:EDI |bank |)partner's ", "the ", r"partner"),
     (r"(?<![\w@.$-])partner (?=SFTP|FTP|server|portal)", "", r"partner"),
-    (r"\bsalesperson\b", "person", r"\bsales"),
-    (r"\bsalespeople\b", "people", r"\bsales"),
+    (r"\bsalesperson\b", "person", r"\bsales\b(?![\\/])|salespe"),
+    (r"\bsalespeople\b", "people", r"\bsales\b(?![\\/])|salespe"),
     (r"\bwhose Achieved is (?:below|less than|under) (?:their )?Target\b", "who is below target", r"achiev"),
     (r"\s*Let's talk about the plan\.", "", r"\btalk\b"),
     (r"\s*Please approve or reject\.", "", r"approv|reject"),
@@ -1875,6 +1897,40 @@ def round6_texts(rec, notes):
     fl = rec.get("flow")
     if isinstance(fl, dict) and isinstance(fl.get("description"), str):
         fl["description"] = unparen(fl["description"])
+    # 'export it as PDF to Acme_MSA.pdf in the output folder': the rewrite names no file only the flow makes
+    made = re.compile(r"\bto ([\w.-]+\.(?:pdf|csv|xlsx|docx|txt|zip|json)) in (the [\w ]*?folder)\b")
+    for k in ("clear", "understand"):
+        if isinstance(rec.get(k), str) and not (k == "understand" and rec.get("variables") is not None):
+            new = made.sub(lambda m: m.group(0) if m.group(1).lower() in req.lower() else "to " + m.group(2), rec[k])
+            if new != rec[k]:
+                rec[k] = new
+                notes.append(f"{k}: made file name dropped")
+    # 'for each one where Amount is over 15,000, email their manager (ManagerEmail)': no column the request
+    # does not name
+    if isinstance(fl, dict):
+        hay = G.norm(req + " " + " ".join(str(v.get("name")) for v in rec.get("variables") or [] if isinstance(v, dict)))
+        hay = hay.replace(".", " ").replace("_", " ").replace("@", " ").replace("-", " ")
+        cols = {m.group(1) for s, _ in F.walk(fl.get("steps")) for m in
+                re.finditer(r"\$\{?[A-Za-z_]\w*\.([A-Z]\w*)", json.dumps(s.get("args") or {}))}
+        cols = {c for c in cols if not G._bounded(c.lower(), hay)}
+        for c in cols:
+            e = re.escape(c)
+            pats = [(re.compile(r"\bwhere " + e + r" is ((?:over|above|below|under|more than|less than) )"), r"\1"),
+                    (re.compile(r" \(" + e + r"\)"), "")] if not G._bounded(c.lower(), hay) else \
+                [(re.compile(r"\bwhere " + e + r" is ((?:over|above|below|under|more than|less than) )"), r"\1")]
+            for k in ("clear", "understand"):
+                if isinstance(rec.get(k), str) and not (k == "understand" and rec.get("variables") is not None):
+                    new = rec[k]
+                    for p, r in pats:
+                        new = p.sub(r, new)
+                    if new != rec[k]:
+                        rec[k] = new
+                        notes.append(f"{k}: made-up column {c} not named")
+            if isinstance(fl.get("description"), str):
+                new = fl["description"]
+                for p, r in pats:
+                    new = p.sub(r, new)
+                fl["description"] = new
     if rec.get("kind") == "clarify" and isinstance(rec.get("understand"), str):
         u = rec["understand"]
         m = re.search(r"\bthe (\w+) th+ing\b", req, re.I)
@@ -1883,9 +1939,16 @@ def round6_texts(rec, notes):
                 r"\b" + re.escape(x.group(1)) + r" th+ing", req, re.I) else f"the {m.group(1).lower()} thing", u)
         clean = G._FILE.sub(" ", G._WINPATH.sub(" ", G._URL.sub(" ", req)))
         sm = re.search(r"\bevery (?:evening|morning|day|week|month|friday|monday)\b|\bdaily\b", clean, re.I)
-        if sm and sm.group(0).lower() not in u.lower():
+        same = {"daily": ("daily", "every day"), "every day": ("daily", "every day")}
+        if sm and not any(x in u.lower() for x in same.get(sm.group(0).lower(), (sm.group(0).lower(),))):
             head, sep, tail = u.partition(". Not said:")
-            u = head.rstrip(". ") + " " + sm.group(0).lower() + (sep + tail if sep else ".")
+            when = re.sub(r"\b(friday|monday)\b", lambda x: x.group(1).capitalize(), sm.group(0).lower())
+            u = head.rstrip(". ") + " " + when + (sep + tail if sep else ".")
+        u = re.sub(r"\bevery (friday|monday)\b", lambda x: "every " + x.group(1).capitalize(), u)
+        um = re.search(r"\b(usual|concerned) (people|person|team|guys|folks|logon|log)\b", req, re.I)
+        if um:
+            who = {"logon": "people", "log": "people"}.get(um.group(2).lower(), um.group(2).lower())
+            u = re.sub(r"\bthe right (?:person|people)\b", f"the {um.group(1).lower()} {who}", u)
         if u != rec["understand"]:
             rec["understand"] = u
             notes.append("clarify understand keeps the request's words")

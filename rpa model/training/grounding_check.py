@@ -163,7 +163,7 @@ def _folder_said(folder, hay):
         return True
     if _is_abs(f):
         hay_paths = [norm(m.group(0)).rstrip(".,;:\\") for m in _WINPATH.finditer(hay)]
-        return any(p == f or p.startswith(f + "\\") or p.startswith(f + " ") for p in hay_paths) or f in hay
+        return any(p == f or p.startswith(f + "\\") or p.startswith(f + " ") for p in hay_paths) or _in_text(f, hay)
     g = f.strip("/")
     cands = (f,) if f.startswith("/") else (f, g, g.replace("/", " / "), g.replace("/", " > "), g.replace("/", "\\"),
                                              g.replace("/", " "))
@@ -175,6 +175,14 @@ def _folder_said(folder, hay):
     w = re.escape(g)
     return re.search(r"(?<![a-z0-9])(?:" + w + r"s? (?:folder|directory|dir)|(?:folder|directory) ['\"]?" + w +
                      r"|['\"]" + w + r"['\"])(?![a-z0-9])", words_hay(hay)) is not None
+
+
+def _in_text(v, hay):
+    """v inside hay; a drive / network path only as a whole path or a folder of one ('D:\\Scans\\Payslips' is not
+    said by 'D:\\Scans\\payslips_all.pdf')."""
+    if not _is_abs(v):
+        return v in hay
+    return re.search(re.escape(v) + r"(?![\w-]|\.\w)", hay) is not None
 
 
 def _parts_said(text, hay):
@@ -191,7 +199,7 @@ def judge(value, hay, producer=False):
         if value.startswith(p):
             value = value[len(p):]
     v = norm(value)
-    if not v or v in hay or v in SYSTEM_VALUES:
+    if not v or _in_text(v, hay) or v in SYSTEM_VALUES:
         return "said"
     if re.fullmatch(r"[\d.,:%\s-]+", v):
         return "said"                                        # numbers / times: not checked here
@@ -214,6 +222,8 @@ def judge(value, hay, producer=False):
     if lit.strip().startswith("/") and not _EXT.search(lit.strip()) and "$" not in value:
         return "said" if _folder_said(value, hay) else "invented"      # a server folder: as the request writes it
     folder, last = path_parts(value)
+    if _is_abs(value) and "$" not in value and "*" not in value and not _EXT.search(last):
+        return "said" if _folder_said(value, hay) else "invented"      # a drive folder: as the request writes it
     folder_lit = _REF.sub("", folder).strip(" \\/:")
     folder_ok = _folder_said(folder, hay) if folder_lit else bool(folder)
     last_lit = _REF.sub("", last)
@@ -710,10 +720,11 @@ FACT_PHRASES = [(re.compile(p, re.I), re.compile(g, re.I)) for p, g in (
     (r"\bshipment is delayed\b", r"^(?![\s\S]*exception)"),
     (r"\bprices?\b", r"pr+ice|cost|^(?![\s\S]*\brate\b)[\s\S]*pricing"),
     (r"(?-i:\bERP\b)", r"\berp\b"),
-    (r"\bthe count and (?:the )?hash\b", r"\bcount\b|\bhash\b"),
+    (r"\bthe count and (?:the )?hash\b", r"\bcount\b"),
+    (r"\blogistics mailbox\b", r"logistic"),
     (r"\bbank statements?\b", r"bank"),
     (r"(?<![\w@.-])partner(?![\w@-])", r"partner"),
-    (r"\bsalespe(?:rson|ople)\b", r"\bsales"),
+    (r"\bsalespe(?:rson|ople)\b", r"\bsales\b(?![\\/])|salespe"),
     (r"\bwhose Achieved\b", r"achiev"),
     (r"\blet's talk\b", r"\btalk\b"),
     (r"\bapprove or reject\b", r"approv|reject"),
@@ -734,6 +745,8 @@ def schedule_said(value, request):
     """Does the request give the schedule of a 'schedule' fact (Every Friday, Daily at 8, Weekly)?"""
     req = _FILE.sub(" ", _WINPATH.sub(" ", _URL.sub(" ", str(request or ""))))
     req = re.sub(r"'[^']*'|\"[^\"]*\"", " ", req)
+    req = re.sub(r"[\w.-]*(?:/[\w.-]+)+", " ", req)          # a OneDrive / server folder 'Reports/Weekly'
+
     v = str(value or "").lower()
     units = [(u, g) for u, g in SCHEDULE_UNITS if u in v]
     if not units:
@@ -831,7 +844,7 @@ def round6_issues(rec, req, known, hay_full, fl):
             if action == "core/if" or "filter" in action or "where" in json.dumps(a).lower():
                 has_filter = True
             if action == "ooa.outlook_desktop/move_all" and a.get("folder") == "Inbox" and \
-                    not re.search(r"inbox", req, re.I):
+                    not re.search(r"inbox", req.replace(str(a.get("to_folder") or "\0"), " "), re.I):
                 out.append(("made_up_value", sid, "folder", "Inbox"))     # the action's own default, not said
             fields = a.get("fields") if isinstance(a.get("fields"), dict) else {}
             cc = fields.get("close_code")
@@ -873,7 +886,8 @@ def round6_issues(rec, req, known, hay_full, fl):
                 out.append(("text_changed", "understand", "", m.group(0)))
         m = re.search(r"\bevery (?:evening|morning|day|week|month|friday|monday)\b|\bdaily\b",
                       _FILE.sub(" ", _WINPATH.sub(" ", _URL.sub(" ", req))), re.I)
-        if m and m.group(0).lower() not in u.lower():
+        same = {"daily": ("daily", "every day"), "every day": ("daily", "every day")}
+        if m and not any(x in u.lower() for x in same.get(m.group(0).lower(), (m.group(0).lower(),))):
             out.append(("dropped_ask", "understand", "", m.group(0)))
     return out
 # the free text a step sends (a ticket, a message, an email)

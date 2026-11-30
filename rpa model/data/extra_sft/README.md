@@ -3,7 +3,7 @@
 Neutral records (`{"kind": "flow" | "rewrite" | "clarify" | ...}`) of `training/sft_setup.RENDER_EXTRA` files that were
 made after the last Colab render, so the PC notebook can train on them even when they are not on Google Drive yet:
 
-- `session_train.jsonl` (717 records: 667 flows + 50 friendly questions): sign in / open once, later steps reuse the
+- `session_train.jsonl` (715 records: 665 flows + 50 friendly questions): sign in / open once, later steps reuse the
   session, sign out / close at the end.
 - `decomposition_train.jsonl` (1217 records: 921 long flows + 296 step-builder parts): 7-16-step business processes
   (finance / AP / HR / IT / sales / ops) across 2-3 apps with sessions, loops, ifs, try / catch and the glue steps
@@ -51,11 +51,15 @@ and the known variables) sends no sentence that names something else without car
 "Backup missing" for "Open a Zendesk ticket."): it goes, and a text left with nothing is an input
 (`$ticket_subject`); a part attaches no file its request does not ask for. An HTML table only a Slack message sends
 is CSV text (`ooa.datatable/to_csv_text`; Slack shows tags as text). A value built from a row inside
-text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). Clarify
+text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). A folder the flow writes into is said only as the request writes it (`D:\Scans\Payslips` is not said
+by `D:\Scans\payslips_all.pdf`; otherwise `${output_folder}`); a "schedule" fact is not read from a folder name
+(`Reports/Weekly`); a subject filter the request does not give is an input (`$subject_text`) and a JQL clause it does
+not ask for (`sprint in openSprints()`) goes; the rewrite names no column the request does not ("for each one over
+15,000, email their manager") and a clarify's understand keeps "the usual people" / "every Monday". Clarify
 records carry "missing". Records the fix cannot make faithful (a made-up Salesforce field, a guessed reply field, two
 made-up folders that would read the same, a made-up extraction field or reply column, a Teams post when the request
 names no app, "every time new files come in" done as one upload of everything, "all the X who still have Y" with no
-filter, an unasked "their own group" step, a table whose columns are all made up) are dropped: 129 of 3366. The fix
+filter, an unasked "their own group" step, a filter on a made-up column for "the spare parts", a table whose columns are all made up) are dropped: 131 of 3366. The fix
 never changes an action (except to_html -> to_csv_text for Slack), an iterator id, a separator or the per-item part of a path (`${output_folder}\${chg.number}`). After a regenerate, run
 `python training/fix_grounding.py data/extra_sft/*.jsonl` and `python training/grounding_check.py data/extra_sft/*.jsonl`
 (exit 0 = nothing made up).
