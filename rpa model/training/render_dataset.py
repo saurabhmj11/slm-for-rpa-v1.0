@@ -38,7 +38,7 @@ Every training row (chat files and --extra records alike) whose request is close
 counted ("skipped_test_leak"; beginner_score.LeakFilter, the rule the generators and data_filter.py use).
 Files named val*.jsonl / eval*.jsonl are held out: rendered the same way, never used as examples.
 --val-per-kind N (default VAL_PER_KIND; 0 = none): a stratified validation set, OUT_DIR/val_kinds.jsonl (kind_eval.py):
-N rows (at most VAL_MAX_SHARE of them) of every task kind (flow, fix, clarify, rewrite, part, step_builder, think, reply) taken out of the training
+N rows (at most VAL_MAX_SHARE of them; none of a kind with under VAL_MIN_ROWS) of every task kind (flow, fix, clarify, rewrite, part, step_builder, think, reply) taken out of the training
 files before the example index is built (smallest seeded hash per kind), so they are never trained on and never shown
 as examples; every training row with the same request, or the same answer of VAL_SAME_FLOW_MIN+ actions, is dropped
 too. Rendered like the training rows; each carries "ooa_val": {"kind", "file"}. Counted in render_report.json "val_kinds".
@@ -65,6 +65,7 @@ import kind_eval as KE       # noqa: E402
 
 VAL_PER_KIND = 40            # rows of each task kind in val_kinds.jsonl (8 kinds: ~300 of ~60k rows)
 VAL_MAX_SHARE = 0.1          # ... but at most this share of the kind's training rows
+VAL_MIN_ROWS = 50            # a kind with fewer training rows gives none (a small render, e.g. feedback, keeps them all)
 VAL_SAME_FLOW_MIN = 3        # a training row whose answer is a held-out row's flow of this many actions or more goes too
 
 SKIP_FILES = {"catalog.jsonl", "examples.jsonl", "train_catalog.jsonl"}
@@ -224,7 +225,8 @@ def pick_val(loaded, per_kind, seed, think, max_chars, log=print, max_tokens=F.M
                 cands.setdefault(kind, []).append((h, fi, ii))
     chosen = {}
     for kind in KE.KINDS:          # never more than VAL_MAX_SHARE of a kind's rows (a small file keeps most of its rows)
-        n = min(per_kind, int(len(cands.get(kind, [])) * VAL_MAX_SHARE))
+        have = len(cands.get(kind, []))
+        n = min(per_kind, int(have * VAL_MAX_SHARE)) if have >= VAL_MIN_ROWS else 0
         for _, fi, ii in sorted(cands.get(kind, []))[:n]:
             chosen[(fi, ii)] = kind
     reqs, sigs = set(), set()

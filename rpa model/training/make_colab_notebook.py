@@ -798,11 +798,11 @@ _VK = f"{DRIVE_DIR}/sft_render/val_kinds.jsonl"
 _VKN = globals().get("VAL_KIND_EVAL", 10)
 if NEW_FORMAT and os.path.exists(_VK) and _VKN:
     import kind_eval as _KE
-    print(f"\n=== Per-kind validation ({_VKN} per kind, never trained on), BARE model ===")
+    print(f"\\n=== Per-kind validation ({_VKN} per kind, never trained on), BARE model ===")
     _KE.run(_KE.load(_VK, _VKN),
             lambda p: run_cli(p).split("Assistant:", 1)[-1].split("<|assistant_end|>")[0].strip())
 elif NEW_FORMAT:
-    print("\nper-kind validation: no sft_render/val_kinds.jsonl (data rendered before it; cell 6d makes it for a new run)")
+    print("\\nper-kind validation: no sft_render/val_kinds.jsonl (data rendered before it; cell 6d makes it for a new run)")
 if ASSISTANT_EVAL:
     # the same pipeline as the PC app and Studio: the model can only write real action / input names (catalog lock),
     # a loop guard stops repetition, typo-level repair is applied, the platform rules verify, up to 2 retries

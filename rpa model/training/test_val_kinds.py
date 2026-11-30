@@ -41,8 +41,12 @@ def _rendered(per_kind=4):
         for i in range(60):
             f.write(json.dumps({"messages": [{"role": "user", "content": f"what can you do for me number {i}?"},
                                              {"role": "assistant", "content": f"I build automations ({i})."}]}) + "\n")
-    rep = RD.render(src, out, CATALOG, seed=7, extra=extra, log=lambda *a: None, guard=None,
-                    think=["session_train.jsonl"], val_per_kind=per_kind, gold_dropout=F.GOLD_DROPOUT)
+    keep, RD.VAL_MIN_ROWS = RD.VAL_MIN_ROWS, 20          # a slice of the files: smaller kinds than a real render
+    try:
+        rep = RD.render(src, out, CATALOG, seed=7, extra=extra, log=lambda *a: None, guard=None,
+                        think=["session_train.jsonl"], val_per_kind=per_kind, gold_dropout=F.GOLD_DROPOUT)
+    finally:
+        RD.VAL_MIN_ROWS = keep
     _CACHE[per_kind] = (d, out, rep)
     return _CACHE[per_kind]
 
@@ -85,13 +89,16 @@ def test_val_set_covers_every_kind_and_is_never_trained_on():
 def test_val_set_is_small_and_reproducible():
     d, out, rep = _rendered()
     assert all(v <= 4 for v in rep["val_kinds"]["per_kind"].values())
-    # at most VAL_MAX_SHARE of a kind: the 60 chat rows give at most 6
+    # at most VAL_MAX_SHARE of a kind: the 60 chat rows give at most 6; a kind under VAL_MIN_ROWS gives none
     assert rep["val_kinds"]["per_kind"]["reply"] <= 60 * RD.VAL_MAX_SHARE
+    assert rep["val_kinds"]["per_kind"]["fix"] == 0 and RD.VAL_MIN_ROWS == 50
     again = os.path.join(d, "again")
+    keep, RD.VAL_MIN_ROWS = RD.VAL_MIN_ROWS, 20
     RD.render(os.path.join(d, "src"), again, CATALOG, seed=7, log=lambda *a: None, guard=None,
               extra=[os.path.join(d, n) for n in ("decomposition_train.jsonl", "session_train.jsonl",
                                                     "wording_train.jsonl")],
               think=["session_train.jsonl"], val_per_kind=4, gold_dropout=F.GOLD_DROPOUT)
+    RD.VAL_MIN_ROWS = keep
     assert open(os.path.join(out, KE.VAL_FILE)).read() == open(os.path.join(again, KE.VAL_FILE)).read()
 
 
