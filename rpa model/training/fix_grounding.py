@@ -68,6 +68,7 @@ NAMES = {
 # AD distinguished names: key -> (variable, description head)
 DN_NAMES = {"target_ou_dn": ("target_ou", "Distinguished name (DN) of the OU to move the user to"),
             "base_dn": ("base_ou", "Distinguished name (DN) of the OU the users are created in"),
+            "container_dn": ("target_ou", "Distinguished name (DN) of the OU the users are created in"),
             "group_dn": ("group_dn", "Distinguished name (DN) of the group"),
             "filter": ("group_dn", "Distinguished name (DN) of the group"),
             "ou": ("target_ou", "Distinguished name (DN) of the OU"), "ou_dn": ("target_ou", "Distinguished name of the OU"),
@@ -253,6 +254,7 @@ class Fixer:
         self.drop_args = []           # (step, key) arguments to remove
         self.notes = []
         self.used_words = {}          # words -> literal, to keep two values from reading the same in a text
+        self.keep_desc = set()        # new variables whose description is written as it is ('e.g. dd/MM/yyyy')
 
     # ------------------------------------------------------------------ variables
     def new_var(self, base, description):
@@ -340,7 +342,7 @@ class Fixer:
                 self.text_subs.append((re.compile(r"\b" + re.escape(w) + r"\b", re.I), "the"))
         elif key in ("folder", "to_folder") and self.is_mail(action) and not G._is_abs(value):
             toks = self.said_tokens(value)
-            base, words = ((f"{toks[-1]}_folder", f"the {toks[-1]} folder") if toks else
+            base, words = ((f"{toks[-1].lower()}_folder", f"the {toks[-1]} folder") if toks else
                            ("mail_folder", "the mail folder"))
             name = self.new_var(base, "Mail folder" + for_desc)
             self.exact[value] = "$" + name
@@ -350,7 +352,7 @@ class Fixer:
         else:
             base, words, d = NAMES.get(key, (key, f"the {key.replace('_', ' ')}", f"{key.replace('_', ' ')}."))
             m = re.search(r"/sites/([\w-]+)", value)
-            site_said = bool(m) and G._word_in(m.group(1), G.words_hay(self.hay))
+            site_said = bool(m) and G.site_said(m.group(1), self.hay)
             if key in ("site", "drive") and not site_said:
                 self.text_subs += self.site_aliases(value)
             if site_said:
@@ -358,7 +360,16 @@ class Fixer:
             if key == "to_folder":
                 toks = self.said_tokens(value)
                 if toks:
-                    base, words = f"{toks[-1]}_folder", f"the {toks[-1]} folder"
+                    base, words = f"{toks[-1].lower()}_folder", f"the {toks[-1]} folder"
+            if key in ("pattern", "name_pattern") and "*" in value:
+                for t in self.said_tokens(re.sub(r"\.[A-Za-z0-9]{2,5}$", "", value.replace("*", " "))):
+                    mm = re.search(r"\b(" + re.escape(t) + r"s?\s+(?:archives|files|reports|statements|exports|"
+                                   r"invoices|documents|attachments|PDFs|scans|logs))\b", self.request, re.I)
+                    if mm:
+                        words = "the " + mm.group(1)
+                        self.text_subs.append((re.compile(r"(?:\bthe )?" + re.escape(value) +
+                                                          r"(?:\s+(?:files?|archives?|attachments?))?"), words))
+                        break
             if key == "url":
                 mm = re.search(r"\b(?:the |our )?([\w-]+) API\b", self.request, re.I)
                 if mm and mm.group(1).lower() not in ("the", "our", "an", "a", "rest", "json"):
@@ -451,7 +462,7 @@ class Fixer:
                 words = "the " + " ".join(toks) + " " + words[4:]
             else:
                 words = "the " + " ".join(toks)
-            base = "_".join(toks) + ("_file" if not base.endswith(("_path", "_file")) else "_" + base.split("_")[-1])
+            base = "_".join(toks).lower() + ("_file" if not base.endswith(("_path", "_file")) else "_" + base.split("_")[-1])
         name = self.new_var(base, f"{head}{for_desc}")
         self.exact[value] = "$" + name
         self.text_subs.append((value, self.words_for(value, words)))
@@ -493,13 +504,15 @@ class Fixer:
         return self.folders[lit]
 
     def said_tokens(self, name):
-        """The words of a file / folder name the request says ('policy_2027' -> ['policy']), at most two."""
+        """The words of a file / folder name the request says ('policy_2027' -> ['policy']), at most two; a
+        two-letter one only when the request writes it in capitals ('gl.xlsx' for 'the GL workbook')."""
         hay = G.words_hay(self.hay)
-        toks = [t.lower() for t in re.split(r"[_\-\s.]+", name or "") if len(t) >= 3 and not t.isdigit()]
+        toks = [t.lower() for t in re.split(r"[_\-\s.]+", name or "") if not t.isdigit() and
+                (len(t) >= 3 or len(t) == 2 and t.isalpha() and re.search(r"\b" + t.upper() + r"\b", self.request))]
         said = []
         for t in toks:
             if G._bounded(t, hay):
-                said.append(t)
+                said.append(t.upper() if len(t) == 2 else t)
             elif t.endswith("s") and len(t) > 4 and G._bounded(t[:-1], hay):
                 said.append(t[:-1])
         return said[:2]
@@ -521,8 +534,25 @@ class Fixer:
         """Walk the steps in order and decide every made-up literal (the detector's view of the flow)."""
         hay = self.hay
         written = set()
+        formats = {}
         for s, _ in F.walk(self.flow.get("steps")):
             action = s.get("action") or ""
+            a = s.get("args") or {}
+            pat = a.get("pattern")
+            if action in G.DATE_PARSE_ACTIONS and isinstance(pat, str) and pat.strip() and \
+                    not pat.strip().startswith("$") and not G.date_pattern_said(pat, hay):
+                # the format of the dates in the user's data: only the user knows it
+                if pat not in formats:
+                    desc = (s.get("description") or "").rstrip(".")
+                    formats[pat] = self.new_var("date_format", "Format of the date text, e.g. dd/MM/yyyy" + (" HH:mm" if "H" in pat else "") +
+                                                (f" (for: {desc})." if desc else "."))
+                a["pattern"] = "$" + formats[pat]
+                e = re.escape(pat)
+                self.text_subs += [(re.compile(r"\s*\((?:as |format |in )?" + e + r"\)"), ""),
+                                   (re.compile(r"\s+(?:as|in|with)\s+(?:the )?(?:format |pattern )?" + e + r"(?![\w/])"), ""),
+                                   (re.compile(r"\s*" + e + r"(?![\w/])"), "")]
+                self.keep_desc.add(formats[pat])
+                self.notes.append(f"date format {pat!r} -> ${formats[pat]}")
             for c in G.custom_fields(s):
                 if not G._word_in(re.sub(r"__c$", "", c), G.words_hay(hay)):
                     raise Unfixable(f"made-up Salesforce field {c}")
@@ -747,6 +777,8 @@ class Fixer:
                 if noun:
                     t = re.sub(r"\b" + re.escape(noun) + r"\s+" + re.escape(words) + r"\b", words, t)
         t = plural_text(t)
+        t = re.sub(r"\b(archives|reports|statements|exports|invoices|documents|attachments|PDFs|scans|logs) files\b",
+                   r"\1", t)                                  # 'the payslip archives files'
         t = re.sub(r"\b(?:to|on|in) (SharePoint|OneDrive) (?:under|in|at) the \1 folder\b", r"to the \1 folder", t)
         t = re.sub(r"\bthe the\b", "the", t)
         t = re.sub(r"\b(a|an|the) (the|a|an)\b", r"\2", t)
@@ -757,13 +789,43 @@ class Fixer:
         t = re.sub(r"(^|[.!?]\s+)the ", lambda m: m.group(1) + "The ", t)
         return t
 
+    _NOUN_BEFORE = (r"(?:\b(?:a|an|the)\s+)?(?:new\s+)?(?:(?:Excel|CSV|zip|text|log|PDF|SHA-256|checksum)\s+)?"
+                    r"(?:(?:workbook|file|archive|spreadsheet|PDF|CSV|zip|document)\s+)?(?:(?:named|called)\s+)?")
+
+    def unsaid_outputs(self, text):
+        """The rewrite of the request (clear, understand, the flow's description) does not name a file only the
+        flow makes up ('save it as D:\\CRM\\leads_unique.csv' for 'dedupe leads_import.csv'): it says 'a new CSV
+        file in D:\\CRM'; the steps name the file the flow writes."""
+        if not isinstance(text, str) or not text or not isinstance(self.flow, dict):
+            return text
+        _, _, made = G.flow_issues(self.flow, self.hay)
+        toks = [t for t in G.text_details(text)
+                if not G.detail_said(t, self.hay) and G.detail_said(t, self.hay, made) and
+                (G._WINPATH.fullmatch(t) or G._FILE.fullmatch(t))]
+        for tok in sorted(set(toks), key=len, reverse=True):
+            folder, last = G.path_parts(tok)
+            noun = NOUNS.get(_ext(last), "file")
+            where = folder.rstrip("\\/")
+            first = f"a new {noun}" + (f" in {where}" if where and G._folder_said(where, self.hay) else "")
+            rx = re.compile(self._NOUN_BEFORE + re.escape(tok) + r"(?![\w\\/])", re.I)
+            seen = []
+
+            def sub(m):
+                seen.append(1)
+                return first if len(seen) == 1 else f"the new {noun}"
+            text = rx.sub(sub, text)
+        text = re.sub(r"\bas (PDF|CSV|Excel) (to|into) a new (?:\1|workbook)\b", lambda m: f"{m.group(2)} a new "
+                      f"{'workbook' if m.group(1) == 'Excel' else m.group(1)}", text)
+        text = re.sub(r"(^|[.!?]\s+)a new ", lambda m: m.group(1) + "A new ", text)
+        return text
+
     def fix_texts(self):
         r = self.rec
         for k in ("clear", "understand"):
             if isinstance(r.get(k), str):
                 if k == "understand" and r.get("variables") is not None:
                     continue                                   # a step-builder part: its understand is its request
-                r[k] = self.fix_text(r[k])
+                r[k] = self.unsaid_outputs(self.fix_text(r[k]))
         if isinstance(r.get("steps"), list):
             out = []
             for line in r["steps"]:
@@ -777,7 +839,7 @@ class Fixer:
                 out.append(head + sep + tail)
             r["steps"] = out
         if isinstance(self.flow, dict):
-            self.flow["description"] = self.fix_text(self.flow.get("description"))
+            self.flow["description"] = self.unsaid_outputs(self.fix_text(self.flow.get("description")))
             for s, _ in F.walk(self.flow.get("steps")):
                 if isinstance(s.get("description"), str):
                     d = self.fix_text(s["description"])
@@ -807,8 +869,10 @@ class Fixer:
             self.plan()
             self.apply()
         self.fix_texts()
+        canon = {d for _, _, d in NAMES.values()}
         for name in set(self.vars) - before:         # descriptions of the new variables: no made-up values either
-            self.vars[name]["description"] = self.fix_text(self.vars[name]["description"])
+            if self.vars[name]["description"] not in canon and name not in self.keep_desc:   # 'for example sqlserver or postgresql' stays
+                self.vars[name]["description"] = self.fix_text(self.vars[name]["description"])
         if r.get("kind") == "clarify" and not r.get("missing"):
             m = MISSING_BY_REQUEST.get(" ".join(str(r.get("request")).lower().split()))
             if m:
@@ -920,6 +984,9 @@ class PreFix:
         if not isinstance(self.flow, dict):
             return self.text_subs
         self.restore_links()
+        self.unused_mail_session()
+        self.selectors()
+        self.ad_container()
         self.uploads()
         self.files_under_folder_vars()
         self.sql_queries()
@@ -932,6 +999,100 @@ class PreFix:
         return self.text_subs
 
     _OPTIONAL_FIELDS = {"cmdb_ci", "asset_tag", "configuration_item"}
+
+    def unused_mail_session(self):
+        """'Sign in to the mailbox once' (IMAP) in a flow that only sends, each send with its own SMTP server: the
+        connect / disconnect pair goes, with the inputs only it used; the steps lines are numbered again."""
+        if not G.unused_mail_session(self.flow):
+            return
+        gone = ("ooa.email/connect", "ooa.email/disconnect")
+        ids = [s.get("id") for s, _ in F.walk(self.flow.get("steps"))]
+        refs = set()
+        for s, _ in F.walk(self.flow.get("steps")):
+            if s.get("action") in gone:
+                refs |= set(re.findall(r"\$\{?(\w+)", json.dumps(s.get("args"))))
+
+        def prune(steps):
+            out = []
+            for st in steps:
+                if isinstance(st, dict) and st.get("action") in gone:
+                    continue
+                if isinstance(st, dict):
+                    for k in ("children", "else", "finally", "default"):
+                        if isinstance(st.get(k), list):
+                            st[k] = prune(st[k])
+                    for k in ("elseIf", "catch", "cases"):
+                        for b in st.get(k) if isinstance(st.get(k), list) else []:
+                            if isinstance(b, dict) and isinstance(b.get("children"), list):
+                                b["children"] = prune(b["children"])
+                out.append(st)
+            return out
+        self.flow["steps"] = prune(self.flow["steps"])
+        if ids == [f"s{i}" for i in range(1, len(ids) + 1)]:
+            for i, (s, _) in enumerate(F.walk(self.flow.get("steps")), 1):
+                s["id"] = f"s{i}"
+        for n in sorted(refs):
+            _drop_unused_input(self.flow, n)
+        lines = self.rec.get("steps")
+        if isinstance(lines, list):
+            kept = [l for l in lines if str(l).partition(" -> ")[2].strip() not in gone]
+            out, k = [], 0
+            for l in kept:
+                m = re.match(r"^(\s*)\d+\.", str(l))
+                if m:
+                    k += 1
+                    l = m.group(1) + f"{k}." + str(l)[m.end():]
+                out.append(l)
+            self.rec["steps"] = out
+        self.text_subs += [(re.compile(r"(?:,? (?:then |and )?|^)(?:sign|log) (?:in|on)(?:to)? (?:to )?the (?:[\w-]+ )?"
+                                       r"mailbox(?: for sending)?(?: once)?(?:,|;| and| then)?\s*", re.I), " "),
+                           (re.compile(r",? (?:and )?(?:sign|log) out of the mailbox\b", re.I), "")]
+        self.notes.append("unused mailbox sign-in removed (the flow only sends)")
+
+    _SEL_NAMES = {"ooa.browser/extract_table": ("table_selector", "Selector of the table on the page."),
+                  "ooa.browser/extract_list": ("item_selector", "Selector of each repeated item on the page.")}
+
+    def selectors(self):
+        """A CSS selector the request does not give ('table#prices', '.product'): only the user (or a capture of
+        the page) knows it, so it is an input."""
+        for s, _ in F.walk(self.flow.get("steps")):
+            action, a = s.get("action") or "", s.get("args")
+            if action not in G.BROWSER_EXTRACT or not isinstance(a, dict):
+                continue
+            v = a.get("selector")
+            if isinstance(v, str) and v.strip() and not v.startswith("$") and G.norm(v) not in self.hay:
+                name, desc = self._SEL_NAMES[action]
+                a["selector"] = "$" + _add_input(self.flow, name, desc)
+                self.notes.append(f"guessed selector {v!r} -> {a['selector']}")
+            f = a.get("fields")
+            if isinstance(f, dict):
+                for col, sel in list(f.items()):
+                    if isinstance(sel, str) and sel.strip() and not sel.startswith("$") and \
+                            G.norm(sel) not in self.hay:
+                        slug = re.sub(r"[^a-z0-9]+", "_", str(col).lower()).strip("_") or "field"
+                        f[col] = "$" + _add_input(self.flow, slug + "_selector",
+                                                  f"Selector of the {col} inside each item.")
+                        self.notes.append(f"guessed selector {sel!r} -> {f[col]}")
+
+    def ad_container(self):
+        """'create the AD user in Employees': the OU is where the user is made (create_user container_dn), not
+        where the connection's searches start."""
+        steps = [s for s, _ in F.walk(self.flow.get("steps"))]
+        conn = [s for s in steps if s.get("action") == "ooa.active_directory/connect"]
+        made = [s for s in steps if s.get("action") == "ooa.active_directory/create_user"]
+        m = re.search(r"\bcreate (?:the|an|their) AD (?:user|account)s? in ([\w -]+?)\b(?: OU)?\s*(?:\(|,|;|\.|$)",
+                      self.req, re.I)
+        if not (conn and made and m) or len(conn) != 1:
+            return
+        bd = (conn[0].get("args") or {}).get("base_dn")
+        if not isinstance(bd, str) or not re.match(r"\s*OU=" + re.escape(m.group(1).strip()) + r"\b", bd, re.I):
+            return
+        if any("container_dn" in (s.get("args") or {}) for s in made):
+            return
+        del conn[0]["args"]["base_dn"]
+        for s in made:
+            s["args"]["container_dn"] = bd
+        self.notes.append("AD OU moved from the connection to create_user (container_dn)")
 
     def unsaid_item_fields(self):
         """'cmdb_ci': '$row.AssetTag' when the request never mentions an asset tag or configuration item: an
@@ -963,13 +1124,15 @@ class PreFix:
         """SQL against a database the request does not describe (its tables and columns are unknown): the query is
         the user's, an input named after what the step does; its parameters stay."""
         made = {}
+        dialect = {v for _, v in G.dialect_sql(self.flow, self.hay)}     # SQL of one kind of database
         for s, _ in F.walk(self.flow.get("steps")):
             action, a = s.get("action") or "", s.get("args")
             if not action.startswith(G.SQL_TOOLKITS) or not isinstance(a, dict):
                 continue
             for k in G.SQL_ARGS & set(a):
                 v = a[k]
-                if not isinstance(v, str) or v.strip().startswith("$") or G.sql_said(v, self.req):
+                if not isinstance(v, str) or v.strip().startswith("$") or \
+                        G.sql_said(v, self.req) and v not in dialect:
                     continue
                 if v not in made:
                     desc = str(s.get("description") or "run the query").strip().rstrip(".")
@@ -1259,7 +1422,7 @@ TEXT_FIXES = [
     (r"\bthis week's\s+", "the ", r"\bweek|hafte"),
     (r"\s+(?:this|every) week\b", "", r"\bweek|hafte"),
     (r"\blast night's backup\b", "the backup", r"\bnight\b|\braat\b"),
-    (r"\bevery morning\b", "every day", r"(?<![a-z])(?:daily|every day|roz)"),
+    (r"\bevery morning\b", "every day", r"^(?![\s\S]*(?<![a-z])(?:daily|every day|roz))|morning|subah"),
     (r"\s+every (?i:morning|evening|friday|monday)\b", "", r"\b(?:morning|evening|friday|monday|subah|shaam)"),
     (r"\bweekly\s+", "", r"\bweekly|every week|har hafte"),
     (r"\s+from today's mails\b", " from the mails", r"\btoday"),
@@ -1291,10 +1454,36 @@ TEXT_FIXES = [
     (r",?\s+every \d+ seconds\b", "", r"\bseconds?\b"),
     (r"\bthe claim reference\b", "the reference", r"claim"),
     (r"\bthat employee's manager\b", "their manager", r"employee"),
+    # the request's own words for a place
+    (r"\b(the|which) website\b", r"\1 portal", r"^(?![\s\S]*\bportal\b)|\bwebsite\b"),
     # file types a question / understand adds
     (r"\binvoice PDFs\b", "invoice attachments", r"(?i:pdf)"),
 ]
 _TEXT_FIXES = [(re.compile(p), r, re.compile(g, re.I)) for p, r, g in TEXT_FIXES]
+
+
+def said_back(rec, notes):
+    """Details the request gives that the clear rewrite left out: the OU and the first-sign-in password change of
+    a new AD user, the name of a file written per row ('in D:\\Legal\\outgoing named after the customer')."""
+    req = str(rec.get("request") or "")
+    fl = rec.get("flow") if isinstance(rec.get("flow"), dict) else {}
+    keys = [k for k in ("clear", "understand") if isinstance(rec.get(k), str) and
+            not (k == "understand" and rec.get("variables") is not None)]
+    m = re.search(r"\bcreate (?:the|an|their) AD user in ([\w -]+?) \((must change password)\)", req, re.I)
+    if m:
+        for k in keys:
+            t = rec[k]
+            if m.group(2) not in t and re.search(r"\bcreate the AD user(?= *[,;])", t):
+                rec[k] = re.sub(r"\bcreate the AD user(?= *[,;])", f"create the AD user in {m.group(1)} "
+                                                                     f"({m.group(2)})", t, count=1)
+                notes.append(f"{k}: AD OU and password change said back")
+    m = re.search(r"\b(?:in|into) ((?:[A-Za-z]:\\|\\\\)[^\s,;]+) (named after the [\w ]+?)(?=[,;.]|$| and\b)", req)
+    if m:
+        for k in keys:
+            t = rec[k]
+            if m.group(2) not in t and t.count(m.group(1)) == 1:
+                rec[k] = re.sub(re.escape(m.group(1)) + r"(?![\w\\])", lambda _: m.group(1) + " " + m.group(2), t)
+                notes.append(f"{k}: '{m.group(2)}' said back")
 
 
 def fix_words(rec, extra_subs, notes):
@@ -1366,6 +1555,7 @@ def fix_words(rec, extra_subs, notes):
             if "flow.description" in bad and isinstance(fl, dict):
                 fl["description"] = rec["clear"]
                 notes.append("flow description -> the clear rewrite")
+    said_back(rec, notes)
     if re.search(r"\b(?:let|tell|inform|notify)\b[^.]{0,20}\battendees\b", req, re.I) and \
             isinstance(rec.get("clear"), str) and "attendee" not in rec["clear"].lower() and isinstance(fl, dict) and \
             any((s.get("action") or "").endswith("/update_event") for s, _ in F.walk(fl.get("steps"))):

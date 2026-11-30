@@ -31,7 +31,16 @@ file the request does not name or an earlier step did not write. A file type fil
 dropped ("all files" -> no extension filter), subjects / bodies name no made-up company or link, and template text
 ("2 copy/copies", "hour(s)") is written out. The texts (clear, understand, facts, steps lines, flow / step / variable
 descriptions) only repeat the request and say "the download folder", "the policy PDF", "the printer" ... for a
-variable (never "the given folder"); a step-builder part's understand is its request. A value built from a row inside
+variable (never "the given folder"); a step-builder part's understand is its request. The rewrite of the request
+(clear, understand, the flow's description) names no file only the flow makes up: "save it as a new CSV file in
+D:\CRM" (the step still writes `D:\CRM\leads_unique.csv`). The format of a date text the flow reads
+(`ooa.datetime/parse`), a page selector (`$table_selector`, `$price_selector`), a sheet the request does not name (also
+"Sheet1") and SQL written for one kind of database when the request names none (GETDATE, date_trunc) are inputs; the
+database type input reads "Kind of database (for example sqlserver or postgresql)."; a SharePoint site is named only
+when the request names the site ("the Legal site"), not because "Finance" appears elsewhere. A flow that only sends
+mail (each send with its own SMTP server) has no IMAP "Connect to mailbox" / disconnect pair. A new AD user is made in
+the OU the request names (`container_dn`), and the clear text keeps "in Employees (must change password)" and
+"named after the customer". A value built from a row inside
 text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). Clarify
 records carry "missing". Records the fix cannot make faithful (a made-up Salesforce field, a guessed reply field, two
 made-up folders that would read the same, a made-up extraction field or reply column) are dropped: 71 of 3366. The fix

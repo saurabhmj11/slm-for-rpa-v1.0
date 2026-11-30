@@ -42,12 +42,15 @@ def test_detector_accepts_what_the_request_says():
     r = rec("Read D:\\Sales\\orders.csv, keep Quantity over 500, save D:\\Sales\\big.csv and mail it to a@b.com",
             [{"id": "s1", "action": "ooa.csv/read", "args": {"path": "D:\\Sales\\orders.csv"}, "out": {"table": "t"}},
              {"id": "s2", "action": "ooa.csv/write", "args": {"table": "$t", "path": "D:\\Sales\\big.csv"}},
-             {"id": "s3", "action": "ooa.csv/write", "args": {"table": "$t", "path": "D:\\Sales\\big_copy.csv"}},
+             {"id": "s3", "action": "ooa.csv/write", "description": "Save big_copy.csv",
+              "args": {"table": "$t", "path": "D:\\Sales\\big_copy.csv"}},
              {"id": "s4", "action": "ooa.email/send", "args": {"to": "a@b.com", "attachments": ["D:\\Sales\\big.csv"],
                                                              **MAIL}},
              {"id": "s5", "action": "ooa.json/get", "args": {"path": "data.quantity"}}],
-            clear="Read D:\\Sales\\orders.csv, save D:\\Sales\\big.csv and big_copy.csv, mail it to a@b.com.")
+            clear="Read D:\\Sales\\orders.csv, save D:\\Sales\\big.csv and a copy, mail it to a@b.com.")
     assert G.check_record(r) == []                    # said, a file made in a said folder, a JSON path
+    r["clear"] = "Read D:\\Sales\\orders.csv, save D:\\Sales\\big.csv and big_copy.csv, mail it to a@b.com."
+    assert ("text_detail", "clear", "", "big_copy.csv") in G.check_record(r)   # the rewrite names only the user's files
 
 
 def test_detector_step_builder_known_variables():
@@ -314,6 +317,95 @@ def test_round3_shared_item_is_called_what_the_request_calls_it():
     r, a = fixed(r)
     assert "budget_v3" not in json.dumps(r) and "finance" not in a["s1"]["local_path"].lower(), a["s1"]
     assert "the budget draft" in r["clear"] or "the workbook" in r["clear"], r["clear"]
+    assert G.check_record(r) == []
+
+
+def test_round4_db_type_date_format_and_sql_dialect():
+    r = rec("Every Friday pull last month's invoices from the sales database and mail the total to a@b.com",
+            [{"id": "s1", "action": "ooa.database/connect", "description": "Connect to the sales database",
+              "args": {"database_type": "sqlserver", "server": "$db_server"}},
+             {"id": "s2", "action": "ooa.database/query", "description": "Read last month's invoices",
+              "args": {"sql": "SELECT Amount FROM invoices WHERE invoice_date >= DATEADD(month, -1, GETDATE())"},
+              "out": {"table": "inv"}},
+             {"id": "s3", "action": "ooa.datetime/parse", "description": "Read its due date",
+              "args": {"text": "$inv.DueDate", "pattern": "dd/MM/yyyy"}, "out": {"value": "due"}},
+             {"id": "s4", "action": "ooa.email/send", "args": {"to": "a@b.com", "body": "${due}", **MAIL}}],
+            clear="Read last month's invoices from the SQL Server database, parse the due date (dd/MM/yyyy) and "
+                  "mail the total to a@b.com.")
+    assert {"flow_constant", "date_pattern", "dialect_sql"} <= set(kinds(r)), kinds(r)
+    r, a = fixed(r)
+    v = {x["name"]: x for x in r["flow"]["variables"]}
+    assert v["database_type"]["description"] == "Kind of database (for example sqlserver or postgresql).", v
+    assert a["s2"]["sql"].startswith("$") and a["s3"]["pattern"] == "$date_format", a
+    assert "dd/MM/yyyy" in v["date_format"]["description"] and "dd/MM/yyyy" not in r["clear"], r["clear"]
+    assert G.check_record(r) == []
+    said = rec("Parse the due date (dd/MM/yyyy) of a@b.com",
+               [{"id": "s1", "action": "ooa.datetime/parse", "args": {"text": "x", "pattern": "dd/MM/yyyy"}}])
+    assert "date_pattern" not in kinds(said)
+
+
+def test_round4_send_only_flow_has_no_mailbox_sign_in():
+    r = rec("Email each buyer in D:\\PO\\lines.csv",
+            [{"id": "s1", "action": "ooa.csv/read", "args": {"path": "D:\\PO\\lines.csv"}, "out": {"table": "t"}},
+             {"id": "s2", "action": "ooa.email/connect", "description": "Sign in to the billing mailbox once",
+              "args": {"imap_host": "$imap_host", "user": "$mail_user", "password": "$mail_password"}},
+             {"id": "s3", "action": "core/loop", "args": {"iterator": "table_rows", "over": "$t", "as": "ln"},
+              "children": [{"id": "s4", "action": "ooa.email/send", "args": {"to": "$ln.Email", **MAIL}}]},
+             {"id": "s5", "action": "ooa.email/disconnect", "args": {}}])
+    r["steps"] = ["1. Read it -> ooa.csv/read", "2. Sign in to the billing mailbox once -> ooa.email/connect",
+                  "3. For each line -> core/loop", "  4. Email the buyer -> ooa.email/send",
+                  "5. Sign out of the mailbox -> ooa.email/disconnect"]
+    r["flow"]["variables"] = [{"name": n, "type": "String", "direction": "input"} for n in
+                              ("imap_host", "mail_user", "mail_password", "smtp_host")]
+    assert "unused_session" in kinds(r)
+    r, a = fixed(r)
+    acts = [s["action"] for s, _ in FX.F.walk(r["flow"]["steps"])]
+    assert "ooa.email/connect" not in acts and "ooa.email/disconnect" not in acts, acts
+    assert [s["id"] for s, _ in FX.F.walk(r["flow"]["steps"])] == ["s1", "s2", "s3"]
+    assert r["steps"] == ["1. Read it -> ooa.csv/read", "2. For each line -> core/loop",
+                          "  3. Email the buyer -> ooa.email/send"], r["steps"]
+    assert {v["name"] for v in r["flow"]["variables"]} == {"mail_user", "mail_password", "smtp_host"}
+    assert G.check_record(r) == []
+
+
+def test_round4_output_names_sites_selectors_and_sheet1():
+    r = rec("dedupe D:\\CRM\\leads_import.csv by Email, read the table on https://x.example.com/p and upload "
+            "the file to SharePoint under Shared Documents/Reports; put the total on Teams (Finance > Payables)",
+            [{"id": "s1", "action": "ooa.csv/read", "args": {"path": "D:\\CRM\\leads_import.csv"}, "out": {"table": "t"}},
+             {"id": "s2", "action": "ooa.csv/write", "args": {"table": "$t", "path": "D:\\CRM\\leads_unique.csv"}},
+             {"id": "s3", "action": "ooa.browser/extract_table", "args": {"selector": "table#prices"}},
+             {"id": "s4", "action": "ooa.microsoft365/upload_file", "description": "Upload it to the Finance SharePoint site",
+              "args": {"local_path": "D:\\CRM\\leads_unique.csv", "remote_path": "Shared Documents/Reports/",
+                       "drive": "ourfirm.sharepoint.com:/sites/Finance"}},
+             {"id": "s5", "action": "ooa.microsoft365/excel_open", "args": {"remote_path": "$p", "sheet": "Sheet1"}}],
+            clear="Read D:\\CRM\\leads_import.csv, drop repeated Email rows, save it as D:\\CRM\\leads_unique.csv, "
+                  "open the workbook on sheet Sheet1 and upload it to the Finance SharePoint site.")
+    k = kinds(r)
+    assert "guessed_selector" in k and "text_detail" in k and "flow_constant" in k, k
+    r, a = fixed(r)
+    assert "leads_unique" not in r["clear"] and "a new CSV file in D:\\CRM" in r["clear"], r["clear"]
+    assert a["s2"]["path"] == "D:\\CRM\\leads_unique.csv"            # the flow still names the file it writes
+    assert a["s3"]["selector"] == "$table_selector" and a["s5"]["sheet"].startswith("$"), a
+    assert "Finance" not in json.dumps(r["flow"]["variables"]) and "Finance SharePoint" not in r["clear"]
+    assert "Sheet1" not in r["clear"], r["clear"]
+    assert G.check_record(r) == []
+    assert G.site_said("Legal", G.haystack({"request": "Read the list on the Legal site"}))
+    assert not G.site_said("Legal", G.haystack({"request": "merge C:\\Legal\\x pdfs, upload to sharepoint"}))
+
+
+def test_round4_said_back_and_request_words():
+    r = rec("for each new hire create the AD user in Employees (must change password) and email a@b.com; check "
+            "the price on the portal daily",
+            [{"id": "s1", "action": "ooa.active_directory/connect",
+              "args": {"url": "$ad_url", "bind_user": "$u", "password": "$p", "base_dn": "OU=Employees,DC=corp,DC=local"}},
+             {"id": "s2", "action": "ooa.active_directory/create_user", "args": {"username": "$h.U"}},
+             {"id": "s3", "action": "ooa.email/send", "args": {"to": "a@b.com", **MAIL}}],
+            clear="For each hire create the AD user, email a@b.com.",
+            understand="Check the price on the website every morning. Not said: which website.")
+    r, a = fixed(r)
+    assert "base_dn" not in a["s1"] and a["s2"]["container_dn"].startswith("$"), a
+    assert "create the AD user in Employees (must change password)," in r["clear"], r["clear"]
+    assert r["understand"] == "Check the price on the portal every day. Not said: which portal.", r["understand"]
     assert G.check_record(r) == []
 
 

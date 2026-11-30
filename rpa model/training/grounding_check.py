@@ -40,10 +40,10 @@ DETAIL_KEYS = {
     "board", "board_id", "workspace", "space", "space_key", "report", "report_path", "integration", "eib",
     "consumer_group", "server", "domain", "ou", "manager", "assignee", "approver", "user", "login",
     "from_contains", "sender", "from", "pattern", "location", "printer",
-    "target_ou_dn", "base_dn", "group_dn", "ou_dn", "dn", "user_dn", "extension", "database_type",
+    "target_ou_dn", "base_dn", "group_dn", "ou_dn", "dn", "user_dn", "extension", "database_type", "container_dn",
     "from_currency", "to_currency", "range", "documents",
 }
-DN_KEYS = {"target_ou_dn", "base_dn", "group_dn", "ou_dn", "dn", "user_dn", "ou"}
+DN_KEYS = {"target_ou_dn", "base_dn", "group_dn", "ou_dn", "dn", "user_dn", "ou", "container_dn"}
 # free text the flow sends or stores: checked for made-up links, paths, addresses, company and AD names
 TEXT_KEYS = {"subject", "body", "message", "text", "description", "short_description", "summary", "notes", "comment",
              "title", "name", "close_notes", "work_notes", "html", "content", "caption", "reply", "comments",
@@ -51,7 +51,7 @@ TEXT_KEYS = {"subject", "body", "message", "text", "description", "short_descrip
 # platform constants that translate a request word, not user details
 SYSTEM_VALUES = {
     "incident", "change_request", "sc_req_item", "sc_task", "problem", "sys_user", "sc_request", "task",
-    "inbox", "sent items", "sent", "drafts", "archive", "me", "primary", "sheet1", "localhost", "root",
+    "inbox", "sent items", "sent", "drafts", "archive", "me", "primary", "localhost", "root",
 }
 # fixed parts of a platform address, not user details (Workday custom report paths)
 SYSTEM_PREFIXES = ("/ccx/service/customreport2/${wd_tenant}/", "/ccx/service/customreport2/")
@@ -311,6 +311,60 @@ def db_type_said(value, hay):
     return any(_bounded(w, hay) for w in DB_WORDS.get(value.lower(), (value.lower(),)))
 
 
+DATE_PARSE_ACTIONS = {"ooa.datetime/parse"}
+BROWSER_EXTRACT = {"ooa.browser/extract_table", "ooa.browser/extract_list"}
+# SQL only one kind of database runs: the flow must know which database it talks to
+DIALECT_SQL = re.compile(r"\b(?:GETDATE|DATEADD|DATEDIFF|DATEFROMPARTS|ISNULL|IFNULL|NVL|SYSDATE|CURDATE|DATE_SUB|"
+                         r"date_trunc|now)\s*\(|\bTOP\s+\d+\b|::\w+|\bINTERVAL\s+'", re.I)
+
+
+def date_pattern_said(value, hay):
+    """The format of the date text to read ('dd/MM/yyyy') is said only when the request writes it."""
+    return norm(value) in hay
+
+
+def site_said(name, hay):
+    """A SharePoint site name is said when the request names the site ('the Legal site', 'Finance SharePoint',
+    'sites/HR'), not because the word appears elsewhere ('Finance > Payables' in Teams, C:\\Legal\\...)."""
+    n = re.escape(str(name).lower())
+    return re.search(rf"(?<![\w\\/])(?:{n}(?:'s)? (?:sharepoint|site|team site)\b|sharepoint (?:site )?(?:\(|'|\")?{n}\b|"
+                     rf"sites/{n}\b)", words_hay(hay)) is not None
+
+
+def unused_mail_session(fl):
+    """A mailbox connection (IMAP) no step uses: the flow only sends, and every send names its own SMTP server."""
+    steps = [s for s, _ in F.walk(fl.get("steps") if isinstance(fl, dict) else [])]
+    mail = [s for s in steps if str(s.get("action") or "").startswith("ooa.email/")]
+    if not any(s.get("action") == "ooa.email/connect" for s in mail):
+        return False
+    if any(s.get("action") not in ("ooa.email/connect", "ooa.email/disconnect", "ooa.email/send") for s in mail):
+        return False
+    for s in steps:
+        it = (s.get("args") or {}).get("iterator") if s.get("action") == "core/loop" else None
+        if isinstance(it, str) and it.startswith("ooa.email/"):
+            return False
+    return all((s.get("args") or {}).get("smtp_host") for s in mail if s.get("action") == "ooa.email/send")
+
+
+def dialect_sql(fl, hay):
+    """[(step id, sql)] of SQL written for one kind of database while the request names no kind (the database
+    type is the user's): the query is the user's too."""
+    out = []
+    steps = [s for s, _ in F.walk(fl.get("steps") if isinstance(fl, dict) else [])]
+    types = [(s.get("args") or {}).get("database_type") for s in steps if s.get("action") == "ooa.database/connect"]
+    if not types or all(isinstance(t, str) and not t.startswith("$") and db_type_said(t, hay) for t in types):
+        return out
+    for s in steps:
+        if not str(s.get("action") or "").startswith("ooa.database/"):
+            continue
+        for k in SQL_ARGS & set(s.get("args") or {}):
+            v = s["args"][k]
+            if isinstance(v, str) and not v.strip().startswith("$") and DIALECT_SQL.search(v) and \
+                    norm(v) not in hay:
+                out.append((s.get("id"), v))
+    return out
+
+
 def flow_constants(flow):
     """[(step id, key, value)] for every detail argument literal in the flow (nested args, iterator_args, fields)."""
     out = []
@@ -377,6 +431,10 @@ def detail_said(tok, hay, made=()):
     return grounded(tok, hay)
 
 
+REQUEST_TEXTS = ("clear", "understand", "flow.description")
+_SITE_IN_TEXT = re.compile(r"\b([\w-]+) SharePoint site\b|/sites/([\w-]+)")
+
+
 def record_texts(rec):
     """(where, text) for the texts a record trains on besides the flow's arguments."""
     out = []
@@ -407,7 +465,7 @@ def site_aliases(value):
 
 
 _GIVEN = re.compile(r"\bthe given (?:folder|file|path|site|team|channel)\b", re.I)
-_AWKWARD = re.compile(r"\bthe the\b|\bon the sheet[,.]|\bsave it as the file\b|\bas the file\b|"
+_AWKWARD = re.compile(r"\bthe the\b|\(for example the or\b|\bor the\)|\bon the sheet[,.]|\bsave it as the file\b|\bas the file\b|"
                       r"\bto the file\b to\b|\bfolder in the folder\b|\bin the folder in\b|\binto the folder folder\b|"
                       r"\bon the sheet\b(?! (?-i:[A-Z]))|\b(?:read|open) the sheet of\b|\b(?:index|file|workbook|folder|document|report|template|script) the [\w ]{0,20}(?:file|folder|workbook|document|report|script|PDF)\b|\bthe file file\b|\bthe folder folder\b|\(\s*\)|\s[,.](?=\s|$)", re.I)
 
@@ -438,6 +496,10 @@ def flow_issues(fl, hay):
         for key, val in all_values(s):
             v = val.strip()
             if not v or _FULL_REF.fullmatch(v):
+                continue
+            if key == "pattern" and action in DATE_PARSE_ACTIONS:
+                if not date_pattern_said(v, hay):
+                    issues.append(("date_pattern", s.get("id"), key, val))
                 continue
             if key in DETAIL_KEYS and not exempt(action, key, val):
                 if key == "extension" or key == "pattern" and v.startswith("*."):
@@ -492,6 +554,16 @@ def flow_issues(fl, hay):
         for k in custom_fields(s):
             if not _word_in(re.sub(r"__c$", "", k), words_hay(hay)):
                 issues.append(("flow_constant", s.get("id"), "field", k))
+        if action in BROWSER_EXTRACT:
+            a = s.get("args") or {}
+            sels = [a.get("selector")] + (list(a["fields"].values()) if isinstance(a.get("fields"), dict) else [])
+            for v in sels:
+                if isinstance(v, str) and v.strip() and not v.strip().startswith("$") and norm(v) not in hay:
+                    issues.append(("guessed_selector", s.get("id"), "selector", v))
+    if unused_mail_session(fl):
+        issues.append(("unused_session", "", "ooa.email/connect", ""))
+    for sid, v in dialect_sql(fl, hay):
+        issues.append(("dialect_sql", sid, "sql", v))
     return issues, invented, made | written
 
 
@@ -528,17 +600,23 @@ def check_record(rec):
             issues.append(("bare_ref_in_text", sid, k, v))
     for where, text in record_texts(rec):
         for tok in text_details(text):
-            if not detail_said(tok, hay, made):
+            # the rewrite of the request (clear, understand, the flow's description) names only the user's
+            # files; a file the flow writes is named by its steps
+            if not detail_said(tok, hay, () if where in REQUEST_TEXTS else made):
                 issues.append(("text_detail", where, "", tok))
         for v in invented:                       # a made-up flow value repeated in the text
             m = re.search(r"/sites/([\w-]+)", v)
-            said_site = bool(m) and _word_in(m.group(1), words_hay(hay))    # 'SharePoint (Legal)': name said
+            said_site = bool(m) and site_said(m.group(1), hay)             # 'SharePoint (Legal)': name said
             pats = ([] if said_site else site_aliases(v)) + ([re.compile(r"(?<![\w@.-])" + re.escape(v) + r"(?![\w@-])")]
                                       if len(v) >= 3 else [])
             if any(p.search(text) for p in pats) and v not in text_details(text):
                 issues.append(("text_detail", where, "", v))
         for bad in text_style_issues(text, hay):
             issues.append(("text_style", where, "", bad))
+        for m in _SITE_IN_TEXT.finditer(text):
+            name = m.group(1) or m.group(2)
+            if name.lower() not in ("the", "a", "our", "name", "sharepoint") and not site_said(name, hay):
+                issues.append(("text_detail", where, "", m.group(0)))   # a SharePoint site the request never names
     if rec.get("variables") is not None and rec.get("understand") and \
             norm(rec["understand"]) != norm(rec.get("request")):
         issues.append(("text_changed", "understand", "", rec["understand"]))   # a part's understand is its request
