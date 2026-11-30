@@ -474,18 +474,55 @@ KEY_WORDS = {"steps": "optimizer steps (SFT_ITERS / 4)", "chunks": "SFT_CHUNKS",
              "base": "base model (BASE, its step or its tokenizer)"}
 
 
-def read_state(f):
-    try:
-        return json.loads(Path(f).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def read_state(f, log=print, strict=True):
+    """state.json -> dict ({} when there is none). One that cannot be read (cut off while written by an older version,
+    a broken sync) falls back to state.json.bak, the state before the last write, with a note (at worst the last chunk
+    is trained again); with no usable backup the run stops and says what to do, never a silent new run that would
+    throw the saved chunks away. strict=False (the stamps of cells 6 / 6d): {} instead of stopping."""
+    f = Path(f)
+    if not f.exists():
         return {}
+    try:
+        st = json.loads(f.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            raise ValueError("not a JSON object")
+        return st
+    except (OSError, ValueError) as ex:
+        why = f"{type(ex).__name__}: {str(ex)[:120]}"
+    bak = f.with_name(f.name + ".bak")
+    try:
+        st = json.loads(bak.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError):
+        if not strict:
+            return {}
+        raise SystemExit(f"the run state {f} cannot be read ({why}) and there is no usable backup ({bak.name}). "
+                         f"Nothing was changed. To start this run over, delete {f} (the saved chunks are not used "
+                         "then); or put back a good copy of it and run again.")
+    log(f"note: the run state {f} cannot be read ({why}); continuing from the state before its last write "
+        f"({bak.name}: {st.get('done', 0)} chunk(s) done). At worst the last chunk is trained again.")
+    return st
 
 
 def write_state(f, state):
-    """state.json written whole or not at all (a session that ends while it is written keeps the old one)."""
+    """state.json written whole or not at all: a temporary file, flushed, then os.replace (a session or PC that stops
+    while it is written keeps the old one). The previous good state is kept as state.json.bak for read_state."""
     f = Path(f)
     tmp = f.with_name(f.name + ".tmp")
-    tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(state, indent=1))
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+    if f.exists():
+        try:
+            json.loads(f.read_text(encoding="utf-8"))           # only a readable state becomes the backup
+            shutil.copyfile(f, f.with_name(f.name + ".bak"))
+        except (OSError, ValueError):
+            pass
     os.replace(tmp, f)
 
 
@@ -829,7 +866,7 @@ def data_skip(drive_dir, stamp, want, outputs, force=False, base_dir=None, resta
     miss = missing_outputs(drive_dir, outputs)
     if miss:
         return False, "not on Drive yet: " + ", ".join(miss[:4])
-    old = read_state(Path(drive_dir) / stamp)
+    old = read_state(Path(drive_dir) / stamp, strict=False)
     if old and {k: v for k, v in old.items() if k not in ("platform", "time")} == \
             {k: v for k, v in want.items() if k not in ("platform", "time")}:
         return True, f"Drive already has it for the same inputs (made {old.get('time', '?')})"

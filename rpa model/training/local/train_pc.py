@@ -64,6 +64,7 @@ from sft_chunks import (NANOCHAT_COMMIT, NAN_STEPS, BASE_LRS, MOMENTUM_OLD, MOME
                         newest, copy_model, lr_for_chunk, lr_for_span, base_lrs_of, lr_flags, model_health,
                         optimizer_choice, nan_value, pinned_chat_sft, no_compile, data_sig, windows_kill_with_parent,
                         run_chunk, follow, chunk_bounds, chunk_command, prepare_work, chunk_data, data_after_chunk,
+                        read_state, write_state,
                         DATA_ORDER)
 
 TOKENS_PER_STEP = 32768          # Colab: SFT_SEQ 4096 x device batch 2 x 4 micro-batches; every mode keeps it
@@ -324,7 +325,7 @@ def nan_stop(state, state_f, k, why, loaded, log):
     """A chunk stopped because the training went nan: note it in the state and stop with what to do and send."""
     state.setdefault("nan_stops", []).append({"chunk": k, "why": why, "optimizer": "loaded" if loaded else "fresh",
                                               "time": time.strftime("%Y-%m-%d %H:%M")})
-    state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(state_f, state)
     fresh_too = any(e["chunk"] == k and e["optimizer"] == "fresh" for e in state["nan_stops"])
     if loaded:
         nxt = ("Run cell 5 again (train_pc.py again): this chunk is retried with a fresh optimizer state, the likely "
@@ -418,7 +419,7 @@ def main(argv=None):
     state_f = run_dir / "state.json"
     if (a.restart or a.measure) and run_dir.exists() and not a.check:
         shutil.rmtree(run_dir, ignore_errors=True)
-    state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {}
+    state = read_state(state_f)
     if colab and state and not a.measure:
         if a.restart:
             state = {}
@@ -628,7 +629,7 @@ def main(argv=None):
     elif not colab:
         state["views"] = views                               # same plan unless the data changed
     state.setdefault("base_lrs", base_lrs(rpa, src_root if full else None))   # one set of rates for every chunk
-    state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(state_f, state)
     log = run_dir / "train.log"
     threads = a.threads or (os.cpu_count() or 4) if (a.full_speed or gpu) else (a.threads or max(1, (os.cpu_count() or 2) - 1))
     prio = {}
@@ -705,7 +706,7 @@ def main(argv=None):
         state.setdefault("seconds_per_step", [])
         if sps:
             state["seconds_per_step"].append(round(sps, 2))
-        state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        write_state(state_f, state)
         shutil.rmtree(work, ignore_errors=True)
         h = (time.time() - t0) / 3600
         print(f"   chunk {k + 1} saved ({h * 60:.0f} min); about {h * (a.chunks - k - 1):.1f} h to go", flush=True)
@@ -720,7 +721,7 @@ def main(argv=None):
                       "seq": a.seq, "data_sig": state.get("data_sig"), "time": time.strftime("%Y%m%d_%H%M%S")}
     meta_f.write_text(json.dumps(m, indent=2), encoding="utf-8")
     state["result"] = str(last)
-    state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(state_f, state)
     print(f"\nTRAINED: {last / f'model_{fstep:06d}.pt'} (trained window {m.get('trained_window')}). "
           "Next: eval_pc.py scores it against the installed model and installs it only if it is better.")
     return 0

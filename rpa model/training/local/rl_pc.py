@@ -27,7 +27,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import rl_setup as RL                                          # noqa: E402  (one source of truth with Colab cell 9)
 from train_pc import (pick_tokenizer, NANOCHAT_COMMIT, newest, start_root, START_FROM, device_info, drive_id, data_sig,  # noqa: E402
-                      windows_kill_with_parent, local_origin, start_label, model_health, broken_message)
+                      windows_kill_with_parent, local_origin, start_label, model_health, broken_message,
+                      read_state, write_state)
 
 STEPS = 200                      # Colab cell 1 RL_STEPS
 PROMPTS = 2400                   # Colab RL_PROMPTS
@@ -117,7 +118,7 @@ def main(argv=None):
     state_f = run_dir / "state.json"
     if a.restart and run_dir.exists() and not a.check:
         shutil.rmtree(run_dir, ignore_errors=True)
-    state = json.loads(state_f.read_text(encoding="utf-8")) if state_f.exists() else {}
+    state = read_state(state_f)
     if state.get("finished"):                 # tested by cell 6 already: the next run starts fresh
         state = {}
     # always the newest model now (never the start of an older RL run in progress: after a refine was installed that
@@ -202,7 +203,7 @@ def main(argv=None):
         raise SystemExit("--samples must be a multiple of the device batch")
     cmd = [sys.executable, "-u", "-m", f"scripts.{script.stem}"] + args
     state.update(result=str(base / "chatrl_checkpoints" / "d8"), tokenizer=str(base / "tokenizer"), data=str(data))
-    state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(state_f, state)
     log = run_dir / "train.log"
     with open(log, "a", encoding="utf-8") as lf:
         lf.write(f"\n==== {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}\n")
@@ -235,7 +236,7 @@ def main(argv=None):
     rl_step = newest(base / "chatrl_checkpoints" / "d8")
     state.update(rl_step=rl_step, done=rc == 0 and rl_step == a.steps - 1,
                  install_step=(src_step or 0) + (rl_step or 0) + 1)
-    state_f.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(state_f, state)
     print(f"\nRL {'finished' if state['done'] else 'stopped'} at step {rl_step} | result {state['result']}")
     return rc
 

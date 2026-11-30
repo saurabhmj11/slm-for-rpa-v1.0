@@ -341,6 +341,35 @@ def test_data_skip():
         assert SC.code_sig(HERE, ("sft_chunks.py",)) != SC.code_sig(HERE, ("sft_setup.py",))
 
 
+def test_state_json_atomic_with_backup():
+    """state.json: tmp + os.replace, the previous good state kept as .bak; a corrupt state.json falls back to the
+    .bak with a note, and with no usable backup the run stops clearly (never a silent new run)."""
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "state.json"
+        assert SC.read_state(f) == {}
+        SC.write_state(f, {"done": 1})
+        assert not (Path(d) / "state.json.bak").exists() and not (Path(d) / "state.json.tmp").exists()
+        SC.write_state(f, {"done": 2})
+        assert SC.read_state(f) == {"done": 2}
+        assert json.loads((Path(d) / "state.json.bak").read_text()) == {"done": 1}
+        f.write_text('{"done": 3, "chu')                                       # cut off mid-write
+        notes = []
+        assert SC.read_state(f, log=notes.append) == {"done": 1} and "cannot be read" in notes[0]
+        SC.write_state(f, {"done": 3})                                          # a corrupt state never becomes the .bak
+        assert json.loads((Path(d) / "state.json.bak").read_text()) == {"done": 1}
+        f.write_text("[]")
+        (Path(d) / "state.json.bak").write_text("garbage")
+        try:
+            SC.read_state(f, log=notes.append)
+            raise RuntimeError("no usable state must stop")
+        except SystemExit as ex:
+            assert "no usable backup" in str(ex) and "delete" in str(ex)
+        assert SC.read_state(f, strict=False) == {}                             # a cell 6 / 6d stamp: just made again
+    src = (HERE / "local" / "train_pc.py").read_text(encoding="utf-8") + (HERE / "local" / "pretrain_pc.py").read_text(
+        encoding="utf-8") + (HERE / "local" / "rl_pc.py").read_text(encoding="utf-8")
+    assert 'state"].write_text(' not in src and "state_f.write_text(" not in src and "state_f.read_text(" not in src
+
+
 def test_drive_full_is_a_clear_stop(monkeypatch=None):
     """Drive full while a chunk is saved: no traceback, the .part folder removed, the state unchanged, the message
     says to empty the trash; the next try retrains only that chunk."""

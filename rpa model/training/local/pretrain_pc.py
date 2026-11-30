@@ -41,7 +41,7 @@ sys.path[:0] = [str(HERE.parent / "pretrain"), str(HERE.parent), str(HERE)]
 import base_setup as B                                         # noqa: E402
 import sft_setup as T                                          # noqa: E402
 from train_pc import (NANOCHAT_COMMIT, device_info, windows_kill_with_parent, model_health,  # noqa: E402
-                      nan_value)
+                      nan_value, read_state, write_state)
 
 PACK_NAME = "base_v6"
 
@@ -363,7 +363,7 @@ def main(argv=None):
     P = paths(rpa)
     dev, dev_name, mem, cap = device_info()
     gpu = dev == "cuda"
-    state = json.loads(P["state"].read_text(encoding="utf-8")) if P["state"].exists() else {}
+    state = read_state(P["state"])
     if a.restart and not a.check:
         shutil.rmtree(P["ckpt"], ignore_errors=True)
         state = {}
@@ -483,7 +483,7 @@ def main(argv=None):
         state = {"profile": profile, "started": time.strftime("%Y-%m-%d %H:%M"), "tokenizer_sha1": sha,
                  "nanochat": NANOCHAT_COMMIT}
     state["profile"]["dbs"] = profile["dbs"]
-    P["state"].write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(P["state"], state)
     while True:
         resume = healthy_resume_step(P["ckpt"])
         if resume is not None and resume >= it:
@@ -498,7 +498,7 @@ def main(argv=None):
         if watch.get("nan") or rc == B.NAN_EXIT:
             state.setdefault("nan_stops", []).append({"after_step": resume, "why": watch.get("nan"),
                                                       "time": time.strftime("%Y-%m-%d %H:%M")})
-            P["state"].write_text(json.dumps(state, indent=1), encoding="utf-8")
+            write_state(P["state"], state)
             last = healthy_resume_step(P["ckpt"])
             raise SystemExit(f"\nSTOPPED: the pretraining went unstable ({watch.get('nan') or 'nan'}). Nothing broken "
                              f"was saved; the newest good checkpoint is step {last}. Running again resumes from it "
@@ -520,7 +520,7 @@ def main(argv=None):
     pack = B.write_pack(P["work"], final, P["pack"], info=info, data_card=P["data"])
     state["finished"] = time.strftime("%Y-%m-%d %H:%M")
     state["pack"] = str(pack)
-    P["state"].write_text(json.dumps(state, indent=1), encoding="utf-8")
+    write_state(P["state"], state)
     shutil.rmtree(P["ckpt"], ignore_errors=True)               # the pack holds the final model
     print(f"\nPRETRAINED: {pack} (step {final}, {tokens / 1e9:.2f}B tokens). The current base and the installed "
           "model are unchanged. Next: MODE = \"full\" with BASE = \"v6\" in cell 1 trains the OOA model on it. The "
