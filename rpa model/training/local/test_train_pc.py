@@ -59,6 +59,19 @@ def test_render_settings_match_colab():
     assert P.TOKENS_PER_STEP == 4096 * 2 * 4                        # SFT_SEQ x SFT_DEVICE_BATCH x 4
 
 
+def test_colab_device_batch_1_keeps_tokens_per_step():
+    """The OOM advice SFT_DEVICE_BATCH = 1 used to halve the tokens per step (and the planned data): cell 7 now
+    passes SFT_TOKENS_PER_STEP, which does not depend on it; 1 row per pass means 8 micro-batches instead of 4."""
+    assert "SFT_TOKENS_PER_STEP = SFT_SEQ * 2 * 4" in COLAB and "_tps = SFT_TOKENS_PER_STEP" in COLAB
+    assert "SFT_DEVICE_BATCH * 4" not in COLAB
+    for dbs in (2, 1):
+        g = {"SFT_SEQ": 4096, "SFT_DEVICE_BATCH": dbs}
+        exec(re.search(r"^SFT_TOKENS_PER_STEP = .*$", COLAB, re.M).group(0), g)
+        assert g["SFT_TOKENS_PER_STEP"] == P.TOKENS_PER_STEP == 32768       # the in-progress run's value too
+        cmd = P.chunk_command("python", 4096, dbs, g["SFT_TOKENS_PER_STEP"], 10, (1.0, 0.0, 0.0), 0, False, P.BASE_LRS, 100)
+        assert f"--num-iterations={10 * 8 // dbs}" in " ".join(cmd), cmd
+
+
 STATS = {"beginner_train.jsonl": (10884, 1547), "long_train.jsonl": (3000, 2329), "business2_train.jsonl": (1440, 2208),
          "fix_train.jsonl": (6000, 1883), "synth_pattern.jsonl": (6290, 2305), "targeted_train.jsonl": (4000, 1088),
          "combos_train.jsonl": (2048, 1154), "tools_train.jsonl": (1498, 1063), "chains_train.jsonl": (832, 1212),

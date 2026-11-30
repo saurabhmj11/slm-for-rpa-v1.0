@@ -111,7 +111,11 @@ NUM_ITERS = P["tokens"] // P["total_batch"]
 
 # SFT (training on our use case)
 SFT_SEQ = 4096             # context window in tokens for SFT (was 2048): long flows fit whole instead of in parts
-SFT_DEVICE_BATCH = 2       # rows per GPU step; 2 x 4096 = the same tokens as 4 x 2048. If the T4 runs out of memory, use 1
+SFT_DEVICE_BATCH = 2       # rows per GPU pass; 2 x 4096 = the same tokens as 4 x 2048. If the T4 runs out of memory, use 1:
+                           # an optimizer step still reads SFT_TOKENS_PER_STEP (8 passes of 1 row instead of 4 of 2), so
+                           # the plan, the data and the schedule stay the same, only slower. Set it before a run starts:
+                           # a run in progress keeps the value it started with (cell 7 says so; RESTART_SFT starts over)
+SFT_TOKENS_PER_STEP = SFT_SEQ * 2 * 4    # tokens per optimizer step (4096 x 2 rows x 4 micro-batches), whatever SFT_DEVICE_BATCH
 ROW_CHARS = 6500 * SFT_SEQ // 2048    # longest training row in characters (filter and render)
 ROW_TOKENS = SFT_SEQ - 28             # longest training row in estimated tokens (render)
 SFT_EPOCHS = 2 if PROFILE == "smoke" else 6      # only for the old cells 10 and 12 (cell 7 now plans the mixture by budget)
@@ -549,7 +553,7 @@ print("training data:", SFT_DIR)
 # The data mix is planned for the real budget of the WHOLE run (SFT_STEPS optimizer steps x tokens per step), not
 # "epochs x repeats": every file gets a number of views per row; long / business rows at most 3, catalog questions at
 # least 3. The base model's own tokenizer sizes it (characters per token; v6 has its own tokenizer).
-_tps = SFT_SEQ * SFT_DEVICE_BATCH * 4
+_tps = SFT_TOKENS_PER_STEP    # constant: SFT_DEVICE_BATCH 1 means more micro-batches, not fewer tokens
 _cpt = _B7.plan_chars_per_token(os.path.join(os.environ["NANOCHAT_BASE_DIR"], "tokenizer"))
 print("base model:", os.environ["NANOCHAT_BASE_DIR"], "| characters per token:", _cpt or _T.CHARS_PER_TOKEN)
 # Every piece runs nanochat's chat_sft patched by sft_setup.patch_chat_sft (it stops if nanochat changed upstream):
