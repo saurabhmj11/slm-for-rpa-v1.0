@@ -270,9 +270,9 @@ def colab_problems(st, data, tok, tps, seq, dbs):
     return out
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok):
+def write_script(nano, data, views, smoltalk, seed, compile_ok, fixes=()):
     """nanochat/scripts/chat_sft_ooa.py for one chunk (sft_chunks.write_script, the same as Colab cell 7)."""
-    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent)
+    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent, fixes)
 
 
 def device_info():
@@ -607,7 +607,8 @@ def main(argv=None):
     if colab and not state:                  # the Colab run, continued here: its plan, its last chunk as chunk done-1
         cd = int(c_st.get("done", 0) or 0)
         state = {k_: c_st.get(k_) for k_ in ("steps", "chunks", "seq", "tokens_per_step", "lr", "smoltalk", "seed",
-                                              "views", "base_lrs", "data_order", "data_cursor", "data_sig")}
+                                              "views", "base_lrs", "data_order", "data_cursor", "data_sig",
+                                              "fixes")}
         state.update(mode="colab", base=colab_base(c_st), device_batch=dbs, start=str(c_root), start_d8=str(src_d8),
                      start_step=src_step, data=str(data), done=cd, started=time.strftime("%Y-%m-%d %H:%M"),
                      tokenizer=str(tok), install_step=a.steps, drive_origin=None, colab_started=c_st.get("started"),
@@ -623,7 +624,7 @@ def main(argv=None):
                  "start": str(src_root), "start_step": src_step, "lr": a.lr, "smoltalk": a.smoltalk, "data": str(data),
                  "data_sig": data_sig(data), "views": views, "done": 0, "started": time.strftime("%Y-%m-%d %H:%M"),
                  "tokenizer": str(tok), "seed": 1 if full else int(time.time()) % 100000 * 100 + 1,
-                 "data_order": DATA_ORDER, "data_cursor": 0,
+                 "data_order": DATA_ORDER, "data_cursor": 0, "fixes": list(T.FIXES),
                  "install_step": a.steps if full else src_step + a.steps,
                  "drive_origin": drive_id(src_root) or (local_origin(rpa) if src_root == rpa / "nanochat_base" else None)}
     elif not colab:
@@ -663,13 +664,15 @@ def main(argv=None):
         load_opt, why_opt = optimizer_choice(from_dir, from_step, a.optimizer, nan_before)
         print("   optimizer:", why_opt, flush=True)
         seed_k, data_start = chunk_data(state, k)
-        write_script(nano, data, views, a.smoltalk, seed_k, compile_ok=not a.no_compile)
+        fixes = state.get("fixes") or ()          # a run started before the fixes keeps the patch it started with
+        write_script(nano, data, views, a.smoltalk, seed_k, compile_ok=not a.no_compile, fixes=fixes)
         data_out = work / "data_cursor.json"
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(HERE.parent), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", NANOCHAT_DTYPE=dtype, OMP_NUM_THREADS=str(1 if gpu else threads),
                    OOA_STEP_OFFSET=str(bounds[k]), OOA_DATA_START=str(data_start), OOA_DATA_OUT=str(data_out))
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
-                            load_opt, state["base_lrs"], 100 if gpu else -1, None if gpu else "cpu")
+                            load_opt, state["base_lrs"], 100 if gpu else -1, None if gpu else "cpu",
+                            exact="steps_exact" in fixes)
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, a.steps, bounds[k], prio, watch)

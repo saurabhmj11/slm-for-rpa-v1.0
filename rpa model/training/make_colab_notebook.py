@@ -570,6 +570,9 @@ print("base model:", os.environ["NANOCHAT_BASE_DIR"], "| characters per token:",
 #  - step guard: a step where a micro-batch loss or the (unscaled) gradients are not finite is skipped, the model
 #    unchanged ("OOA SKIP" lines); float16's GradScaler scale is never let below 1 (a collapsed scale turned every
 #    weight nan without being noticed). The loss line shows gnorm / scale / skipped.
+#  - a NEW run (not one already in progress: it keeps the patch it started with) also gets sft_setup.FIXES: exactly
+#    the planned steps per piece with no step at lr 0, and in float16 a lower embedding lr, gradient clipping at 1.0,
+#    the GradScaler continued across pieces, max |wte| at each validation ("OOA wte"), all-masked micro-batches not run.
 #  - NaN guard: 5 such steps in a row, 50 skipped steps in a row, or a validation that is not a number stop the piece
 #    before it saves anything ("OOA NAN STOP", saying whether the weights themselves are finite); it is tried once
 #    more with a fresh optimizer state, and never saved. If it stops again, the PC notebook's MODE "colab" can finish

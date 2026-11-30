@@ -589,6 +589,112 @@ def test_tiny_cpu_run_with_a_session_break():
         assert res == {"status": "finished", "trained_now": 0} and "already finished" in out
 
 
+SESSION_FIX = """
+import sys, json
+sys.path.insert(0, {here!r})
+import sft_chunks as SC
+r = SC.colab_sft({base!r}, {data!r}, {steps}, 2, 128, 1, {tps}, smoltalk=0, nano={nano!r}, training_dir={here!r},
+                 chars_per_token=20.0,  # a list long enough for every step (the tiny rows are ~15 tokens)
+                 work={work!r}, eval_every=-1, device_type="cpu", compile_ok=False, stop_after=1, every=1)
+print("RESULT", json.dumps({{"status": r["status"], "trained_now": r["trained_now"]}}))
+"""
+
+
+def test_fixes_only_for_new_runs_patch():
+    """A run that started before the fixes (no state["fixes"]) gets exactly the patch it started with; a new run's
+    state carries sft_setup.FIXES."""
+    if not NANO or not Path(NANO, "scripts/chat_sft.py").exists():
+        print("  (skipped: set NANOCHAT_DIR to the pinned nanochat)")
+        return
+    src = Path(NANO, "scripts/chat_sft.py").read_text(encoding="utf-8")
+    old = T.patch_chat_sft(src, "/d", {"a.jsonl": 1.0})
+    for mark in ("OOA EMPTY", "_ooa_k", "OOA fp16", T.WTE_MARK, "ooa_scaler", "OOA_TEST_SPIKE"):
+        assert mark not in old, mark
+    assert T.PROGRESS_OLD in old and T.SCALER_OLD in old
+    new = T.patch_chat_sft(src, "/d", {"a.jsonl": 1.0}, fixes=T.FIXES)
+    compile(new, "chat_sft_ooa.py", "exec")
+    assert T.PROGRESS_NEW in new and T.SCALER_NEW in new and T.FP16_LR in new and T.META_SCALER in new
+    assert new.index(T.FP16_LR) < new.index(T.OPT_SETUP_ANCHOR) and "_g.mul_(1.0 / (_ooa_gnorm + 1e-6))" in new
+    cmd = " ".join(SC.chunk_command("p", 128, 1, 128, 5, (1.0, 1.0, 1.0), 0, False, SC.BASE_LRS, -1, exact=True))
+    assert "--num-iterations=6" in cmd                                        # 5 steps x 1 micro-batch + 1
+    assert "--num-iterations=5" in " ".join(SC.chunk_command("p", 128, 1, 128, 5, (1.0, 1.0, 1.0), 0, False,
+                                                             SC.BASE_LRS, -1))
+    try:
+        T.patch_chat_sft(src.replace(T.SCALER_OLD, "scaler = None\n"), "/d", {"a.jsonl": 1.0}, fixes=T.FIXES)
+        raise RuntimeError("a missing anchor must stop the patch")
+    except AssertionError as ex:
+        assert "changed upstream" in str(ex)
+
+
+def _fix_run(t, steps, tps, dtype="float32", **inject):
+    nano, base, data, env = tiny_setup(t)
+    env = dict(env, NANOCHAT_DTYPE=dtype)
+    code = SESSION_FIX.format(here=str(HERE), base=str(base), data=str(data), nano=str(nano), work=str(t / "w1"),
+                              steps=steps, tps=tps)
+    r = subprocess.run([sys.executable, "-c", code], env=dict(env, **inject), capture_output=True, text=True,
+                       timeout=1200)
+    assert r.returncode == 0, r.stdout[-4000:] + r.stderr[-4000:]
+    log1 = (t / "w1/train.log").read_text(encoding="utf-8")
+    code2 = code.replace("stop_after=1", "stop_after=None").replace(str(t / "w1"), str(t / "w2"))
+    r2 = subprocess.run([sys.executable, "-c", code2], env=env, capture_output=True, text=True, timeout=1200)
+    assert r2.returncode == 0, r2.stdout[-4000:] + r2.stderr[-4000:]
+    log2 = (t / "w2/train.log").read_text(encoding="utf-8")
+    st = json.loads((base / "sft_run/state.json").read_text(encoding="utf-8"))
+    return base, st, log1, log2, r.stdout + r2.stdout
+
+
+def test_tiny_cpu_run_new_run_fixes():
+    """A NEW run (state["fixes"] = sft_setup.FIXES), one micro-batch per step (accum 1), 2 chunks of 3 steps, float32:
+    each chunk trains exactly 3 steps and its last step has a learning rate above 0 (before: 2 steps, the last at lr
+    0); an all-masked micro-batch is not run (its step is skipped, no nan); a gradient spike is clipped; max |wte| is
+    printed with the validation."""
+    if not NANO or not Path(NANO, "scripts/chat_sft.py").exists():
+        print("  (skipped: set NANOCHAT_DIR to the pinned nanochat)")
+        return
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        print("  (skipped: no torch)")
+        return
+    with tempfile.TemporaryDirectory() as t:
+        base, st, log1, log2, out = _fix_run(Path(t), 6, 128, OOA_TEST_EMPTY="1:1", OOA_TEST_SPIKE="2:1")
+        assert st["fixes"] == list(T.FIXES) and st["finished"], st
+        for log in (log1, log2):
+            steps = re.findall(r"^step (\d+) \(.*?\| lrm: ([0-9.]+)", log, re.M)
+            assert [int(s) for s, _ in steps] == [1, 2, 3], steps                 # exactly the chunk's 3 steps
+            assert float(steps[-1][1]) > 0, steps                                  # the last step still learns
+            assert T.WTE_MARK + ": step 3 | max |wte|" in log, log[-2000:]
+        assert "OOA EMPTY step 00001: micro-batch 1 has no target token" in log1, log1[-3000:]
+        assert T.SKIP_MARK + " step 00001: no micro-batch had a target token" in log1
+        assert "steps with clipped gradients: " in log1 and "steps with clipped gradients: 0" not in log1
+        assert "loss: nan" not in log1 + log2 and T.NAN_MARK not in log1 + log2
+        d8 = base / "chatsft_checkpoints" / SC.base_tag(base)
+        assert T.check_model_dir(d8) == (6, [])
+
+
+def test_tiny_cpu_run_float16_scaler_and_embedding_lr():
+    """float16 (as on the T4; here on the CPU): the embedding lr is lowered to FP16_EMBEDDING_LR in effect, the
+    GradScaler starts at FP16_INIT_SCALE, its state is saved in the chunk's meta and chunk 2 continues from it."""
+    if not NANO or not Path(NANO, "scripts/chat_sft.py").exists():
+        print("  (skipped: set NANOCHAT_DIR to the pinned nanochat)")
+        return
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        print("  (skipped: no torch)")
+        return
+    with tempfile.TemporaryDirectory() as t:
+        base, st, log1, log2, out = _fix_run(Path(t), 4, 256, dtype="float16")
+        assert "OOA fp16: embedding lr" in log1 and "OOA fp16: embedding lr" in log2, log1[-3000:]
+        m = re.search(r"OOA fp16: embedding lr \S+ -> \S+ \(effective \S+ -> ([0-9.]+),", log1)
+        assert m and abs(float(m.group(1)) - T.FP16_EMBEDDING_LR) < 1e-3, log1[-3000:]
+        assert f"GradScaler starts at scale {T.FP16_INIT_SCALE:g}" in log1, log1[-3000:]
+        assert "GradScaler continues at scale" in log2, log2[-3000:]
+        d8 = base / "chatsft_checkpoints" / SC.base_tag(base)
+        meta = json.loads((d8 / "meta_000004.json").read_text(encoding="utf-8"))
+        assert meta["compute_dtype"] == "float16" and meta["ooa_scaler"]["scale"] >= T.SCALE_FLOOR
+
+
 if __name__ == "__main__":
     import inspect
     failed = 0

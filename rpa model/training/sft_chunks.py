@@ -160,12 +160,14 @@ def lr_flags(lrs):
 
 
 def chunk_command(python, seq, device_batch, tokens_per_step, steps_k, span, from_step, load_optimizer, base_lrs,
-                  eval_every, device_type=None, model_tag="d8"):
-    """The chat_sft_ooa command of one chunk (the PC and Colab run the same one)."""
+                  eval_every, device_type=None, model_tag="d8", exact=False):
+    """The chat_sft_ooa command of one chunk (the PC and Colab run the same one). exact (a new run's "steps_exact"
+    fix): steps_k x accum + 1 micro-batches, so nanochat (which counts the prefetched micro-batch) trains exactly
+    steps_k steps also with one micro-batch per step (it stopped one step short there)."""
     lr0, wd, final = span
     accum = tokens_per_step // (seq * device_batch)
     cmd = [python, "-m", "scripts.chat_sft_ooa", f"--max-seq-len={seq}", f"--device-batch-size={device_batch}",
-           f"--total-batch-size={tokens_per_step}", f"--num-iterations={steps_k * accum}",
+           f"--total-batch-size={tokens_per_step}", f"--num-iterations={steps_k * accum + (1 if exact else 0)}",
            f"--eval-every={eval_every}", f"--eval-tokens={seq * device_batch * 8}", "--chatcore-every=-1",
            "--run=dummy", f"--init-lr-frac={lr0:.6f}", f"--warmdown-ratio={wd:.6f}", f"--final-lr-frac={final:.6f}",
            f"--model-tag={model_tag}", f"--model-step={from_step}", f"--load-optimizer={int(load_optimizer)}"] \
@@ -262,10 +264,10 @@ def data_after_chunk(state, out_file, start):
     return rec
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir):
+def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fixes=()):
     """nanochat/scripts/chat_sft_ooa.py: the pinned chat_sft.py patched by sft_setup.patch_chat_sft (window fix, the
-    mixture, NaN guard) + the run-wide Muon momentum ramp; tasks/ooa.py from training_dir (the original chat_sft.py
-    stays untouched)."""
+    mixture, NaN guard; fixes: the run's state["fixes"], sft_setup.FIXES for a new run) + the run-wide Muon momentum
+    ramp; tasks/ooa.py from training_dir (the original chat_sft.py stays untouched)."""
     s = pinned_chat_sft(nano)
     missing = [k for k, a in {"window": T.WINDOW_ANCHOR, "meta": T.META_ANCHOR, "tasks start": T.TASKS_START,
                               "tasks end": T.TASKS_END, "import": T.IMPORT_ANCHOR, "loader": T.LOADER_OLD,
@@ -273,7 +275,7 @@ def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir):
                               "validation line": T.VAL_ANCHOR}.items() if a not in s]
     if missing:
         raise SystemExit(f"chat_sft.py does not match the pinned nanochat; missing: {missing}")
-    s = T.patch_chat_sft(s, Path(data).as_posix(), views, smoltalk_rows=smoltalk, seed=seed)
+    s = T.patch_chat_sft(s, Path(data).as_posix(), views, smoltalk_rows=smoltalk, seed=seed, fixes=fixes)
     if s.count(MOMENTUM_OLD) != 1:
         raise SystemExit("chat_sft.py is not the expected version (Muon momentum line)")
     s = s.replace(MOMENTUM_OLD, MOMENTUM_NEW, 1)                # chunk k continues the momentum ramp of chunk k-1
@@ -679,7 +681,7 @@ def colab_sft(base_dir, data, steps, chunks, seq, device_batch, tokens_per_step,
             shutil.move(str(ck), str(kept))
             print("previous model kept in", kept)
         state = dict(settings, views=views, base_lrs=base_lrs_of(base_d8), done=0, finished=False,
-                     started_by_restart=bool(restart), data_order=DATA_ORDER, data_cursor=0,
+                     started_by_restart=bool(restart), data_order=DATA_ORDER, data_cursor=0, fixes=list(T.FIXES),
                      started=time.strftime("%Y-%m-%d %H:%M"), previous_kept=str(kept) if kept else None,
                      chunk_log=[], nan_stops=[], seconds_per_step=[])
         write_state(state_f, state)
@@ -717,14 +719,15 @@ def colab_sft(base_dir, data, steps, chunks, seq, device_batch, tokens_per_step,
         print("   optimizer:", why_opt, flush=True)
         prepare_work(wb, from_dir, from_step, tok, tag)
         seed_k, data_start = chunk_data(state, k)
-        write_script(nano, data, state["views"], settings["smoltalk"], seed_k, compile_ok, training_dir)
+        fixes = state.get("fixes") or ()          # a run started before the fixes keeps the patch it started with
+        write_script(nano, data, state["views"], settings["smoltalk"], seed_k, compile_ok, training_dir, fixes)
         data_out = work / "data_cursor.json"
         data_out.unlink(missing_ok=True)
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(training_dir), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", OOA_STEP_OFFSET=str(bounds[k]), OOA_DATA_START=str(data_start),
                    OOA_DATA_OUT=str(data_out))
         cmd = chunk_command(python, seq, device_batch, tokens_per_step, steps_k, span, from_step, load_opt,
-                            state["base_lrs"], eval_every, device_type, tag)
+                            state["base_lrs"], eval_every, device_type, tag, exact="steps_exact" in fixes)
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, settings["steps"], bounds[k], {}, watch, every)

@@ -238,8 +238,8 @@ VAL_ANCHOR = '        print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
 #    never counted for the NaN guard, and the printed loss (a running average) stayed nan for good after one nan step.
 #    -> every micro-batch's loss is checked; a step with one that is not a number is skipped and printed (SKIP_MARK:
 #    which micro-batch, the gradient norm, the scale), and the running average leaves it out.
-#  - no gradient clipping: what broke the weights is the scale collapse above, not large real gradients (Muon
-#    normalises its updates anyway); clipping would change the training against the chunks already trained.
+#  - no gradient clipping in runs that started before FIXES (clipping would change their training against the chunks
+#    already trained); NEW runs clip at CLIP_NORM ("fp16_safety", below).
 # A skipped step changes nothing in the model or the optimizer state (no optimizer step, the gradients are dropped);
 # with float16 the scale still drops (scaler.update with the step marked as overflowed), never below the floor.
 MICRO_ANCHOR = ("    for micro_step in range(grad_accum_steps):\n        loss = model(x, y)\n"
@@ -356,6 +356,94 @@ VAL_GUARD = f'''        if not _ooa_math.isfinite(val_bpb):   # OOA: the model g
 '''
 
 
+# --- fixes for NEW runs (sft_chunks stores the list in a new run's state["fixes"]; a run that started without them
+# keeps exactly the patch it started with, so its remaining chunks train as its first ones did) -----------------------
+# "steps_exact": chunk_command asks for steps x accum + 1 micro-batches and a step's learning rate is the schedule at
+#   the START of the step (progress = step / steps). Before, nanochat's progress came from the prefetched micro-batch:
+#   with one micro-batch per step (accum 1, a big GPU) the chunk stopped one step short, and with any accum the last
+#   step of the run was taken at progress 1.0, i.e. learning rate 0 (a wasted step).
+# "fp16_safety" (an external review of the T4 float16 runs, checked against nanochat 92d63d4):
+#   - nanochat scales the AdamW learning rates by (d_model / 768) ** -0.5: 1.22 for our d_model 512, so the inherited
+#     embedding lr 0.3 is 0.37 in effect (x init_lr_frac). A large embedding step grows wte, and float16 activations
+#     (max 65504) overflow from the embeddings on: in float16 the effective embedding lr is lowered to
+#     FP16_EMBEDDING_LR (value embeddings follow, nanochat gives them half of it).
+#   - gradient clipping at CLIP_NORM after the unscale (float16 and bfloat16): the total norm of the UNSCALED
+#     gradients is computed anyway (step guard); over CLIP_NORM every gradient tensor is scaled by CLIP_NORM / norm
+#     in place before optimizer.step. Muon orthogonalises its update (its size does not follow the gradient's) and
+#     AdamW divides by its running RMS, so clipping changes only how much one spike weighs in the momentum.
+#   - the GradScaler starts each chunk where the chunk before ended (its state is saved in the checkpoint meta as
+#     "ooa_scaler"), the first chunk at FP16_INIT_SCALE instead of 65536 (fewer overflow skips at the start); on a CPU
+#     the scaler runs too (GradScaler(device_type)).
+#   - max |wte| (and value embeddings) printed with every validation ("OOA wte"), to see an embedding blow-up coming.
+#   - a micro-batch whose targets are all masked (no assistant token: its mean loss is 0/0 = nan) is not run: zero
+#     gradients, not counted in the step's loss; a step with no micro-batch left is skipped.
+FIXES = ("steps_exact", "fp16_safety")
+FP16_EMBEDDING_LR = 0.08             # effective embedding lr in float16 (after the d_model scale, before init_lr_frac)
+CLIP_NORM = 1.0
+FP16_INIT_SCALE = 4096.0
+WTE_MARK = "OOA wte"
+PROGRESS_OLD = "        progress = max(progress, approx_progress) # only increase progress monotonically\n"
+PROGRESS_NEW = ("        progress = step / _ooa_k  # OOA steps_exact: the schedule at the start of this step (never 1.0, "
+                "never lr 0)\n")
+OPT_SETUP_ANCHOR = ("optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, "
+                    "embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)\n")
+FP16_LR = f'''if COMPUTE_DTYPE == torch.float16:   # OOA fp16_safety: nanochat scales AdamW lrs by (d_model/768)^-0.5
+    _ooa_dscale = (orig_model.config.n_embd / 768) ** -0.5
+    _ooa_emb = min(args.embedding_lr, {FP16_EMBEDDING_LR!r} / _ooa_dscale)
+    if _ooa_emb < args.embedding_lr:
+        _ooa_e0, _ooa_e1 = args.embedding_lr * _ooa_dscale, _ooa_emb * _ooa_dscale
+        print0(f"OOA fp16: embedding lr {{args.embedding_lr:g}} -> {{_ooa_emb:.4g}} (effective {{_ooa_e0:.3g}} -> "
+               f"{{_ooa_e1:.3g}}, d_model scale {{_ooa_dscale:.3f}})")
+        args.embedding_lr = _ooa_emb
+'''
+SCALER_OLD = "scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None\n"
+SCALER_NEW = f'''scaler = torch.amp.GradScaler(device_type, init_scale={FP16_INIT_SCALE!r}) if COMPUTE_DTYPE == torch.float16 else None
+if scaler is not None and isinstance(meta.get("ooa_scaler"), dict) and meta["ooa_scaler"].get("scale"):
+    _ooa_sc = dict(meta["ooa_scaler"], scale=max(float(meta["ooa_scaler"]["scale"]), {SCALE_FLOOR!r}))
+    scaler.load_state_dict(_ooa_sc)   # OOA fp16_safety: the scale the chunk before ended with
+    print0(f"OOA fp16: GradScaler continues at scale {{scaler.get_scale():g}} (saved by the chunk before)")
+elif scaler is not None:
+    print0(f"OOA fp16: GradScaler starts at scale {{scaler.get_scale():g}}")
+'''
+META_SCALER = ('                "ooa_scaler": scaler.state_dict() if scaler is not None and scaler.is_enabled() else None,'
+               ' # OOA: the GradScaler state the next chunk continues\n')
+WTE_PRINT = f'''        _ooa_wte = float(orig_model.transformer.wte.weight.detach().abs().max())   # OOA fp16_safety monitor
+        _ooa_ve = max((float(p.detach().abs().max()) for p in orig_model.value_embeds.parameters()), default=0.0)
+        print0(f"{WTE_MARK}: step {{step}} | max |wte| {{_ooa_wte:.4g}} | max |value embeds| {{_ooa_ve:.4g}}")
+'''
+MICRO_FIX = ("    _ooa_losses = []   # OOA: every micro-batch's loss (chat_sft looked at the last one only)\n"
+             "    for micro_step in range(grad_accum_steps):\n"
+             "        if (step + 1, micro_step + 1) in _ooa_inject_empty:   # OOA test hook (env OOA_TEST_EMPTY)\n"
+             "            y = torch.full_like(y, -1)\n"
+             "        if not bool((y >= 0).any()):   # OOA fp16_safety: no target (all masked): its loss would be nan\n"
+             "            _ooa_empty[0] += 1\n"
+             "            print0(f\"OOA EMPTY step {step + 1:05d}: micro-batch {micro_step + 1} has no target token: "
+             "not run ({_ooa_empty[0]} in this run)\")\n"
+             "            loss = orig_model.lm_head.weight.sum() * 0.0   # zero gradients, no nan\n"
+             "        else:\n"
+             "            loss = model(x, y)\n"
+             "            if (step + 1, micro_step + 1) in _ooa_inject:   # OOA test hook (env OOA_TEST_NAN): a nan loss\n"
+             "                loss = loss * float(\"nan\")\n"
+             "            if (step + 1, micro_step + 1) in _ooa_inject_spike:   # OOA test hook (env OOA_TEST_SPIKE)\n"
+             "                loss = loss * 1000.0\n"
+             "            _ooa_losses.append(loss.detach().float())\n"
+             "        train_loss = loss.detach() # for logging\n")
+CLIP_OLD = ("    else:\n        _ooa_skip_run[0] = 0\n        if scaler is not None:\n            scaler.step(optimizer)\n")
+CLIP_NEW = (f"    else:\n        _ooa_skip_run[0] = 0\n"
+            f"        if _ooa_gnorm > {CLIP_NORM!r}:   # OOA fp16_safety: clip the (unscaled) gradients before the step\n"
+            f"            for _g in _ooa_g:\n                _g.mul_({CLIP_NORM!r} / (_ooa_gnorm + 1e-6))\n"
+            f"            _ooa_clipped[0] += 1\n"
+            f"        if scaler is not None:\n            scaler.step(optimizer)\n")
+STEP_SETUP_FIX = ('_ooa_k = max(1, (args.num_iterations - 1) // grad_accum_steps)   # OOA steps_exact: steps of '
+                  'this chunk\n_ooa_empty = [0]\n_ooa_clipped = [0]\n'
+                  '_ooa_inject_empty = {tuple(int(v) for v in _p.split(":")) for _p in os.environ.get("OOA_TEST_EMPTY", '
+                  '"").split(",") if _p}\n'
+                  '_ooa_inject_spike = {tuple(int(v) for v in _p.split(":")) for _p in os.environ.get("OOA_TEST_SPIKE", '
+                  '"").split(",") if _p}\n')
+END_FIX = ('print0(f"OOA: micro-batches without a target not run: {_ooa_empty[0]}; steps with clipped gradients: '
+           '{_ooa_clipped[0]}")\n')
+
+
 def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
     """The code that replaces chat_sft's train / val task lists: one OOADialogues per file with its views."""
     lines = ["import os as _os",
@@ -375,10 +463,33 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
     return "\n".join(lines)
 
 
-def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True):
+def opt_fix(opt):
+    """OPT_NEW with the fp16_safety changes: no stack of an empty loss list, a step with no micro-batch left is
+    skipped, the gradients are clipped at CLIP_NORM before the optimizer step."""
+    for a, b in (("    _ooa_v = torch.cat([torch.stack(_ooa_losses), _ooa_gn.reshape(1).float()])\n",
+                  "    _ooa_v = torch.cat([torch.stack(_ooa_losses) if _ooa_losses else _ooa_gn.new_zeros(0).float(),\n"
+                  "                        _ooa_gn.reshape(1).float()])\n"),
+                 ("    if not _ooa_loss_bad:\n        _ooa_step_loss[0] =",
+                  "    if not _ooa_loss_bad and len(_ooa_vals) > 1:\n        _ooa_step_loss[0] ="),
+                 ("    if _ooa_loss_bad or _ooa_grad_bad or _ooa_found > 0:\n",
+                  "    if _ooa_loss_bad or _ooa_grad_bad or _ooa_found > 0 or not _ooa_losses:\n"),
+                 ("               + f\"gradient norm {_ooa_gnorm:.4g}\"\n",
+                  "               + (\"no micro-batch had a target token; \" if not _ooa_losses else \"\")\n"
+                  "               + f\"gradient norm {_ooa_gnorm:.4g}\"\n"),
+                 (CLIP_OLD, CLIP_NEW)):
+        assert opt.count(a) == 1, "OPT_NEW changed: " + a.strip()[:60]
+        opt = opt.replace(a, b, 1)
+    return opt
+
+
+def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, fixes=()):
     """chat_sft.py text (pinned nanochat) -> the patched text. Raises AssertionError when an anchor is missing
     (nanochat changed upstream): the notebook must stop rather than train without the window fix.
-    window_fix=False leaves the window as nanochat has it (only for the comparison test)."""
+    window_fix=False leaves the window as nanochat has it (only for the comparison test).
+    fixes: the FIXES a NEW run trains with (its state["fixes"]); () gives exactly the patch of the runs before them."""
+    fixes = set(fixes or ())
+    unknown = fixes - set(FIXES)
+    assert not unknown, f"unknown fixes {sorted(unknown)}"
     for a in (WINDOW_ANCHOR, META_ANCHOR, TASKS_START, TASKS_END, IMPORT_ANCHOR, LOADER_OLD, STEP_ANCHOR, END_ANCHOR,
               LOSS_LOG_ANCHOR, VAL_ANCHOR):
         assert s.count(a) >= 1, "chat_sft.py changed upstream, cannot patch: " + a[:60]
@@ -393,13 +504,25 @@ def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True):
         s = s.replace(WINDOW_ANCHOR, WINDOW_FIX + WINDOW_ANCHOR, 1)
         s = s.replace(META_ANCHOR, META_FIX, 1)
     s = s.replace(LOADER_OLD, LOADER_NEW, 1)
-    s = s.replace(STEP_ANCHOR, STEP_SETUP + STEP_ANCHOR, 1)
-    for a, b in ((MICRO_ANCHOR, MICRO_NEW), (OPT_ANCHOR, OPT_NEW), (EMA_OLD, EMA_NEW), (LOSS_TAIL_OLD, LOSS_TAIL_NEW)):
+    fp16 = "fp16_safety" in fixes
+    if fixes:
+        for a in ((PROGRESS_OLD,) if "steps_exact" in fixes else ()) + ((OPT_SETUP_ANCHOR, SCALER_OLD) if fp16 else ()):
+            assert s.count(a) == 1, "chat_sft.py changed upstream, cannot patch: " + a.strip()[:60]
+    s = s.replace(STEP_ANCHOR, STEP_SETUP + (STEP_SETUP_FIX if fixes else "") + STEP_ANCHOR, 1)
+    for a, b in ((MICRO_ANCHOR, MICRO_FIX if fp16 else MICRO_NEW), (OPT_ANCHOR, opt_fix(OPT_NEW) if fp16 else OPT_NEW),
+                 (EMA_OLD, EMA_NEW), (LOSS_TAIL_OLD, LOSS_TAIL_NEW)):
         s = s.replace(a, b, 1)
-    s = s.replace(END_ANCHOR, END_REPORT + END_ANCHOR, 1)
+    s = s.replace(END_ANCHOR, END_REPORT + (END_FIX if fixes else "") + END_ANCHOR, 1)
     i = s.index("\n", s.index(LOSS_LOG_ANCHOR)) + 1                  # after the whole "step ... | loss:" line
     s = s[:i] + LOSS_GUARD + s[i:]
-    s = s.replace(VAL_ANCHOR, VAL_ANCHOR + VAL_GUARD, 1)
+    s = s.replace(VAL_ANCHOR, VAL_ANCHOR + VAL_GUARD + (WTE_PRINT if fp16 else ""), 1)
+    if "steps_exact" in fixes:
+        s = s.replace(PROGRESS_OLD, PROGRESS_NEW, 1)
+    if fp16:
+        s = s.replace(OPT_SETUP_ANCHOR, FP16_LR + OPT_SETUP_ANCHOR, 1)
+        s = s.replace(SCALER_OLD, SCALER_NEW, 1)
+        if window_fix:
+            s = s.replace(META_FIX, META_FIX + META_SCALER, 1)
     return s
 
 
