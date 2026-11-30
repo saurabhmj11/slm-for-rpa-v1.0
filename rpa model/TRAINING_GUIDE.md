@@ -15,6 +15,21 @@ model is always kept). Training stops by itself on `nan` and never saves a broke
 
 ---
 
+## What changed (30 Nov 2026)
+
+- **A Colab SFT run already in progress:** keep it going exactly as before (**1 → 2 → 6 → 6d → 7**). Cells 6/6d keep
+  that run's data and cell 7 keeps its settings (also a run started with `SFT_DEVICE_BATCH = 1`). Do not upload new
+  data files while it runs. Everything below applies to the **next new run** only.
+- **Next new run:** use the new Colab notebook and upload the three data files again (section 1;
+  `session_train.jsonl` now has 725 records). Cell 6d then renders with:
+  - `GOLD_DROPOUT = 0.2` (was 0.5): fewer rows hide needed actions, close to what retrieval really misses.
+  - `VAL_PER_KIND = 40`: a held-out check set per task kind (flow, fix, clarify, rewrite, part, step-builder…).
+    **Cell 8** now also prints a per-kind table (right kind / exact actions / format); keep it with the scores.
+  - The richer retrieval context (ctx-v2) is the default for new renders. Compare the new model's beginner and set 3
+    scores with the current model in cell 8; it is installed only if it is better.
+- **Laptop:** unzip the new `ooa_rpa_model_pc.zip` as in section 3. Data on Drive rendered by the old notebook is
+  still accepted (no forced re-render).
+
 ## 1. Upload the new training data to Drive (once)
 
 Upload these three files from `rpa model/data/extra_sft/` (or from `new_sft_data.zip`) to Drive
