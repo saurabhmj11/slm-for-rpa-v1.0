@@ -799,6 +799,13 @@ def test_literal_args_and_input_examples():
     assert eg == ["header=true", 'path="C:\\\\Data\\\\orders.csv"'], eg       # 4 flows, then 3: most used first
     assert all("pay.csv" not in e for e in eg)                               # one flow's own value is never shown
     assert ex.input_examples("ooa.file/zip") == []
+    # training leaves the row's own flow out: a value then used by one other flow only is not shown
+    two = F.ExampleIndex.from_flows([("Read the orders csv", _csv_flow(fid="o")), ("Read the sales csv", _csv_flow(fid="s"))])
+    assert len(two.input_examples("ooa.csv/read")) == 2                            # serving: 2 flows use each value
+    assert two.input_examples("ooa.csv/read", exclude_sig=F.flow_signature(_csv_flow(fid="o"))) == []
+    # the same flow under two requests counts once: its value is still that one flow's own
+    twins = F.ExampleIndex.from_flows([("Read the orders csv", _csv_flow()), ("Open the orders csv", _csv_flow())])
+    assert twins.input_examples("ooa.csv/read") == []
     # saved and loaded: the args travel with examples.jsonl
     d = tempfile.mkdtemp()
     try:
@@ -864,6 +871,22 @@ def test_rerank_user_turn_sorted_and_trimmed():
     assert small.count("| e.g. ") < u.count("| e.g. ")
     # ctx-v1 (the default) is unchanged by all of this
     assert F.build_user(req, acts[:3], (), ()) == F.build_user(req, acts[:3], (), (), context_version=F.CONTEXT_V1)
+
+
+def test_ctx_v2_training_keeps_the_rows_own_flow_out():
+    """ctx-v2 training leaves the row's own flow out of the similar examples, votes and example inputs, also when the
+    same flow is in the index under another request and to_dollar_name_dollar changes how it is written."""
+    f = _csv_flow(path="E:\\only\\mine.csv")
+    f["steps"][1]["args"]["table"] = "${t}"                       # written $t$ in the row: another signature
+    assert F.flow_signature(F.to_dollar_name_dollar(f)) != F.flow_signature(f)
+    ex = F.ExampleIndex.from_flows([("Read the orders csv file and keep the open rows", f),
+                                    ("Read the orders csv file and keep only the open rows", f)])
+    rec = {"kind": "flow", "request": "Read the orders csv file and keep the open rows", "flow": f}
+    for seed in range(6):
+        u = F.render_chat(rec, CAT, INDEX, ex, random.Random(seed), context_version=F.CONTEXT_V2)["messages"][0]["content"]
+        assert "Similar:" not in u and "mine.csv" not in u, u
+    # what it would have seen without the signature: the twin as a similar example
+    assert F.similar_examples(rec["request"], ex, 2, F.CONTEXT_V2, exclude_request=rec["request"])
 
 
 def test_render_chat_and_render_dataset_context_version():

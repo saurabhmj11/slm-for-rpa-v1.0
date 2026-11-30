@@ -112,7 +112,8 @@ RERANK_CLAUSE_K = 5           # BM25 candidates per clause
 RERANK_VOTES = 8              # voted actions for the whole request
 MAX_INPUT_EXAMPLES = 2        # example inputs per kept action
 MAX_INPUT_EXAMPLE_CHARS = 36  # a longer literal value is never shown
-INPUT_EXAMPLE_MIN_FLOWS = 2   # a value is shown only when this many training flows use it (never one row's own value)
+INPUT_EXAMPLE_MIN_FLOWS = 2   # a value is shown only when this many different training flows use it (never one
+                              # row's own value: training leaves the row's flow out)
 SIMILAR_MIN_COVER = 0.4       # a similar example covering less of the request's words is not shown
 SIMILAR_POOL = 6              # similar requests looked at before the coverage filter
 
@@ -2222,7 +2223,7 @@ def rerank_actions(request, gold=(), catalog=None, index=None, examples=(), exam
     `keep` (default rerank_keep), then CORE_ALWAYS. Training: the gold actions (never the withheld ones), then the
     same picks up to the same size (hard negatives: what the reranker ranks high but the flow does not use), then
     CORE_ALWAYS. Each entry carries "_eg": up to MAX_INPUT_EXAMPLES literal inputs of training flows
-    (ExampleIndex.input_examples)."""
+    (ExampleIndex.input_examples; exclude_sig: the row's own flow is not counted)."""
     cat = _as_dict(catalog) or (index.by_id if index is not None else {})
     gone = set(withheld or ())
     if gone:
@@ -2239,7 +2240,7 @@ def rerank_actions(request, gold=(), catalog=None, index=None, examples=(), exam
     ids = taken + rerank_select(feats, per, max(keep, len(taken)), weights, taken) + core
     out = []
     for a in ids:
-        eg = example_index.input_examples(a) if example_index is not None else []
+        eg = example_index.input_examples(a, exclude_sig=exclude_sig) if example_index is not None else []
         out.append(dict(cat[a], _eg=eg) if eg else cat[a])
     return out, list(dict.fromkeys(gold + core))
 
@@ -2416,28 +2417,30 @@ class ExampleIndex:
             self.__dict__["_succ"] = got
         return got
 
-    def input_examples(self, action_id, n=MAX_INPUT_EXAMPLES):
-        """Up to n literal inputs of action_id seen in at least INPUT_EXAMPLE_MIN_FLOWS training flows (rows' "args",
-        literal_args), most used first, one per input name: ['sheet="Sheet1"', 'operator=">"']. A value only one flow
-        uses is never shown, so a training row never sees its own flow's value."""
+    def input_examples(self, action_id, n=MAX_INPUT_EXAMPLES, exclude_sig=None):
+        """Up to n literal inputs of action_id seen in at least INPUT_EXAMPLE_MIN_FLOWS different training flows (rows'
+        "args", literal_args; rows with the same flow signature count once), most used first, one per input name:
+        ['sheet="Sheet1"', 'operator=">"']. exclude_sig: that flow is not counted (training: a row never sees a value
+        only its own flow, or a copy of it under another request, uses)."""
         table = self.__dict__.get("_inputs")
         if table is None:
-            count = {}
-            for r in self.rows:
-                seen = set()
+            flows = {}
+            for i, r in enumerate(self.rows):
+                sig = r.get("sig") or i
                 for a, kvs in r.get("args") or ():
                     for k, v in kvs:
-                        key = (a, k, json.dumps(v, ensure_ascii=False))
-                        if key not in seen:
-                            seen.add(key)
-                            count[key] = count.get(key, 0) + 1
+                        flows.setdefault((a, k, json.dumps(v, ensure_ascii=False)), set()).add(sig)
             table = {}
-            for (a, k, v), c in sorted(count.items(), key=lambda kv: (-kv[1], len(kv[0][2]), kv[0])):
-                if c >= INPUT_EXAMPLE_MIN_FLOWS:
-                    table.setdefault(a, []).append((k, v))
+            for (a, k, v), fs in sorted(flows.items(), key=lambda kv: (-len(kv[1]), len(kv[0][2]), kv[0])):
+                if len(fs) >= INPUT_EXAMPLE_MIN_FLOWS:
+                    table.setdefault(a, []).append((k, v, fs))
             self.__dict__["_inputs"] = table
+        got = table.get(action_id, ())
+        if exclude_sig and any(exclude_sig in fs for _, _, fs in got):
+            got = sorted(((k, v, fs - {exclude_sig}) for k, v, fs in got), key=lambda t: (-len(t[2]), len(t[1]), t[:2]))
+            got = [t for t in got if len(t[2]) >= INPUT_EXAMPLE_MIN_FLOWS]
         out, names = [], set()
-        for k, v in table.get(action_id, ()):
+        for k, v, _ in got:
             if k not in names:
                 names.add(k)
                 out.append(f"{k}={v}")
@@ -2586,14 +2589,19 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
     flow = record.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list) or not flow["steps"]:
         return None
+    # the row's own flow is kept out of the votes, similar examples (and ctx-v2's example inputs) by its signature.
+    # ExampleIndex.from_flows signs the flow as the record has it; ctx-v1 signs the converted flow below, which
+    # rarely matches (kept: models trained on ctx-v1 data were trained on that), ctx-v2 the record's own flow.
+    own_sig = flow_signature(flow) if context_version == CONTEXT_V2 else None
     flow = to_dollar_name_dollar(flow)              # the platform's notation: the model learns to write $name$
+    own_sig = own_sig or flow_signature(flow)
     examples = similar_examples(request, example_index, n_ex, context_version, exclude_request=request,
-                                exclude_sig=flow_signature(flow))
+                                exclude_sig=own_sig)
     # fix rows show the previous flow in full, so hiding its actions from the list would hide nothing
     withheld = drop_gold(actions_of(flow), rng, gold_dropout, dropout_frac) if kind != "fix" else []
     variables = record.get("variables") or (input_variables(flow) if use_vars else ())
     actions, required = context_actions(request, actions_of(flow), cat, action_index, k, rng, examples, example_index,
-                                        exclude_request=request, exclude_sig=flow_signature(flow), withheld=withheld,
+                                        exclude_request=request, exclude_sig=own_sig, withheld=withheld,
                                         context_version=context_version, variables=variables)
     if withheld:                         # a withheld action must not be visible in the similar examples either
         examples = [hide_in_example(x, withheld) for x in examples]
