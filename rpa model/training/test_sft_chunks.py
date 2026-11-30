@@ -377,6 +377,25 @@ def test_state_json_atomic_with_backup():
     assert 'state"].write_text(' not in src and "state_f.write_text(" not in src and "state_f.read_text(" not in src
 
 
+def test_run_in_progress_keeps_its_tokens_per_step():
+    """A run started by the notebook before SFT_TOKENS_PER_STEP with SFT_DEVICE_BATCH = 1 (16384 tokens per step)
+    keeps them, so cell 7 continues it; a new run, a finished run or RESTART_SFT gets SFT_TOKENS_PER_STEP."""
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "sft_run" / "state.json"
+        f.parent.mkdir()
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 1, log=lambda *_: None) == 32768     # no run
+        SC.write_state(f, {"seq": 4096, "device_batch": 1, "tokens_per_step": 16384, "finished": False})
+        notes = []
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 1, log=notes.append) == 16384 and "continues" in notes[0]
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 1, restart=True) == 32768
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 2, log=lambda *_: None) == 32768    # other device batch
+        SC.write_state(f, {"seq": 4096, "device_batch": 2, "tokens_per_step": 32768, "finished": False})
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 2, log=lambda *_: None) == 32768
+        SC.write_state(f, {"seq": 4096, "device_batch": 1, "tokens_per_step": 16384, "finished": True})
+        assert SC.keep_run_tokens_per_step(d, 32768, 4096, 1, log=lambda *_: None) == 32768
+    assert "_SC.keep_run_tokens_per_step(" in (HERE / "make_colab_notebook.py").read_text(encoding="utf-8")
+
+
 def test_legacy_cell_10_refuses_to_replace_the_ooa_model():
     """Cell 10 (legacy, OLD_FORMAT_CELLS) retrains with the unpatched chat_sft.py and moves chatsft_checkpoints aside:
     with the OOA model installed or a cell 7 run on Drive it stops first and changes nothing."""

@@ -594,6 +594,22 @@ def run_in_progress(base_dir):
     return st if st and not st.get("finished") else None
 
 
+def keep_run_tokens_per_step(base_dir, tps, seq, device_batch, restart=False, log=print):
+    """Cell 7's tokens per step. Notebooks before SFT_TOKENS_PER_STEP used SFT_SEQ x SFT_DEVICE_BATCH x 4, so a run
+    started there with SFT_DEVICE_BATCH = 1 (the out-of-memory advice) has half of it: that run in progress keeps its
+    own value (same device batch, the old formula), so cell 7 continues it instead of refusing. New runs get tps."""
+    if restart:
+        return tps
+    run = run_in_progress(base_dir)
+    old = int(seq) * int(device_batch) * 4
+    if run and run.get("seq") == int(seq) and run.get("device_batch") == int(device_batch) \
+            and run.get("tokens_per_step") == old != int(tps):
+        log(f"note: the SFT run in progress started with {old} tokens per step (SFT_SEQ x SFT_DEVICE_BATCH x 4, the "
+            f"notebook before SFT_TOKENS_PER_STEP); it continues with them. A new run uses {int(tps)}.")
+        return old
+    return tps
+
+
 def base_tag(base_dir):
     """The base model folder chat_sft takes without --model-tag (nanochat find_largest_model): the dN with the largest
     N that has a model."""

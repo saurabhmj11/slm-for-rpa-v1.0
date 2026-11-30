@@ -560,6 +560,7 @@ print("training data:", SFT_DIR)
 # "epochs x repeats": every file gets a number of views per row; long / business rows at most 3, catalog questions at
 # least 3. The base model's own tokenizer sizes it (characters per token; v6 has its own tokenizer).
 _tps = SFT_TOKENS_PER_STEP    # constant: SFT_DEVICE_BATCH 1 means more micro-batches, not fewer tokens
+_tps = _SC.keep_run_tokens_per_step(os.environ["NANOCHAT_BASE_DIR"], _tps, SFT_SEQ, SFT_DEVICE_BATCH, RESTART_SFT)
 _cpt = _B7.plan_chars_per_token(os.path.join(os.environ["NANOCHAT_BASE_DIR"], "tokenizer"))
 print("base model:", os.environ["NANOCHAT_BASE_DIR"], "| characters per token:", _cpt or _T.CHARS_PER_TOKEN)
 # Every piece runs nanochat's chat_sft patched by sft_setup.patch_chat_sft (it stops if nanochat changed upstream):
