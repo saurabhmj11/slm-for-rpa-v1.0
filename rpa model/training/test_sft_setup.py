@@ -42,6 +42,24 @@ def test_plan_fills_the_budget_with_caps():
     assert "views" in lines[0] and "fits" in lines[-1]
 
 
+def test_plan_over_every_cap_keeps_want_proportions():
+    """A budget larger than every cap allows: the files that are not long ones keep their WANT proportions (before,
+    all ended with the same views), never fewer views than at a smaller budget, and the list fills the budget."""
+    b = T.budget(8000, 4096 * 2 * 4)
+    prev = None
+    for m in (2, 2.3, 4, 8):
+        v = T.plan_mixture(STATS, int(b * m))
+        assert abs(_tokens(v) - b * m) / (b * m) < 0.01, m
+        assert v["long_train.jsonl"] <= T.PROCESS_CAP and v["synth_pattern.jsonl"] <= T.LONG_CAP
+        if prev:
+            assert all(v[n] >= prev[n] - 1e-6 for n in v), m
+        prev = v
+    v = T.plan_mixture(STATS, b * 8)
+    ratio = v["train_flows.jsonl"] / v["synth_train.jsonl"]
+    assert abs(ratio - T.WANT["train_flows.jsonl"] / T.WANT["synth_train.jsonl"]) < 0.05, ratio
+    assert abs(v["targeted_train.jsonl"] / v["fix_train.jsonl"] - 1.5) < 0.05
+
+
 def test_file_stats_and_plan_for_notebook():
     with tempfile.TemporaryDirectory() as d:
         for name, n in (("long_train.jsonl", 10), ("train_catalog.jsonl", 20), ("val.jsonl", 5), ("catalog.jsonl", 9),

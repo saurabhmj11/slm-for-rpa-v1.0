@@ -93,12 +93,11 @@ def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min
     scale; long files never more than long_cap, the catalog never fewer than catalog_min, no file more than
     max_views. Returns {name: views} (floats)."""
     want = dict(WANT, **(want or {}))
-    fixed, views = {}, {n: float(want.get(n, DEFAULT_WANT)) for n in stats}
 
-    def cap(n):
+    def cap(n, maxv):
         if n in PROCESS_FILES:
             return max(long_cap, PROCESS_CAP)
-        return long_cap if n in LONG_FILES else max_views
+        return long_cap if n in LONG_FILES else maxv
 
     def floor(n):
         return catalog_min if n == "train_catalog.jsonl" else 0.0
@@ -106,32 +105,49 @@ def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min
     def tokens(vs):
         return sum(vs[n] * stats[n][0] * stats[n][1] for n in vs)
 
-    for _ in range(20):                                  # scale the free files; pin the ones that hit a bound
-        free = [n for n in views if n not in fixed]
-        if not free:
-            break
-        rest = budget_tokens - sum(fixed[n] * stats[n][0] * stats[n][1] for n in fixed)
-        base = sum(float(want.get(n, DEFAULT_WANT)) * stats[n][0] * stats[n][1] for n in free)
-        s = rest / base if base > 0 else 1.0
-        changed = False
-        for n in free:
-            v = float(want.get(n, DEFAULT_WANT)) * s
-            if v > cap(n):
-                fixed[n], changed = cap(n), True
-            elif v < floor(n):
-                fixed[n], changed = floor(n), True
-            else:
-                views[n] = v
-        if not changed:
-            break
-    views.update(fixed)
+    def fill(maxv):
+        fixed, views = {}, {n: float(want.get(n, DEFAULT_WANT)) for n in stats}
+        for _ in range(20):                              # scale the free files; pin the ones that hit a bound
+            free = [n for n in views if n not in fixed]
+            if not free:
+                break
+            rest = budget_tokens - sum(fixed[n] * stats[n][0] * stats[n][1] for n in fixed)
+            base = sum(float(want.get(n, DEFAULT_WANT)) * stats[n][0] * stats[n][1] for n in free)
+            s = rest / base if base > 0 else 1.0
+            changed = False
+            for n in free:
+                v = float(want.get(n, DEFAULT_WANT)) * s
+                if v > cap(n, maxv):
+                    fixed[n], changed = cap(n, maxv), True
+                elif v < floor(n):
+                    fixed[n], changed = floor(n), True
+                else:
+                    views[n] = v
+            if not changed:
+                break
+        views.update(fixed)
+        return views
+
+    views = fill(max_views)
     # every file at its cap and still short of the budget: the list must not run out before the last step (chat_sft
-    # stops when it does), so the files that are not long ones go over max_views
+    # stops when it does), so max_views cannot hold. The files that are not long ones keep the views they have and
+    # get more in their WANT proportions: max(views now, want x scale), the scale found by bisection to fill the
+    # budget. (Before, they were all scaled from the same cap and every file ended with the same views: the platform's
+    # own flows no more than the 30k generated ones.)
     short = budget_tokens - tokens(views)
-    more = sum(views[n] * stats[n][0] * stats[n][1] for n in views if n not in LONG_FILES)
-    if short > 0.01 * budget_tokens and more > 0:
-        s = 1 + short / more
-        views = {n: (v * s if n not in LONG_FILES else v) for n, v in views.items()}
+    rest = [n for n in views if n not in LONG_FILES]
+    if short > 0.01 * budget_tokens and rest:
+        now = dict(views)
+
+        def grown(sc):
+            return {n: (max(now[n], float(want.get(n, DEFAULT_WANT)) * sc) if n in rest else now[n]) for n in now}
+        lo, hi = 0.0, 1.0
+        while tokens(grown(hi)) < budget_tokens and hi < 1e9:
+            lo, hi = hi, hi * 2
+        for _ in range(60):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if tokens(grown(mid)) < budget_tokens else (lo, mid)
+        views = grown(hi)
     return {n: round(max(v, 0.01), 3) for n, v in views.items()}
 
 
