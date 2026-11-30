@@ -274,6 +274,7 @@ class Router:
         self.default_mode = mode
         self.trained_rewrite = self._trained_rewrite(examples) if self.examples is not None else False
         self.trained_think = self._trained_think(examples) if self.examples is not None else False
+        self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
 
     # -- prompt format ------------------------------------------------------------------------------
@@ -292,14 +293,27 @@ class Router:
         """The user turn for the local model: the request + retrieval context (+ previous flow and problems).
         similar=False: no similar examples (the step builder's freer samples: a short step request copies a similar
         example's whole outline too readily)."""
-        examples = self.examples.search(request, F.MAX_EXAMPLES) if self.examples is not None and similar else []
+        version = self.context_version()
+        examples = (F.similar_examples(request, self.examples, F.MAX_EXAMPLES, version)
+                    if self.examples is not None and similar else [])
+        variables = [v for v in existing or [] if isinstance(v, dict)]
         actions, keep = F.context_actions(request, (), self.cat, self.index, self.policy.context_k, examples=examples,
-                                          example_index=self.examples)
+                                          example_index=self.examples, context_version=version, variables=variables)
         have = {e["id"] for e in actions}
         actions = [self.cat[a] for a in required if a in self.cat and a not in have] + actions
-        variables = [v for v in existing or [] if isinstance(v, dict)]
         return F.build_user(request, actions, examples, variables, previous, problems,
-                            required=list(dict.fromkeys(list(required) + keep)), context_limit=self.context_limit())
+                            required=list(dict.fromkeys(list(required) + keep)), context_limit=self.context_limit(),
+                            context_version=version)
+
+    def context_version(self):
+        """The context builder the local model was trained on (ooa_format.CONTEXT_VERSIONS): what the backend says
+        (info["context_version"]), else settings.context_version of the render_report.json beside the example index,
+        else ctx-v1 (every model rendered before ctx-v2 existed keeps its old context)."""
+        info = getattr(self.local, "info", None)
+        said = info.get("context_version") if isinstance(info, dict) else None
+        if said in F.CONTEXT_VERSIONS:
+            return said
+        return getattr(self, "trained_context_version", None) or F.CONTEXT_V1
 
     def sequence_len(self):
         """The local model's window in tokens when its backend says (info["sequence_len"]), else None."""
@@ -332,6 +346,16 @@ class Router:
         except (OSError, ValueError, KeyError, TypeError):
             return None
         return n if isinstance(n, int) and n > 0 else None
+
+    @staticmethod
+    def _trained_context_version(examples):
+        """settings.context_version of the render_report.json beside the example index (None: not said = ctx-v1)."""
+        f = Path(examples).resolve().parent / "render_report.json"
+        try:
+            v = json.loads(f.read_text(encoding="utf-8"))["settings"].get("context_version")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return v if v in F.CONTEXT_VERSIONS else None
 
     @staticmethod
     def _trained_rewrite(examples):

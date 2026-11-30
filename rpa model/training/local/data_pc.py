@@ -508,6 +508,7 @@ def render_extras(rpa, data, sources, log=print):
            "--gold-dropout", st.get("gold_dropout", GOLD_DROPOUT),
            "--dropout-frac", ",".join(str(x) for x in st.get("dropout_frac", (0.2, 0.45))),
            *(["--think", *st["think"]] if st.get("think") else []),
+           "--context-version", st.get("context_version") or "ctx-v1",   # a render that does not say it: ctx-v1
            "--extra", *[sources[n] for n in T.RENDER_EXTRA if n in sources]]
     rc = run_step(cmd, log)
     if rc != 0:
@@ -586,6 +587,10 @@ def add_feedback(rpa, data, log=print):
         seq = json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"]["max_tokens"] + 28
     except (OSError, ValueError, KeyError, TypeError):
         seq = 4096
+    try:                                                       # the context builder the data was rendered with
+        ctxv = json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"].get("context_version")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        ctxv = None
     try:                                                       # data that thinks everywhere: feedback rows think too
         think = "all" in (json.loads((data / "render_report.json").read_text(encoding="utf-8"))["settings"].get("think")
                           or ())
@@ -594,7 +599,7 @@ def add_feedback(rpa, data, log=print):
     r = run_quiet([sys.executable, rpa / "training" / "render_dataset.py", work / "empty", work / "out",
                    "--catalog", data / "catalog.jsonl", "--max-chars", row_chars(seq), "--max-tokens", row_tokens(seq),
                    "--answer-format", ANSWER_FORMAT, "--gold-dropout", GOLD_DROPOUT,
-                   *(["--think", "all"] if think else []), "--extra", rec])
+                   *(["--think", "all"] if think else []), "--context-version", ctxv or "ctx-v1", "--extra", rec])
     out = work / "out" / "feedback_records.jsonl"
     if r.returncode != 0 or not out.exists():
         log("feedback: render failed", r.stderr.strip()[-300:])

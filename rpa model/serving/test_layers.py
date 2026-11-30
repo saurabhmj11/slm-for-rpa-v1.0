@@ -623,6 +623,34 @@ def test_thinking_model_is_known_from_its_render_report():
     (d / "render_report.json").write_text(json.dumps({"settings": {"think": []}, "totals": {"think": 0}}))
     assert not router(Scripted(lambda req, p, a: ""), examples=str(d / "examples.jsonl")).supports_think()
 
+
+def test_context_version_follows_the_model():
+    """A model whose render says context_version ctx-v2 gets the reranked context (actions sorted by id, example
+    inputs); a render that does not say it, or no render at all, keeps the ctx-v1 context it was trained on; the
+    backend's info["context_version"] wins over both."""
+    import tempfile
+    d = Path(tempfile.mkdtemp())
+    flows = [(f"Read the {w} csv file and save it as excel", CSV_TO_EXCEL) for w in ("orders", "sales", "stock")]
+    F.ExampleIndex.from_flows(flows).save(d / "examples.jsonl")
+    ex = str(d / "examples.jsonl")
+    old = router(Scripted(lambda req, p, a: ""), examples=ex)
+    assert old.context_version() == F.CONTEXT_V1
+    p1 = old.prompt(CSV_REQ)
+    (d / "render_report.json").write_text(json.dumps({"settings": {"context_version": F.CONTEXT_V2}}))
+    new = router(Scripted(lambda req, p, a: ""), examples=ex)
+    assert new.context_version() == F.CONTEXT_V2
+    p2 = new.prompt(CSV_REQ)
+    ids = [l[2:].split(":")[0] for l in p2.split("\n") if l.startswith("- ")]
+    assert ids == sorted(ids) and "ooa.csv/read" in ids and p1 != p2, p2
+    acts, keep = F.context_actions(CSV_REQ, (), new.cat, new.index, new.policy.context_k,
+                                   examples=F.similar_examples(CSV_REQ, new.examples, F.MAX_EXAMPLES, F.CONTEXT_V2),
+                                   example_index=new.examples, context_version=F.CONTEXT_V2)
+    assert {e["id"] for e in acts} == set(ids)                                      # the same builder as training
+    said = router(Scripted(lambda req, p, a: "", info={"context_version": F.CONTEXT_V1}), examples=ex)
+    assert said.context_version() == F.CONTEXT_V1
+    assert router(Scripted(lambda req, p, a: "")).context_version() == F.CONTEXT_V1   # no model pack: ctx-v1
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

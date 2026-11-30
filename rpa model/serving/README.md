@@ -28,6 +28,18 @@ The model format is defined in `training/ooa_format.py`; training data is render
    Recall of the needed actions on eval/plain_requests sets 1 / 2 / 3: 0.88 / 0.89 / 0.56 before, 0.98 / 0.92 / 0.70
    now with 2,600 characters, 0.98 / 0.92 / 0.75 with 4,800. A model trained with 2,600 is worse with more: the first
    4,096-token model's plans named 39% of the needed set-3 actions with 4,800 characters, 49% with 2,600.
+   That is context version `ctx-v1`. Models rendered with `ctx-v2` (`render_dataset.py --context-version`, the default
+   for new renders; `render_report.json` settings.context_version says which, absent = `ctx-v1`, and the backend's
+   `info["context_version"]` overrides it) get a two-stage context instead (`ooa_format.rerank_actions`): every
+   source above plus per-clause BM25 / word-to-action counts / the actions that usually follow a strong candidate in our
+   training flows gather ~50-80 candidates; a small logistic scorer fitted on our own training requests
+   (`training/fit_rerank.py`, weights in `ooa_format.RERANK_WEIGHTS`) keeps 14 (+2 per clause beyond two, at most 24),
+   each clause's best first; they are listed by id, each with up to 2 literal inputs our training flows use
+   ("| e.g. sheet=\"Sheet1\""), and a similar example is shown only when it covers 40% of the request's words.
+   Gold-in-context recall with the v4 pack's example index (non-core actions, sets 1 / 2 / 3 / beginner flow rows):
+   ctx-v1 1.00 / 1.00 / 0.70 / 0.97 with 18 / 18 / 26 / 20 actions; ctx-v2 1.00 / 1.00 / 0.70 / 0.97 with 16 / 16 /
+   21 / 17 actions and 0.4 instead of 2 similar examples on set 3 (the named apps' best actions and the verb hints are
+   always kept, as in ctx-v1).
 2. Plan first: the model writes a numbered plan (one action id per line), then the flow. The catalog lock
    (`assistant/constrained.py`) applies only inside the flow JSON.
 3. Clarify: a request too vague to automate gets `Question: ...` back; Studio shows it as notes, with no steps.

@@ -5,7 +5,7 @@ User turn (build_user):
     ### Context
     Variables: name (Type), ...                        (omitted when none)
     Actions:
-    - <id>: <name> | in: a*, b | out: x, y            (* = required)
+    - <id>: <name> | in: a*, b | out: x, y            (* = required; ctx-v2 adds ' | e.g. a="..." / b=3')
     Similar: <example request> => <id> > <id> > [loop: <id> > <id>]      (0-2 lines)
     ### Previous flow                                  (self-correction only)
     <compact JSON>
@@ -87,6 +87,34 @@ FOUND_FIRST = 6               # a long request's whole-request BM25 hits ranked 
                               # recall at 2,600: 0.63 with all 12 first, 0.70 with 6)
 LONG_WINDOW = 4096            # a model with this sequence length or more gets the larger context budget:
 MAX_CONTEXT_CHARS_LONG = 4800 # characters of context for such a model (about 1,700 tokens, leaving 2,300 for the answer)
+# Context versions. The context a model was trained on is the context it must get at serving, so the version is part
+# of a render (render_report.json settings.context_version) and the server reads it from there; a render without it is
+# CONTEXT_V1 (every model trained before ctx-v2 keeps exactly its old context).
+#   ctx-v1: the actions as context_actions gives them (BM25 + app names + verb hints + per-clause votes, up to
+#           MAX_CONTEXT_ACTIONS, cut by the character budget), the two most similar training requests.
+#   ctx-v2: two stages (rerank_actions). Stage 1, broad recall: the same sources (whole-request BM25, per-clause BM25
+#           for every request, the actions voted for by similar training requests, for the whole request and per
+#           clause, named apps, verb hints, the similar examples' actions). Stage 2: a deterministic CPU-cheap scorer
+#           (RERANK_WEIGHTS, a logistic model fitted on our own training requests by fit_rerank.py: no outside model)
+#           keeps the best rerank_keep (14-24, by clauses), listed by id (toolkits side by side; the order says
+#           nothing); each kept action shows up to MAX_INPUT_EXAMPLES literal inputs seen in our training flows
+#           ("e.g. ..."); a similar example is shown only when it covers at least SIMILAR_MIN_COVER of the request's
+#           words (similar_examples). Same token budget as v1 (context_for); measured on the eval sets with the v4
+#           tokenizer: user turns of 830-1,090 tokens on average, at most 1,539 (v1: 750-1,213, at most 1,655).
+CONTEXT_V1, CONTEXT_V2 = "ctx-v1", "ctx-v2"
+CONTEXT_VERSIONS = (CONTEXT_V1, CONTEXT_V2)
+CONTEXT_NEW = CONTEXT_V2      # what a new render uses (render_dataset.py --context-version)
+RERANK_KEEP = 14              # actions kept by the reranker for a request of up to 2 clauses (plus CORE_ALWAYS;
+RERANK_KEEP_PER_CLAUSE = 2    # training: plus the gold ones), this many more per further clause (a long business
+RERANK_KEEP_MAX = 24          # process needs more actions), at most this many (rerank_keep)
+RERANK_BM25 = 30              # whole-request BM25 candidates of stage 1
+RERANK_CLAUSE_K = 5           # BM25 candidates per clause
+RERANK_VOTES = 8              # voted actions for the whole request
+MAX_INPUT_EXAMPLES = 2        # example inputs per kept action
+MAX_INPUT_EXAMPLE_CHARS = 36  # a longer literal value is never shown
+INPUT_EXAMPLE_MIN_FLOWS = 2   # a value is shown only when this many training flows use it (never one row's own value)
+SIMILAR_MIN_COVER = 0.4       # a similar example covering less of the request's words is not shown
+SIMILAR_POOL = 6              # similar requests looked at before the coverage filter
 
 # branches of a container step and the words a plan line starts with in that branch
 _BRANCH_WORDS = {"elseIf": "Else if: ", "else": "Otherwise: ", "catch": "On error: ", "finally": "Finally: ",
@@ -1525,6 +1553,8 @@ def action_line(e):
     s = f"- {e['id']}: {e.get('name') or e['id']} | in: {', '.join(req + opt) or '-'}"
     if outs:
         s += f" | out: {', '.join(outs)}"
+    if e.get("_eg"):                     # ctx-v2: literal inputs seen in training flows
+        s += " | e.g. " + " / ".join(e["_eg"])
     return s
 
 
@@ -1580,6 +1610,11 @@ def trim_context(actions, examples, variables, required=(), limit=MAX_CONTEXT_CH
                 return True
         return False
 
+    for i in range(len(actions) - 1, -1, -1) if any(a.get("_eg") for a in actions) else ():
+        if size() <= limit:              # ctx-v2: the example inputs go first, from the last (weakest) action
+            break
+        if actions[i].get("_eg"):
+            actions[i] = {k: v for k, v in actions[i].items() if k != "_eg"}
     while size() > limit and len(examples) > 1:
         examples.pop()
     while size() > limit and drop_action(8):
@@ -1594,14 +1629,17 @@ def trim_context(actions, examples, variables, required=(), limit=MAX_CONTEXT_CH
 
 
 def build_user(request, actions=(), examples=(), variables=(), previous=None, problems=None, required=(),
-               context_limit=MAX_CONTEXT_CHARS):
+               context_limit=MAX_CONTEXT_CHARS, context_version=CONTEXT_V1):
     """The user turn. actions: catalog entries; examples: (request, outline) pairs or {"request", "outline"} dicts;
     variables: (name, type) pairs or variable dicts; previous: the flow to correct (dict or JSON text);
     problems: what is wrong with it; required: action ids that trimming must keep; context_limit: characters for
-    the context block (MAX_CONTEXT_CHARS; render_chat uses less for rows that would not fit the window)."""
+    the context block (MAX_CONTEXT_CHARS; render_chat uses less for rows that would not fit the window).
+    context_version: CONTEXT_V2 lists the actions (given best first, so trimming drops the weakest) sorted by id."""
     request = " ".join(str(request).split("\n")).strip() if "\n" in str(request) else str(request).strip()
     acts, exs, vs = trim_context([e for e in actions if isinstance(e, dict) and e.get("id")], examples,
                                  _variables(variables), required, context_limit)
+    if context_version == CONTEXT_V2:
+        acts = sorted(acts, key=lambda e: e["id"])
     text = request + "\n" + _context(acts, exs, vs)
     if previous is not None:
         prev = previous if isinstance(previous, str) else compact(previous)
@@ -1891,7 +1929,8 @@ def demoted(action_id, named):
 
 def context_actions(request, gold=(), catalog=None, index=None, k=DEFAULT_K, rng=None, examples=(), example_index=None,
                     clause_k=CLAUSE_K, clause_votes=CLAUSE_VOTES, exclude_request=None, exclude_sig=None,
-                    max_actions=MAX_CONTEXT_ACTIONS, withheld=(), app_aware=True):
+                    max_actions=MAX_CONTEXT_ACTIONS, withheld=(), app_aware=True, context_version=CONTEXT_V1,
+                    variables=()):
     """Action entries for the context and the ids trimming must keep. Training and serving both call this, so the
     model is trained on the context it gets.
     examples: the similar examples shown (dicts with "actions"); up to EXAMPLE_ACTIONS of their actions are added.
@@ -1906,7 +1945,12 @@ def context_actions(request, gold=(), catalog=None, index=None, k=DEFAULT_K, rng
     row then looks like a serving request whose retrieval missed them.
     app_aware (default on, at training and at serving): the actions of the apps the request names (named_apps) and
     the actions its everyday verbs point at (verb_hints) come first, the named apps' best ones are kept by trimming,
-    and the actions of apps it does not name go last (demoted); False: the context as before."""
+    and the actions of apps it does not name go last (demoted); False: the context as before.
+    context_version CONTEXT_V2: the two-stage context instead (rerank_actions; k, clause_k, clause_votes, max_actions,
+    app_aware and rng are not used; variables: the request's variables, a feature of the reranker)."""
+    if context_version == CONTEXT_V2:
+        return rerank_actions(request, gold, catalog, index, examples, example_index, variables, exclude_request,
+                              exclude_sig, withheld)
     cat = _as_dict(catalog) or (index.by_id if index is not None else {})
     gone = set(withheld or ())
     if gone:
@@ -1960,6 +2004,271 @@ def context_actions(request, gold=(), catalog=None, index=None, k=DEFAULT_K, rng
     return [cat[a] for a in ids], required
 
 
+# ---------------------------------------------------------------------------------------------- ctx-v2: two-stage
+# Stage 1 (rerank_pool) gathers every candidate the v1 sources can give, with what each source says about it; stage 2
+# (rerank_actions) scores them with RERANK_WEIGHTS and keeps the best RERANK_KEEP. Every feature is in [0, 1]:
+#   bm25     whole-request BM25 rank r over the catalog: 1 / (1 + r / 4) (0 when not in the top RERANK_BM25)
+#   clause   best per-clause BM25 rank: 1 / (1 + r) (every request: a one-clause request is its own clause)
+#   vote     how strongly the most similar training requests used it (ExampleIndex.vote_scores, best = 1)
+#   cvote    the same per clause, the best clause
+#   named    its app / service is named in the request (named_apps)
+#   unnamed  it belongs to an app the request does not name (demoted)
+#   hint     an everyday verb of the request points at it (verb_hints)
+#   noun     its toolkit's object word (or a usual word for it: TOOLKIT_WORDS) is in the request
+#   verbobj  one clause has both its toolkit's object word and a word of its action name (verb-object fit)
+#   verb     a word of its action name is in the request
+#   desc     idf-weighted share of the request's words found in its name + description
+#   inputs   share of its required inputs the request / variables / another candidate's outputs can give
+#   example  the coverage of the best shown similar example that uses it (an example covering little counts little)
+#   prior    how often training flows use it (log scale)
+#   lex      how strongly the request's words point at it in our training data (ExampleIndex.word_actions; also a
+#            source: the best LEX_K of the whole request and of each clause)
+#   clex     the same per clause, the best clause
+#   follow   how often training flows use it right after a strong candidate (ExampleIndex.successors; also a source:
+#            the glue steps a request never names, e.g. a table's to_records before 'for each row')
+RERANK_FEATURES = ("bm25", "clause", "vote", "cvote", "named", "unnamed", "hint", "noun", "verbobj", "verb", "desc",
+                   "inputs", "example", "prior", "follow", "lex", "clex")
+LEX_K = 4                     # word-association candidates of the whole request and of each clause
+FOLLOW_SEED = 0.5             # candidates this strong (clause / vote / cvote / hint / named) bring their successors
+FOLLOW_TOP = 3                # successors per such candidate
+FOLLOW_MIN = 0.1              # P(next | candidate) needed
+CLAUSE_ROUNDS = 1             # each clause's best candidate is kept first (rerank_select), this many rounds
+# fitted by fit_rerank.py (logistic regression on our own training requests, gold actions = positives, the other
+# stage-1 candidates = negatives; the row itself left out of votes / similar examples / word counts); "bias" is the
+# intercept. Fitted 2026-11-30 on the v4 render's example index (3,000 requests; kept-14 recall on 750 held-out ones
+# 0.930, hand-set weights 0.901).
+RERANK_WEIGHTS = {"bias": -11.32, "bm25": 1.56, "clause": 3.63, "vote": 1.86, "cvote": 1.29, "named": 2.0,
+                  "unnamed": -0.3, "hint": 0.7, "noun": 1.37, "verbobj": 0.19, "verb": 0.45, "desc": 0.38,
+                  "inputs": -0.14, "example": 2.76, "prior": 5.51, "follow": 0.93, "lex": 0.2, "clex": 1.91}
+TOOLKIT_WORDS = {"email": ("mail", "inbox", "mailbox"), "excel": ("xlsx", "xls", "spreadsheet", "workbook", "sheet"),
+                 "excel_desktop": ("xlsx", "xls", "spreadsheet", "workbook", "sheet", "excel"),
+                 "word": ("docx", "doc", "document"), "folder": ("directory", "dir"), "file": ("txt",),
+                 "datatable": ("table", "row", "rows", "column", "columns"),
+                 "browser": ("website", "web", "page", "url", "site", "http", "https", "portal"), "genai": ("ai", "gpt", "llm", "summarize", "summary", "classify"),
+                 "printer": ("print",), "ocr": ("scan", "scanned", "image"), "csv": ("csv",), "pdf": ("pdf",)}
+_GENERIC_INPUTS = {"session", "table", "list", "text", "value", "items", "item", "record", "records", "data", "rows",
+                   "row", "iterator", "condition", "message", "message_id", "id", "handle", "connection", "workbook",
+                   "document", "page", "window", "element", "path"}
+
+
+def _toolkit_words(action_id):
+    tk = str(action_id).split("/")[0].split(".")[-1]
+    return set(retrieval.tokens(tk.replace("_", " "))) | set(TOOLKIT_WORDS.get(tk, ()))
+
+
+def _verb_words(action_id):
+    return set(retrieval.tokens(str(action_id).split("/")[-1].replace("_", " ")))
+
+
+def _entry_words(index, e):
+    """(words of name + description) of a catalog entry, cached on the index."""
+    cache = index.__dict__.setdefault("_rr_words", {}) if index is not None else {}
+    got = cache.get(e["id"])
+    if got is None:
+        got = set(retrieval.tokens(f"{e.get('name') or ''} {e.get('description') or ''}"))
+        cache[e["id"]] = got
+    return got
+
+
+def similar_examples(request, example_index, n=MAX_EXAMPLES, context_version=CONTEXT_V1, exclude_request=None,
+                     exclude_sig=None):
+    """The similar training examples shown in the context. ctx-v1: ExampleIndex.search's best n. ctx-v2: of the
+    SIMILAR_POOL best, those covering at least SIMILAR_MIN_COVER of the request's words (most covering first), each
+    with its "cover": an example that shares two words with a long request is a poor guide (48% of the wrong plan
+    actions of the v4 model were copied from such 'Similar' outlines)."""
+    if example_index is None or n <= 0:
+        return []
+    ex = dict(exclude_request=exclude_request, exclude_sig=exclude_sig)
+    if context_version != CONTEXT_V2:
+        return example_index.search(request, n, **ex)
+    want = set(retrieval.tokens(request))
+    if not want:
+        return []
+    out = []
+    for r, x in enumerate(example_index.search(request, max(SIMILAR_POOL, n), **ex)):
+        cover = len(want & set(retrieval.tokens(x["request"]))) / len(want)
+        if cover >= SIMILAR_MIN_COVER:
+            out.append((-cover, r, dict(x, cover=round(cover, 3))))
+    return [x for _, _, x in sorted(out, key=lambda t: t[:2])[:n]]
+
+
+def rerank_pool(request, cat, index, example_index=None, examples=(), variables=(), exclude_request=None,
+                exclude_sig=None):
+    """Stage 1: ({action id: {feature: value}} for every candidate of the request (ids of cat only, never CORE_ALWAYS:
+    those are always listed), [per clause: {action: its best clause signal}])."""
+    feats = {}
+
+    def f(a):
+        return feats.setdefault(a, {})
+
+    def put(a, k, v):
+        if a in cat and a not in CORE_ALWAYS:
+            d = f(a)
+            d[k] = max(d.get(k, 0.0), v)
+
+    ex = dict(exclude_request=exclude_request, exclude_sig=exclude_sig)
+    words = set(retrieval.tokens(request))
+    clauses = request_clauses(request) or [str(request)]
+    cwords = [set(retrieval.tokens(c)) for c in clauses]
+    per = [{} for _ in clauses]          # per clause: {action: its best clause signal (BM25 rank or vote)}
+    if index is not None:
+        for r, e in enumerate(index.search(request, RERANK_BM25)):
+            put(e["id"], "bm25", 1.0 / (1 + r / 4))
+        for ci, c in enumerate(clauses):
+            for r, e in enumerate(index.search(c, RERANK_CLAUSE_K)):
+                put(e["id"], "clause", 1.0 / (1 + r))
+                if e["id"] in feats:
+                    per[ci][e["id"]] = max(per[ci].get(e["id"], 0.0), 1.0 / (1 + r))
+    if example_index is not None:
+        for a, v in example_index.vote_scores(request, RERANK_VOTES, **ex).items():
+            put(a, "vote", v)
+        for a, v in example_index.word_actions(request, LEX_K, exclude_request).items():
+            put(a, "lex", v)
+        for ci, c in enumerate(clauses if len(clauses) > 1 else ()):
+            for a, v in example_index.word_actions(c, LEX_K, exclude_request).items():
+                put(a, "clex", v)
+                if a in feats:
+                    per[ci][a] = max(per[ci].get(a, 0.0), v)
+        if len(clauses) > 1:
+            for ci, c in enumerate(clauses):
+                for a, v in example_index.vote_scores(c, CLAUSE_VOTES, **ex).items():
+                    put(a, "cvote", v)
+                    if a in feats:
+                        per[ci][a] = max(per[ci].get(a, 0.0), v)
+    named = named_apps(request)
+    kept, extra = app_actions(request, cat, index, named)
+    for a in kept + extra:
+        put(a, "named", 1.0)
+    for a in verb_hints(request):
+        put(a, "hint", 1.0)
+    for x in examples or ():
+        if isinstance(x, dict):
+            for a in x.get("actions") or ():
+                put(a, "example", float(x.get("cover", 1.0)))
+    succ = example_index.successors() if example_index is not None else {}
+    seeds = [a for a, d in feats.items() if max(d.get(k, 0.0) for k in ("clause", "vote", "cvote", "hint", "named",
+                                                                         "lex", "clex"))
+             >= FOLLOW_SEED]
+    for a in sorted(seeds):
+        for b, p in succ.get(a, ())[:FOLLOW_TOP]:
+            if p >= FOLLOW_MIN:
+                put(b, "follow", p)
+    # features of every candidate, whatever source found it
+    var_words = set()
+    for n, _ in _variables(variables):
+        var_words |= set(retrieval.tokens(n.replace("_", " ")))
+    outs = set()
+    for a in feats:
+        outs |= {o.get("name") for o in cat[a].get("outputs") or [] if isinstance(o, dict)}
+    idf = getattr(index, "idf", {}) if index is not None else {}
+    total = sum(idf.get(w, 1.0) for w in words) or 1.0
+    prior = example_index.action_prior() if example_index is not None else {}
+    for a, d in feats.items():
+        e = cat[a]
+        d["named"] = max(d.get("named", 0.0), 1.0 if str(a).split("/")[0] in named else 0.0)
+        d["unnamed"] = 1.0 if demoted(a, named) else 0.0
+        tw, vw = _toolkit_words(a), _verb_words(a)
+        d["noun"] = 1.0 if tw & words else 0.0
+        d["verb"] = 1.0 if vw & words else 0.0
+        d["verbobj"] = 1.0 if any(tw & c and vw & c for c in cwords) else 0.0
+        d["desc"] = sum(idf.get(w, 1.0) for w in words & _entry_words(index, e)) / total
+        req = [i.get("name") for i in e.get("inputs") or [] if isinstance(i, dict) and i.get("required")]
+        ok = [i for i in req if i in _GENERIC_INPUTS or i in outs or set(retrieval.tokens(str(i).replace("_", " ")))
+              & (words | var_words)]
+        d["inputs"] = len(ok) / len(req) if req else 1.0
+        d["prior"] = prior.get(a, 0.0)
+    return feats, per
+
+
+def rerank_select(feats, per, keep=RERANK_KEEP, weights=None, taken=()):
+    """Stage 2: the kept candidates, best first. First, clause by clause, each clause's best candidate (by rerank_score,
+    among the candidates that clause's own search, votes or word counts found) for CLAUSE_ROUNDS rounds, so one long
+    clause cannot fill the list alone; then the rest by rerank_score (ties by id). taken: ids already in the list (the
+    gold actions, the pinned ones): they count toward keep."""
+    score = {a: rerank_score(d, weights) for a, d in feats.items()}
+    ids, have = [], set(taken)
+    for _ in range(CLAUSE_ROUNDS if len(per) > 1 else 0):
+        for sig in per:
+            free = [a for a in sig if a not in have]
+            if free and len(have) < keep:
+                a = min(free, key=lambda x: (-score[x], x))
+                ids.append(a)
+                have.add(a)
+    for a in sorted(feats, key=lambda x: (-score[x], x)):
+        if len(have) >= keep:
+            break
+        if a not in have:
+            ids.append(a)
+            have.add(a)
+    return ids
+
+
+def rerank_keep(request):
+    """How many actions ctx-v2 keeps for the request: RERANK_KEEP, + RERANK_KEEP_PER_CLAUSE per clause beyond two, at
+    most RERANK_KEEP_MAX. Measured on plain_requests_3 (4.5 clauses on average) with the v4 render's example index,
+    before the rules' picks were pinned: gold-in-context recall 0.67 keeping 14, 0.71 keeping 14-24 (19 on average)."""
+    return min(RERANK_KEEP_MAX, RERANK_KEEP + RERANK_KEEP_PER_CLAUSE * max(0, len(request_clauses(request)) - 2))
+
+
+def rerank_score(d, weights=None):
+    w = RERANK_WEIGHTS if weights is None else weights
+    return w.get("bias", 0.0) + sum(w.get(k, 0.0) * d.get(k, 0.0) for k in RERANK_FEATURES)
+
+
+def rerank_actions(request, gold=(), catalog=None, index=None, examples=(), example_index=None, variables=(),
+                   exclude_request=None, exclude_sig=None, withheld=(), keep=None, weights=None):
+    """ctx-v2 action context -> (entries best first, required ids). Serving (no gold): the named apps' best actions
+    and the verb hints (app_actions, verb_hints: always kept), then the best other candidates (rerank_select) up to
+    `keep` (default rerank_keep), then CORE_ALWAYS. Training: the gold actions (never the withheld ones), then the
+    same picks up to the same size (hard negatives: what the reranker ranks high but the flow does not use), then
+    CORE_ALWAYS. Each entry carries "_eg": up to MAX_INPUT_EXAMPLES literal inputs of training flows
+    (ExampleIndex.input_examples)."""
+    cat = _as_dict(catalog) or (index.by_id if index is not None else {})
+    gone = set(withheld or ())
+    if gone:
+        cat = {a: e for a, e in cat.items() if a not in gone}
+    feats, per = rerank_pool(request, cat, index, example_index, examples, variables, exclude_request, exclude_sig)
+    keep = rerank_keep(request) if keep is None else keep
+    core = [c for c in CORE_ALWAYS if c in cat]
+    gold = [a for a in dict.fromkeys(gold) if a in cat and a not in core]
+    # the rules' picks are always kept (as in ctx-v1, where they came first): the named apps' best actions and what
+    # the request's everyday verbs point at ('letter.txt but in hindi' -> translate)
+    pinned = [a for a in dict.fromkeys(app_actions(request, cat, index)[0] + verb_hints(request))
+              if a in feats and a not in gold][:keep]
+    taken = gold + pinned
+    ids = taken + rerank_select(feats, per, max(keep, len(taken)), weights, taken) + core
+    out = []
+    for a in ids:
+        eg = example_index.input_examples(a) if example_index is not None else []
+        out.append(dict(cat[a], _eg=eg) if eg else cat[a])
+    return out, list(dict.fromkeys(gold + core))
+
+
+def literal_args(flow, max_steps=12, max_args=3):
+    """[[action, [[input, value], ...]], ...]: the literal inputs of a flow's steps (text without variables or
+    expressions, at most MAX_INPUT_EXAMPLE_CHARS; numbers; true / false), never core/... steps. ctx-v2's example
+    inputs come from these (ExampleIndex.input_examples)."""
+    out = []
+    for st, _ in walk(flow.get("steps") if isinstance(flow, dict) else []):
+        a = st.get("action")
+        if not isinstance(a, str) or a.startswith("core/") or not isinstance(st.get("args"), dict):
+            continue
+        kvs = []
+        for k, v in st["args"].items():
+            if isinstance(v, bool) or isinstance(v, (int, float)):
+                kvs.append([k, v])
+            elif isinstance(v, str) and v.strip() and len(v) <= MAX_INPUT_EXAMPLE_CHARS and "$" not in v \
+                    and "{{" not in v and "\n" not in v:
+                kvs.append([k, v])
+            if len(kvs) >= max_args:
+                break
+        if kvs:
+            out.append([a, kvs])
+        if len(out) >= max_steps:
+            break
+    return out
+
+
 class ExampleIndex:
     """BM25 over the requests of training flows; search() returns similar (request, outline) examples.
     Terms present in more than `df_cap` requests are skipped (they carry little and cost most); when every query
@@ -1973,9 +2282,13 @@ class ExampleIndex:
             if not req or req.lower() in seen:
                 continue
             seen.add(req.lower())
-            self.rows.append({"request": req, "outline": r.get("outline", ""), "actions": r.get("actions", []),
-                              "sig": r.get("sig", "")})
+            row = {"request": req, "outline": r.get("outline", ""), "actions": r.get("actions", []),
+                   "sig": r.get("sig", "")}
+            if r.get("args"):
+                row["args"] = r["args"]
+            self.rows.append(row)
         self.docs = [Counter(retrieval.tokens(r["request"])) for r in self.rows]
+        self._bykey = {r["request"].lower(): r for r in self.rows}
         self.len = [sum(d.values()) or 1 for d in self.docs]
         self.avg = sum(self.len) / max(1, len(self.len))
         df = Counter()
@@ -1994,7 +2307,7 @@ class ExampleIndex:
     def from_flows(cls, pairs, **kw):
         """pairs: (request, flow) -> index with the flows' outlines."""
         rows = [{"request": r, "outline": outline(f), "actions": list(dict.fromkeys(actions_of(f))),
-                 "sig": flow_signature(f)} for r, f in pairs]
+                 "sig": flow_signature(f), "args": literal_args(f)} for r, f in pairs]
         return cls(rows, **kw)
 
     @classmethod
@@ -2015,12 +2328,122 @@ class ExampleIndex:
         1 / (1 + 0.3 * rank): what flows for such a request are usually built from."""
         if n <= 0:
             return []
+        votes = self._votes(query, m, exclude_request, exclude_sig)
+        return [a for a, _ in sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+    def _votes(self, query, m, exclude_request=None, exclude_sig=None):
         votes = Counter()
         for r, x in enumerate(self.search(query, m, exclude_request, exclude_sig)):
             for a in dict.fromkeys(x.get("actions") or []):
                 if isinstance(a, str) and not a.startswith("core/"):
                     votes[a] += 1.0 / (1 + 0.3 * r)
-        return [a for a, _ in sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+        return votes
+
+    def vote_scores(self, query, n, m=VOTE_EXAMPLES, exclude_request=None, exclude_sig=None):
+        """{action: vote / best vote} of the n best voted actions (vote's order and weights)."""
+        votes = self._votes(query, m, exclude_request, exclude_sig) if n > 0 else {}
+        top = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+        best = top[0][1] if top else 1.0
+        return {a: v / best for a, v in top}
+
+    def action_prior(self):
+        """{action: log(1 + rows using it) / log(1 + rows using the most used one)}, computed once."""
+        got = self.__dict__.get("_prior")
+        if got is None:
+            c = Counter(a for r in self.rows for a in dict.fromkeys(r.get("actions") or []) if isinstance(a, str))
+            top = math.log(1 + max(c.values())) if c else 1.0
+            got = self.__dict__["_prior"] = {a: math.log(1 + n) / top for a, n in c.items()}
+        return got
+
+    def _lexicon(self):
+        """(word -> {action: rows using both}, word -> rows, rows), computed once: which actions the training flows of
+        requests with that word use."""
+        got = self.__dict__.get("_lex")
+        if got is None:
+            pair, df = {}, Counter()
+            for r in self.rows:
+                acts = {a for a in r.get("actions") or () if isinstance(a, str) and not a.startswith("core/")}
+                ws = set(retrieval.tokens(r["request"]))
+                df.update(ws)
+                for w in ws:
+                    d = pair.setdefault(w, {})
+                    for a in acts:
+                        d[a] = d.get(a, 0) + 1
+            got = self.__dict__["_lex"] = (pair, df, len(self.rows))
+        return got
+
+    def word_actions(self, query, n, exclude_request=None):
+        """{action: score / best score} of the n actions the query's words point at in our training data: the sum
+        over its words w of P(action | w) * log(rows / rows with w) (a word that most requests have says little).
+        Unlike vote() it needs no whole similar request, so a new mix of known phrases still finds each phrase's
+        actions. exclude_request: that training row's own words and actions are not counted (training)."""
+        pair, df, rows = self._lexicon()
+        own = None
+        if exclude_request:
+            key = " ".join(str(exclude_request).split()).lower()
+            own = next((r for r in self.rows if r["request"].lower() == key), None) \
+                if "_bykey" not in self.__dict__ else self.__dict__["_bykey"].get(key)
+        own_w = set(retrieval.tokens(own["request"])) if own else set()
+        own_a = {a for a in (own.get("actions") or ())} if own else set()
+        score = Counter()
+        for w in set(retrieval.tokens(str(query))):
+            c = df.get(w, 0) - (1 if w in own_w else 0)
+            if c < 2:
+                continue
+            idf = math.log(rows / c)
+            for a, k in pair.get(w, {}).items():
+                k -= 1 if (w in own_w and a in own_a) else 0
+                if k > 0 and idf > 0:
+                    score[a] += k / c * idf
+        top = sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
+        best = top[0][1] if top else 1.0              # > 0: only positive scores are counted
+        return {a: v / best for a, v in top}
+
+    def successors(self):
+        """{action: [(next action, P(next | action)), ...] best first}: consecutive non-core actions of the rows'
+        flows (their "actions", in flow order), computed once."""
+        got = self.__dict__.get("_succ")
+        if got is None:
+            pair, first = Counter(), Counter()
+            for r in self.rows:
+                acts = [a for a in r.get("actions") or () if isinstance(a, str) and not a.startswith("core/")]
+                for a, b in zip(acts, acts[1:]):
+                    pair[(a, b)] += 1
+                first.update(acts[:-1])
+            got = {}
+            for (a, b), n in sorted(pair.items(), key=lambda kv: (-kv[1], kv[0])):
+                got.setdefault(a, []).append((b, n / first[a]))
+            self.__dict__["_succ"] = got
+        return got
+
+    def input_examples(self, action_id, n=MAX_INPUT_EXAMPLES):
+        """Up to n literal inputs of action_id seen in at least INPUT_EXAMPLE_MIN_FLOWS training flows (rows' "args",
+        literal_args), most used first, one per input name: ['sheet="Sheet1"', 'operator=">"']. A value only one flow
+        uses is never shown, so a training row never sees its own flow's value."""
+        table = self.__dict__.get("_inputs")
+        if table is None:
+            count = {}
+            for r in self.rows:
+                seen = set()
+                for a, kvs in r.get("args") or ():
+                    for k, v in kvs:
+                        key = (a, k, json.dumps(v, ensure_ascii=False))
+                        if key not in seen:
+                            seen.add(key)
+                            count[key] = count.get(key, 0) + 1
+            table = {}
+            for (a, k, v), c in sorted(count.items(), key=lambda kv: (-kv[1], len(kv[0][2]), kv[0])):
+                if c >= INPUT_EXAMPLE_MIN_FLOWS:
+                    table.setdefault(a, []).append((k, v))
+            self.__dict__["_inputs"] = table
+        out, names = [], set()
+        for k, v in table.get(action_id, ()):
+            if k not in names:
+                names.add(k)
+                out.append(f"{k}={v}")
+                if len(out) >= n:
+                    break
+        return out
 
     def search(self, query, n=MAX_EXAMPLES, exclude_request=None, exclude_sig=None):
         """Up to n {"request", "outline", "actions"} rows, best first, never the excluded request or flow signature, and never
@@ -2117,7 +2540,7 @@ def drop_gold(gold, rng, rate=GOLD_DROPOUT, frac=GOLD_DROPOUT_FRAC):
 
 def render_chat(record, catalog, action_index, example_index=None, rng=None, k=DEFAULT_K, variables_rate=0.3,
                 max_chars=MAX_ROW_CHARS, max_tokens=MAX_ROW_TOKENS, context_chars=None, answer_format=ANSWER_FULL,
-                gold_dropout=0.0, dropout_frac=GOLD_DROPOUT_FRAC, think=False):
+                gold_dropout=0.0, dropout_frac=GOLD_DROPOUT_FRAC, think=False, context_version=CONTEXT_V1):
     """A neutral record -> {"messages": [user, assistant]} in this format (None when the record is unusable).
     record: {"kind": "flow", "request", "flow"} | {"kind": "fix", "request", "previous", "problems", "flow"} |
             {"kind": "clarify", "request", "question"} |
@@ -2133,7 +2556,9 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
     (drop_gold); the answer is unchanged.
     think: the answer is a thinking answer (render_think_answer / render_think_question: Understand, Facts, Missing,
     Steps, Check before the flow or question); a record's own boolean "think" overrides it. A rewrite record's "clear"
-    then becomes the Understand sentence (no "Clear request:" line)."""
+    then becomes the Understand sentence (no "Clear request:" line).
+    context_version: the context builder (CONTEXT_V1 / CONTEXT_V2, see CONTEXT_VERSIONS); the server builds the same
+    one for a model trained on it."""
     import random
     rng = rng or random.Random(0)
     cat = _as_dict(catalog)
@@ -2151,26 +2576,28 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
         q = str(record.get("question") or "").strip()
         if not q:
             return None
-        examples = example_index.search(request, n_ex, exclude_request=request) if example_index else []
+        examples = similar_examples(request, example_index, n_ex, context_version, exclude_request=request)
         actions, required = context_actions(request, (), cat, action_index, k, rng, examples, example_index,
-                                            exclude_request=request)
-        user = build_user(request, actions, examples, (), required=required, context_limit=context_chars)
+                                            exclude_request=request, context_version=context_version)
+        user = build_user(request, actions, examples, (), required=required, context_limit=context_chars,
+                          context_version=context_version)
         answer = render_think_question(record) if think else QUESTION_HEAD + " " + q
         return {"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}]}
     flow = record.get("flow")
     if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list) or not flow["steps"]:
         return None
     flow = to_dollar_name_dollar(flow)              # the platform's notation: the model learns to write $name$
-    examples = (example_index.search(request, n_ex, exclude_request=request, exclude_sig=flow_signature(flow))
-                if example_index else [])
+    examples = similar_examples(request, example_index, n_ex, context_version, exclude_request=request,
+                                exclude_sig=flow_signature(flow))
     # fix rows show the previous flow in full, so hiding its actions from the list would hide nothing
     withheld = drop_gold(actions_of(flow), rng, gold_dropout, dropout_frac) if kind != "fix" else []
+    variables = record.get("variables") or (input_variables(flow) if use_vars else ())
     actions, required = context_actions(request, actions_of(flow), cat, action_index, k, rng, examples, example_index,
-                                        exclude_request=request, exclude_sig=flow_signature(flow), withheld=withheld)
+                                        exclude_request=request, exclude_sig=flow_signature(flow), withheld=withheld,
+                                        context_version=context_version, variables=variables)
     if withheld:                         # a withheld action must not be visible in the similar examples either
         examples = [hide_in_example(x, withheld) for x in examples]
-    # variables the request came with (Studio's open agent) always; else the flow's inputs for some rows
-    variables = record.get("variables") or (input_variables(flow) if use_vars else ())
+    # (variables: the ones the request came with (Studio's open agent) always; else the flow's inputs for some rows)
     previous = problems = None
     if kind == "fix":
         previous, problems = record.get("previous"), [str(p) for p in record.get("problems") or []]
@@ -2188,7 +2615,7 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
     if len(answer) > max_chars or (len(answer) * 10 > max_tokens * 16 and approx_tokens(answer) > max_tokens):
         limits = (0,)                    # cannot fit whatever the context: one render, the caller splits it
     for limit in limits:
-        user = build_user(request, actions, examples, variables, previous, problems, required, limit)
+        user = build_user(request, actions, examples, variables, previous, problems, required, limit, context_version)
         row = {"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}]}
         if row_fits(row, max_chars, max_tokens):
             break

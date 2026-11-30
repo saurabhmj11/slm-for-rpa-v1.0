@@ -772,6 +772,135 @@ def test_row_tokens_scaled_or_exact():
         shutil.rmtree(d, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------------------------- ctx-v2 (rerank)
+def _csv_flow(path="C:\\Data\\orders.csv", fid="f"):
+    return {"kind": "TaskBot", "id": fid, "name": fid, "variables": [{"name": "t", "type": "Table", "direction": "local"}],
+            "steps": [{"id": "s1", "action": "ooa.csv/read", "args": {"path": path, "header": True}, "out": {"table": "t"}},
+                      {"id": "s2", "action": "ooa.datatable/filter",
+                       "args": {"table": "$t$", "column": "Status", "operator": "=="}},
+                      {"id": "s3", "action": "core/log", "args": {"message": "done"}}]}
+
+
+def _v2_index():
+    pairs = [(f"Read the {w} csv file and keep the rows whose status is open", _csv_flow(fid=w))
+             for w in ("orders", "sales", "stock")]
+    pairs.append(("Read the payroll csv and keep the rows of open status", _csv_flow("D:\\pay.csv", "pay")))
+    pairs.append(("Zip every png file in a folder", LOOP_FLOW))
+    return F.ExampleIndex.from_flows(pairs)
+
+
+def test_literal_args_and_input_examples():
+    la = F.literal_args(_csv_flow())
+    assert la[0] == ["ooa.csv/read", [["path", "C:\\Data\\orders.csv"], ["header", True]]], la
+    assert la[1] == ["ooa.datatable/filter", [["column", "Status"], ["operator", "=="]]], la   # $t$ is not literal
+    assert all(not a.startswith("core/") for a, _ in la)
+    ex = _v2_index()
+    eg = ex.input_examples("ooa.csv/read")
+    assert eg == ["header=true", 'path="C:\\\\Data\\\\orders.csv"'], eg       # 4 flows, then 3: most used first
+    assert all("pay.csv" not in e for e in eg)                               # one flow's own value is never shown
+    assert ex.input_examples("ooa.file/zip") == []
+    # saved and loaded: the args travel with examples.jsonl
+    d = tempfile.mkdtemp()
+    try:
+        ex.save(os.path.join(d, "examples.jsonl"))
+        assert F.ExampleIndex.load(os.path.join(d, "examples.jsonl")).input_examples("ooa.csv/read") == eg
+    finally:
+        shutil.rmtree(d)
+
+
+def test_similar_examples_cover_the_request():
+    ex = _v2_index()
+    req = "Read the orders csv file and keep the rows whose status is open"
+    assert F.similar_examples(req, ex, 2) == ex.search(req, 2)                          # ctx-v1: as before
+    v2 = F.similar_examples(req, ex, 2, F.CONTEXT_V2, exclude_request=req)
+    assert v2 and all(x["cover"] >= F.SIMILAR_MIN_COVER for x in v2), v2
+    assert [x["cover"] for x in v2] == sorted((x["cover"] for x in v2), reverse=True)
+    long_req = ("Every morning pull the open purchase orders from SAP, email each vendor a reminder, post a summary "
+                "in the #buying slack channel and archive the file")
+    assert F.similar_examples(long_req, ex, 2, F.CONTEXT_V2) == []                    # covers little: not shown
+
+
+def test_rerank_context_serving_and_training():
+    ex = _v2_index()
+    req = "Read the invoices csv file and keep the rows whose status is open, then email it to ap@corp.com"
+    acts, keep = F.context_actions(req, (), CAT, INDEX, 12, examples=(), example_index=ex,
+                                   context_version=F.CONTEXT_V2)
+    ids = [e["id"] for e in acts]
+    assert ids[-len(F.CORE_ALWAYS):] == list(F.CORE_ALWAYS) and set(keep) == set(F.CORE_ALWAYS)
+    assert len(ids) == F.rerank_keep(req) + len(F.CORE_ALWAYS), ids
+    assert {"ooa.csv/read", "ooa.datatable/filter"} <= set(ids), ids
+    feats, per = F.rerank_pool(req, CAT, INDEX, ex)                       # stage 1 found every clause's action
+    assert {"ooa.csv/read", "ooa.datatable/filter", "ooa.email/send"} <= set(feats) and len(per) >= 2
+    assert all(set(d) <= set(F.RERANK_FEATURES) and 0 <= min(d.values()) <= max(d.values()) <= 1 for d in feats.values())
+    csv = next(e for e in acts if e["id"] == "ooa.csv/read")
+    assert csv["_eg"] and "e.g. " in F.action_line(csv) and "_eg" not in CAT["ooa.csv/read"]   # catalog untouched
+    # deterministic, no rng needed
+    assert [e["id"] for e in F.context_actions(req, (), CAT, INDEX, 12, examples=(), example_index=ex,
+                                               context_version=F.CONTEXT_V2)[0]] == ids
+    # training: the gold actions always (never a withheld one), the list as long as at serving
+    gold = ["ooa.csv/read", "ooa.word/save_as", "core/log"]
+    tr, req_ids = F.context_actions(req, gold, CAT, INDEX, 12, random.Random(1), (), ex, context_version=F.CONTEXT_V2,
+                                    withheld=["ooa.datatable/filter"])
+    tids = [e["id"] for e in tr]
+    assert set(gold) <= set(tids) and set(gold) <= set(req_ids) and "ooa.datatable/filter" not in tids
+    assert len(tids) == len(ids)                           # as long as at serving
+    # long requests keep more, never more than RERANK_KEEP_MAX
+    assert F.rerank_keep("a b c") == F.RERANK_KEEP
+    assert F.rerank_keep(", ".join(f"step number {i} here" for i in range(30))) == F.RERANK_KEEP_MAX
+
+
+def test_rerank_user_turn_sorted_and_trimmed():
+    ex = _v2_index()
+    req = "Read the orders csv file and keep the rows whose status is open"
+    exs = F.similar_examples(req, ex, 2, F.CONTEXT_V2)
+    acts, keep = F.context_actions(req, (), CAT, INDEX, 12, examples=exs, example_index=ex, context_version=F.CONTEXT_V2)
+    u = F.build_user(req, acts, exs, (), required=keep, context_version=F.CONTEXT_V2)
+    ids = [l[2:].split(":")[0] for l in u.split("\n") if l.startswith("- ")]
+    assert ids == sorted(ids) and "| e.g. " in u and F.request_of(u) == req, u
+    # a small budget drops the example inputs of the weakest actions first, before any action line
+    small = F.build_user(req, acts, (), (), required=keep, context_limit=len(F._context(acts, (), [])) - 10,
+                         context_version=F.CONTEXT_V2)
+    assert [l[2:].split(":")[0] for l in small.split("\n") if l.startswith("- ")] == ids
+    assert small.count("| e.g. ") < u.count("| e.g. ")
+    # ctx-v1 (the default) is unchanged by all of this
+    assert F.build_user(req, acts[:3], (), ()) == F.build_user(req, acts[:3], (), (), context_version=F.CONTEXT_V1)
+
+
+def test_render_chat_and_render_dataset_context_version():
+    ex = _v2_index()
+    rec = {"kind": "flow", "request": "Read the orders csv file and keep the open rows", "flow": _csv_flow()}
+    r1 = F.render_chat(rec, CAT, INDEX, ex, random.Random(3))
+    r1b = F.render_chat(rec, CAT, INDEX, ex, random.Random(3), context_version=F.CONTEXT_V1)
+    r2 = F.render_chat(rec, CAT, INDEX, ex, random.Random(3), context_version=F.CONTEXT_V2)
+    assert r1 == r1b and r1["messages"][1] == r2["messages"][1] and r1["messages"][0] != r2["messages"][0]
+    ids = [l[2:].split(":")[0] for l in r2["messages"][0]["content"].split("\n") if l.startswith("- ")]
+    assert ids == sorted(ids) and {"ooa.csv/read", "ooa.datatable/filter", "core/log"} <= set(ids)
+    d = tempfile.mkdtemp()
+    try:
+        src, out = os.path.join(d, "src"), os.path.join(d, "out")
+        os.makedirs(src)
+        with open(os.path.join(src, "records.jsonl"), "w") as f:
+            for i, w in enumerate(("orders", "sales", "stock", "returns")):
+                f.write(json.dumps({"kind": "flow", "request": f"Read the {w} csv file and keep the open rows",
+                                    "flow": _csv_flow(fid=w)}) + "\n")
+        rep = RD.render(src, out, CATALOG, log=lambda *a: None, guard=None, gold_dropout=0)
+        assert rep["settings"]["context_version"] == F.CONTEXT_NEW == F.CONTEXT_V2
+        rows = [json.loads(l) for l in open(os.path.join(out, "records.jsonl"))]
+        assert rows and all("ooa.csv/read" in r["messages"][0]["content"] for r in rows)
+        assert any("args" in json.loads(l) for l in open(os.path.join(out, "examples.jsonl")))
+        rep = RD.render(src, out, CATALOG, log=lambda *a: None, guard=None, context_version=F.CONTEXT_V1)
+        assert rep["settings"]["context_version"] == F.CONTEXT_V1
+        rows1 = [json.loads(l) for l in open(os.path.join(out, "records.jsonl"))]
+        assert "| e.g. " not in "".join(r["messages"][0]["content"] for r in rows1)
+        try:
+            RD.render(src, out, CATALOG, log=lambda *a: None, guard=None, context_version="ctx-v9")
+            raise AssertionError("an unknown context version must stop the render")
+        except SystemExit:
+            pass
+    finally:
+        shutil.rmtree(d)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

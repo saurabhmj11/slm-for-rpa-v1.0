@@ -160,8 +160,10 @@ def drop_test_leaks(loaded, guard, log=print):
 def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.3, reply_context=0.5,
            max_chars=F.MAX_ROW_CHARS, parts=True, log=print, max_tokens=F.MAX_ROW_TOKENS, answer_format=F.ANSWER_COMPACT,
            gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=(), guard="auto",
-           tokenizer=None):
-    """examples_from: an examples.jsonl of an earlier render (e.g. Colab's sft_render); its requests come first in the
+           tokenizer=None, context_version=F.CONTEXT_NEW):
+    """context_version: the context builder (ooa_format.CONTEXT_VERSIONS; recorded in render_report.json settings, where
+    the server reads which context the model was trained on). New renders: ooa_format.CONTEXT_NEW.
+    examples_from: an examples.jsonl of an earlier render (e.g. Colab's sft_render); its requests come first in the
     example index, then this render's, so a file rendered alone (training/local/data_pc.py: a new --extra file that
     Colab's render lacks) sees the same examples as in one render of everything.
     think: output file names whose rows get thinking answers ("all": every file).
@@ -181,13 +183,16 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
             F.set_token_counter(count)
     try:
         return _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log,
-                       max_tokens, answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count)
+                       max_tokens, answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count,
+                       context_version)
     finally:
         F.set_token_counter(None)
 
 
 def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log, max_tokens,
-            answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count):
+            answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count, context_version=F.CONTEXT_V1):
+    if context_version not in F.CONTEXT_VERSIONS:
+        raise SystemExit(f"render_dataset: unknown context version {context_version!r} ({', '.join(F.CONTEXT_VERSIONS)})")
     t0 = time.time()
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -207,7 +212,8 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
         names.add(name)
         files.append((p, True, name))
 
-    opts = dict(answer_format=answer_format, gold_dropout=gold_dropout, dropout_frac=tuple(dropout_frac))
+    opts = dict(answer_format=answer_format, gold_dropout=gold_dropout, dropout_frac=tuple(dropout_frac),
+                context_version=context_version)
     fixes = [0]
     loaded = []
     for p, is_extra, name in files:
@@ -243,6 +249,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                            "answer_format": answer_format, "gold_dropout": gold_dropout,
                            "dropout_frac": list(dropout_frac), "think": sorted(set(think or ())),
                            "max_context_chars": F.context_for(F.window_of(max_tokens)),
+                           "context_version": context_version,
                            "clauses": {"min": F.CLAUSE_MIN, "k": F.CLAUSE_K, "votes": F.CLAUSE_VOTES,
                                        "whole_votes": F.WHOLE_VOTES, "max_actions": F.MAX_CONTEXT_ACTIONS}},
               "files": {}, "examples": len(ex_index), "session_fixes": fixes[0]}
@@ -274,10 +281,13 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                         msgs = [dict(m) for m in row["messages"]]
                         u = next(m for m in msgs if m.get("role") == "user")
                         if F.CONTEXT_HEADER not in str(u.get("content")):
-                            exs = ex_index.search(it["request"], rng.choice((0, 1, 2)))     # as at serving
-                            acts, required = F.context_actions(it["request"], (), cat, index, k, rng, exs, ex_index)
+                            exs = F.similar_examples(it["request"], ex_index, rng.choice((0, 1, 2)),  # as at serving
+                                                     context_version)
+                            acts, required = F.context_actions(it["request"], (), cat, index, k, rng, exs, ex_index,
+                                                               context_version=context_version)
                             u["content"] = F.build_user(it["request"], acts, exs, (), required=required,
-                                                        context_limit=F.context_for(F.window_of(max_tokens)))
+                                                        context_limit=F.context_for(F.window_of(max_tokens)),
+                                                        context_version=context_version)
                             row, kind = {**row, "messages": msgs}, "reply_with_context"
                 else:
                     c["skipped_unusable"] += 1
@@ -356,11 +366,14 @@ def main(argv=None):
                          "Check before the flow), or 'all'")
     ap.add_argument("--examples-from", default=None,
                     help="examples.jsonl of an earlier render: its requests join the example index first")
+    ap.add_argument("--context-version", choices=F.CONTEXT_VERSIONS, default=F.CONTEXT_NEW,
+                    help="the context builder: ctx-v2 (new runs) = broad recall + reranked actions with example inputs; "
+                         "ctx-v1 = the context models trained before it got (an extra file for such a model's render)")
     a = ap.parse_args(argv)
     frac = tuple(float(x) for x in a.dropout_frac.split(","))
     render(a.src, a.out, a.catalog, a.k, a.seed, a.extra, a.variables_rate, a.reply_context, a.max_chars, not a.no_parts,
            max_tokens=a.max_tokens, answer_format=a.answer_format, gold_dropout=a.gold_dropout, dropout_frac=frac,
-           examples_from=a.examples_from, think=a.think, tokenizer=a.tokenizer)
+           examples_from=a.examples_from, think=a.think, tokenizer=a.tokenizer, context_version=a.context_version)
 
 
 if __name__ == "__main__":
