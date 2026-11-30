@@ -21,7 +21,7 @@ model is always kept). Training stops by itself on `nan` and never saves a broke
   that run's data and cell 7 keeps its settings (also a run started with `SFT_DEVICE_BATCH = 1`). Do not upload new
   data files while it runs. Everything below applies to the **next new run** only.
 - **Next new run:** use the new Colab notebook and upload the three data files again (section 1;
-  `session_train.jsonl` now has 725 records). Cell 6d then renders with:
+  `session_train.jsonl` now has 715 records). Cell 6d then renders with:
   - `GOLD_DROPOUT = 0.2` (was 0.5): fewer rows hide needed actions, close to what retrieval really misses.
   - `VAL_PER_KIND = 40`: a held-out check set per task kind (flow, fix, clarify, rewrite, part, step-builder…).
     **Cell 8** now also prints a per-kind table (right kind / exact actions / format); keep it with the scores.
