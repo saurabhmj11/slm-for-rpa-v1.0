@@ -47,7 +47,6 @@ Usage: python gen_beginner.py CATALOG.jsonl SCHEMA.json OUT.jsonl --smart SMART_
                               [--flows 2300] [--clarify 1800] [--seed 41]
 """
 import argparse
-import difflib
 import json
 import random
 import re
@@ -845,36 +844,13 @@ def clarify_records(sources, n, rng, guard, seen):
 
 
 # ------------------------------------------------------------------------------------------------ sources and guard
-class Guard:
-    """Never close to a test prompt: any eval/*.jsonl prompt with difflib ratio over 0.8, word overlap over 0.6 or
-    content-word containment of 0.7 or more (beginner_score.containment)."""
+class Guard(BS.LeakFilter):
+    """Never close to a test prompt: beginner_score.LeakFilter, the rule every training source uses (any eval/*.jsonl
+    prompt with difflib ratio over 0.8, word overlap over 0.6 or content-word containment of 0.7 or more)."""
 
-    def __init__(self, eval_dir=None, ratio=0.8, overlap=BS.MAX_OVERLAP):
-        ev = Path(eval_dir) if eval_dir else HERE.parent / "eval"
-        self.raw = [json.loads(l)["prompt"] for p in sorted(ev.glob("*.jsonl")) for l in open(p, encoding="utf-8")
-                    if l.strip() and "prompt" in json.loads(l)]
-        self.tests = [norm(t) for t in self.raw]
-        self.index = BS.overlap_index(self.raw)
-        self.ratio, self.overlap, self.dropped = ratio, overlap, 0
-
-    def leaks(self, request):
-        r = norm(request)
-        for t in self.tests:
-            m = difflib.SequenceMatcher(None, r, t)
-            if m.real_quick_ratio() > self.ratio and m.quick_ratio() > self.ratio and m.ratio() > self.ratio:
-                self.dropped += 1
-                return True
-        o, _ = BS.closest(request, self.raw, self.index)
-        if o > self.overlap:
-            self.dropped += 1
-            return True
-        ids = set()
-        for w in BS.words(request):
-            ids.update(self.index.get(w, ()))
-        if any(BS.containment(self.raw[i], request) >= BS.MAX_CONTAIN for i in ids):
-            self.dropped += 1             # a close paraphrase of a test prompt (most of its content words)
-            return True
-        return False
+    def __init__(self, eval_dir=None, ratio=BS.MAX_RATIO):
+        super().__init__(eval_dir if eval_dir else HERE.parent / "eval" if (HERE.parent / "eval").is_dir() else None,
+                         ratio=ratio)
 
 
 def _flow_of(text):

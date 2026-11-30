@@ -16,7 +16,6 @@ Writes NEUTRAL records, one per line: {"kind": "flow", "request": str, "flow": o
 
 Usage: python gen_targeted.py CATALOG.jsonl SCHEMA.json OUT.jsonl [n=4000] [seed=11]
 """
-import difflib
 import json
 import random
 import re
@@ -26,6 +25,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent / "eval"))   # beginner_score (in Colab it sits next to this file)
+import beginner_score as BS   # noqa: E402
 import ooa_reward as R   # noqa: E402
 import repair as RP      # noqa: E402
 
@@ -163,24 +164,13 @@ def norm(t):
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", t.lower())).strip()
 
 
-class LeakGuard:
-    """Never train on a test request: a request whose difflib ratio with any test prompt (every eval/*.jsonl set:
-    plain_requests*, beginner_requests) is over 0.8 is dropped."""
+class LeakGuard(BS.LeakFilter):
+    """Never train on a test request: beginner_score.LeakFilter, the one rule every training source uses (difflib
+    ratio over 0.8 with any eval/*.jsonl test prompt, or too_close: word overlap / content-word containment)."""
 
-    def __init__(self, eval_dir=None, threshold=0.8):
-        ev = Path(eval_dir) if eval_dir else HERE.parent / "eval"
-        self.tests = [norm(json.loads(l)["prompt"]) for p in sorted(ev.glob("*.jsonl"))
-                      for l in open(p, encoding="utf-8") if l.strip() and '"prompt"' in l]
-        self.t, self.dropped = threshold, 0
-
-    def leaks(self, request):
-        r = norm(request)
-        for t in self.tests:
-            m = difflib.SequenceMatcher(None, r, t)
-            if m.real_quick_ratio() > self.t and m.quick_ratio() > self.t and m.ratio() > self.t:
-                self.dropped += 1
-                return True
-        return False
+    def __init__(self, eval_dir=None, threshold=BS.MAX_RATIO):
+        super().__init__(eval_dir if eval_dir else HERE.parent / "eval" if (HERE.parent / "eval").is_dir() else None,
+                         ratio=threshold)
 
 
 # wording ------------------------------------------------------------------------------------------------------------

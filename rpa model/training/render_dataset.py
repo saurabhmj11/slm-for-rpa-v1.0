@@ -33,6 +33,8 @@ with --extra ({"kind": "flow"|"fix"|"clarify", ...}), and writes OUT_DIR/<same n
     record's own boolean "think" overrides its file. Records may carry hand-written "understand", "facts", "steps"
     (and "missing" for clarify); the rest is derived from the flow. Parts of a long flow get Understand = the part
     request and no facts, as the server's think_prefix writes them.
+Every training row (chat files and --extra records alike) whose request is close to a test prompt is dropped and
+counted ("skipped_test_leak"; beginner_score.LeakFilter, the rule the generators and data_filter.py use).
 Files named val*.jsonl / eval*.jsonl are held out: rendered the same way, never used as examples.
 Also writes OUT_DIR/examples.jsonl (the example index the server loads), OUT_DIR/catalog.jsonl and
 OUT_DIR/render_report.json. Standard library only; one pass to load, one to render (about 60k rows in a few minutes).
@@ -50,6 +52,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ooa_format as F       # noqa: E402
 import retrieval             # noqa: E402
 import repair as RP          # noqa: E402
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "eval"))
+import beginner_score as BS  # noqa: E402  (Colab: next to this file)
 
 SKIP_FILES = {"catalog.jsonl", "examples.jsonl", "train_catalog.jsonl"}
 
@@ -125,13 +129,42 @@ def load_items(path, extra, cat, fixes):
     return items, bad
 
 
+def request_of(item):
+    """The user's request of a loaded item (a record's request, a chat row's first user turn), or ""."""
+    rec = item.get("record")
+    if rec:
+        return str(rec.get("request") or rec.get("user") or "")
+    if item.get("request"):
+        return str(item["request"])
+    row = item.get("row") or {}
+    u = next((m for m in row.get("messages") or [] if isinstance(m, dict) and m.get("role") == "user"), None)
+    return F.split_user(str(u.get("content", "")))[0] if u else ""
+
+
+def drop_test_leaks(loaded, guard, log=print):
+    """Training items whose request is close to a test prompt are removed (held-out files are kept as they are).
+    -> {file name: rows removed}."""
+    removed = {}
+    for i, (name, items, bad) in enumerate(loaded):
+        if held_out(name) or guard is None:
+            continue
+        keep = [it for it in items if it["type"] == "bad" or not guard.leaks(request_of(it))]
+        removed[name] = len(items) - len(keep)
+        loaded[i] = (name, keep, bad)
+    n = sum(removed.values())
+    log(f"test leak: {n} training rows removed as close to one of {len(guard.raw) if guard else 0} test prompts"
+        + (f" ({', '.join(f'{k} {v}' for k, v in removed.items() if v)})" if n else ""))
+    return removed
+
+
 def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.3, reply_context=0.5,
            max_chars=F.MAX_ROW_CHARS, parts=True, log=print, max_tokens=F.MAX_ROW_TOKENS, answer_format=F.ANSWER_COMPACT,
-           gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=()):
+           gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=(), guard="auto"):
     """examples_from: an examples.jsonl of an earlier render (e.g. Colab's sft_render); its requests come first in the
     example index, then this render's, so a file rendered alone (training/local/data_pc.py: a new --extra file that
     Colab's render lacks) sees the same examples as in one render of everything.
-    think: output file names whose rows get thinking answers ("all": every file)."""
+    think: output file names whose rows get thinking answers ("all": every file).
+    guard: a beginner_score.LeakFilter ("auto": the eval sets next to beginner_score.py; None: no test-leak filter)."""
     t0 = time.time()
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -159,6 +192,12 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
         loaded.append((name, items, bad))
     log(f"loaded {sum(len(i) for _, i, _ in loaded)} rows from {len(loaded)} files "
         f"({fixes[0]} flows given their missing open / save step) in {time.time() - t0:.0f}s")
+    if guard == "auto":
+        guard = BS.LeakFilter()
+        if not guard.raw:
+            raise SystemExit("render_dataset: no test prompts found next to beginner_score.py (eval sets): the "
+                             "test-leak filter needs them")
+    leaks = drop_test_leaks(loaded, guard, log)
 
     pairs = []
     for name, items, _ in loaded:
@@ -187,9 +226,10 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
     for name, items, bad in loaded:
         rng = random.Random(f"{seed}:{name}")
         think_file = "all" in (think or ()) or name in (think or ())
-        c = {"rows": len(items), "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "kept": 0, "reply_with_context": 0,
+        c = {"rows": len(items) + leaks.get(name, 0), "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "kept": 0, "reply_with_context": 0,
              "part": 0, "split_long": 0, "think": 0,
-             "skipped_too_long": 0, "skipped_unusable": bad, "max_chars": 0, "chars": 0}
+             "skipped_too_long": 0, "skipped_unusable": bad, "skipped_test_leak": leaks.get(name, 0),
+             "max_chars": 0, "chars": 0}
         with open(out / name, "w", encoding="utf-8") as f:
             for it in items:
                 row = None
@@ -251,13 +291,13 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
             f"rewrite {c['rewrite']}, think {c['think']}, "
             f"kept {c['kept']}, reply+context {c['reply_with_context']}, part {c['part']} from {c['split_long']} long flows), "
             f"{c['skipped_too_long']} too long, "
-            f"{c['skipped_unusable']} unusable")
+            f"{c['skipped_unusable']} unusable, {c['skipped_test_leak']} close to a test prompt")
     cat_out = out / "catalog.jsonl"
     if Path(catalog).resolve() != cat_out.resolve():
         shutil.copyfile(catalog, cat_out)
     report["totals"] = {k2: sum(f[k2] for f in report["files"].values())
                         for k2 in ("rows", "written", "flow", "fix", "clarify", "rewrite", "think", "kept", "reply_with_context", "part", "split_long",
-                                   "skipped_too_long", "skipped_unusable")}
+                                   "skipped_too_long", "skipped_unusable", "skipped_test_leak")}
     report["seconds"] = round(time.time() - t0, 1)
     with open(out / "render_report.json", "w", encoding="utf-8") as f:
         json.dump(report, f, indent=1)

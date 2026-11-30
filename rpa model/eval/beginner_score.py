@@ -28,10 +28,11 @@ word overlap above MAX_OVERLAP with any training request (smart/data neutral rec
 generator drops every generated request that is too close by either measure (gen_beginner.Guard).
 Standard library only (also copied into the Colab notebook).
 """
+import difflib
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 MAX_OVERLAP = 0.6
@@ -161,6 +162,90 @@ def overlap_index(requests):
         for w in words(r):
             idx[w].append(i)
     return idx
+
+
+EVAL_SETS = ("plain_requests*.jsonl", "beginner_requests*.jsonl")   # every test set (eval/, or flat in Colab)
+MAX_RATIO = 0.8                      # difflib ratio of the normalised texts: the same request with small edits
+
+
+def eval_prompts(eval_dir=None):
+    """Every test prompt of the EVAL_SETS files in eval_dir (default: this file's folder: eval/ in the repo,
+    /content/ooa in Colab where the sets are copied next to it)."""
+    d = Path(eval_dir) if eval_dir else Path(__file__).resolve().parent
+    out = []
+    for pat in EVAL_SETS:
+        for p in sorted(d.glob(pat)):
+            for line in open(p, encoding="utf-8"):
+                if line.strip():
+                    r = json.loads(line)
+                    if isinstance(r, dict) and isinstance(r.get("prompt"), str):
+                        out.append(r["prompt"])
+    return out
+
+
+def _norm(text):
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", str(text).lower()).split())
+
+
+class LeakFilter:
+    """THE test-leak rule for every training source (generators, data_filter.py, render_dataset.py): a training
+    request is out when it is the same as or almost the same as a test prompt (difflib ratio over MAX_RATIO of the
+    normalised texts) or too_close to one (word overlap over MAX_OVERLAP, or content-word containment). leaks(r) ->
+    True and counts it (dropped, why: Counter of "same" / "overlap" / "containment")."""
+
+    def __init__(self, eval_dir=None, prompts=None, ratio=MAX_RATIO):
+        self.raw = list(dict.fromkeys(prompts if prompts is not None else eval_prompts(eval_dir)))
+        self.tests = [_norm(p) for p in self.raw]
+        self.index = overlap_index(self.raw)
+        self.pw = [words(p) for p in self.raw]
+        self.pc = [content_words(p) for p in self.raw]
+        self.matchers = []
+        for t in self.tests:
+            m = difflib.SequenceMatcher(None, "", "")
+            m.set_seq2(t)                                     # b is the fixed side (its index is built once)
+            self.matchers.append((t, len(t), m))
+        self.ratio, self.dropped, self.why = ratio, 0, Counter()
+
+    def check(self, request):
+        """"" when the request may be trained on, else why not ("same 0.93", "overlap 0.71", "containment 0.75").
+        The same result as too_close(prompt, request) for every test prompt, computed once per request."""
+        r = _norm(request)
+        if not r or not self.raw:
+            return ""
+        lr, rw = len(r), words(request)
+        for (t, lt, m), pw in zip(self.matchers, self.pw):
+            if t == r:
+                return "same 1.00"
+            if 2.0 * min(lr, lt) / (lr + lt) <= self.ratio:   # real_quick_ratio: the lengths alone rule it out
+                continue
+            if len(pw & rw) < 0.3 * min(len(pw), len(rw)):    # 80% of the characters alike share most words (a
+                continue                                      # typo spoils a word or two): the costly ratio is spared
+            m.set_seq1(r)
+            if m.quick_ratio() > self.ratio and m.ratio() > self.ratio:
+                return f"same {m.ratio():.2f}"
+        ids = set()
+        for w in rw:
+            ids.update(self.index.get(w, ()))
+        if not ids:
+            return ""
+        rc = content_words(request)
+        for i in sorted(ids):
+            pw, pc = self.pw[i], self.pc[i]
+            o = len(pw & rw) / len(pw | rw) if pw and rw else 0.0
+            if o > MAX_OVERLAP:
+                return f"overlap {o:.2f}"
+            if len(pc) >= MIN_CONTENT and len(pc) * 2 / 3 <= len(rc) <= len(pc) * 3 / 2:
+                c = len(pc & rc) / len(pc)
+                if c >= MAX_CONTAIN:
+                    return f"containment {c:.2f}"
+        return ""
+
+    def leaks(self, request):
+        why = self.check(request)
+        if why:
+            self.dropped += 1
+            self.why[why.split()[0]] += 1
+        return bool(why)
 
 
 def training_requests(paths):

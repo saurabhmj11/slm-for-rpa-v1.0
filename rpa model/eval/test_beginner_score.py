@@ -82,6 +82,29 @@ def test_summary_per_kind_and_style():
     assert B.summary_text(s).startswith("right 1/3 | flow 1/2 question 0/1")
 
 
+def test_leak_filter_is_too_close_for_every_test_set():
+    """LeakFilter: the one rule every training source uses (generators, data_filter.py, render_dataset.py)."""
+    g = B.LeakFilter()
+    prompts = B.eval_prompts()
+    assert len(g.raw) == len(set(prompts)) >= 130                       # plain_requests 1-3 and the beginner set
+    assert g.check(ROWS[0]["prompt"]).startswith("same")                # a beginner prompt itself
+    assert g.check("Every morning sort out my invoices - the PDF ones sitting in Downloads should go to the Invoices "
+                   "folder pls").startswith("same")
+    para = "Kindly save the attachments of all unread mails in inbox to D:\\Mails and mark them as read also"
+    assert B.too_close(para, "As discussed, kindly save the attachments of each new mail in Inbox to Exports and "
+                             "mark them read pls")[0]
+    assert not g.check("Zip the quarterly board packs and upload them to the board portal")
+    assert g.leaks(prompts[-1] + " thanks") and not g.leaks("Rename the scanned receipts by their date")
+    assert g.dropped == 1 and sum(g.why.values()) == 1
+    import random
+    rng = random.Random(3)                                              # the same verdict as too_close, test by test
+    for p in rng.sample(prompts, 25):
+        w = p.split()
+        cand = " ".join(w[: max(3, len(w) * 2 // 3)]) + " and then email it to the team"
+        want = any(B.too_close(t, cand)[0] for t in prompts)
+        assert bool(g.check(cand)) >= want, (cand, g.check(cand))
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

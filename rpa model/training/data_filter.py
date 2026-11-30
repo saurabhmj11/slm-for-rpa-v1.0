@@ -20,13 +20,13 @@ Filters, in order (a row is dropped by the first one it fails):
   stale_action   a catalog answer names an action id that is not in the current catalog
   wrong_app      the request names an app (Slack, Asana, GitHub, SAP, ...) that no step of the flow uses
   bad_reply      a not-a-task answer that is JSON, a code block or longer than 60 words
-  test_leak      the request is the same or almost the same as a test request (keeps the tests honest)
+  test_leak      the request is the same as, almost the same as or too close to a test prompt (every eval set:
+                 beginner_score.LeakFilter, the rule every training source uses; keeps the tests honest)
   duplicate      the same request with the same answer was already kept (in any file)
   conflict       the same request with a different flow: only the most common flow is kept
   over_cap       more than --cap rows with the same action sequence (keeps variety; generated data repeats)
 """
 import argparse
-import difflib
 import json
 import re
 import shutil
@@ -35,6 +35,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "eval"))   # beginner_score (Colab: next to this file)
+import beginner_score as BS
 import ooa_reward as R
 import repair as RP
 
@@ -99,9 +101,9 @@ def main():
         raise SystemExit(f"no catalog.jsonl in {sft}")
     R.configure(str(catalog_path), str(Path(a.platform) / "contracts" / "flow-schema" / "flow.v1.json"))
     cat = {e["id"]: e for e in (json.loads(l) for l in open(catalog_path, encoding="utf-8") if l.strip())}
-    tests = []
-    for p in sorted(Path(a.eval_dir).glob("plain_requests*.jsonl")):
-        tests += [norm(json.loads(l)["prompt"]) for l in open(p, encoding="utf-8") if l.strip()]
+    guard = BS.LeakFilter(a.eval_dir if Path(a.eval_dir).is_dir() else None)
+    if not guard.raw:
+        raise SystemExit(f"no test prompts in {a.eval_dir}: the test-leak filter needs the eval sets")
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -186,9 +188,7 @@ def main():
                     why["bad_reply"] += 1
                     continue
             rn = norm(req)
-            if f.name != "val.jsonl" and tests and any(
-                    t == rn or (difflib.SequenceMatcher(None, rn, t).quick_ratio() > 0.85
-                                and difflib.SequenceMatcher(None, rn, t).ratio() > 0.85) for t in tests):
+            if f.name != "val.jsonl" and guard.leaks(req):
                 why["test_leak"] += 1
                 continue
             if is_flow:
@@ -226,14 +226,17 @@ def main():
     drops = Counter()
     for r in report.values():
         drops.update(r["dropped"])
-    report["_total"] = {**total, "dropped": dict(drops), "neutral_files_not_filtered": neutral}
+    report["_total"] = {**total, "dropped": dict(drops), "neutral_files_not_filtered": neutral,
+                        "test_leak_why": dict(guard.why), "test_prompts": len(guard.raw)}
     (out / "filter_report.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     print(f"kept {total['kept']} of {total['rows']} rows | dropped: {dict(drops.most_common())}")
+    print(f"test leak: {drops.get('test_leak', 0)} rows removed as close to one of {len(guard.raw)} test prompts "
+          f"({dict(guard.why)})")
     for name, r in sorted(report.items()):
         if name != "_total":
             print(f"  {name:24s} {r['kept']:6d} of {r['rows']:6d}  {r['dropped'] or ''}")
     if neutral:
-        print("  neutral records, not filtered (render_dataset.py --extra reads them):", ", ".join(neutral))
+        print("  neutral records, not filtered here (render_dataset.py --extra reads them and drops test leaks):", ", ".join(neutral))
 
 
 if __name__ == "__main__":

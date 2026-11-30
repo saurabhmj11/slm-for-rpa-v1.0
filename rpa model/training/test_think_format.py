@@ -247,6 +247,42 @@ def test_long_flow_parts_think():
         shutil.rmtree(out, ignore_errors=True)
 
 
+def test_render_drops_test_leaks_from_every_file():
+    """render_dataset: a training row (chat file or --extra record) close to a test prompt is removed and counted;
+    held-out files keep theirs."""
+    sys.path.insert(0, os.path.join(HERE, "..", "eval"))
+    import beginner_score as B
+    test = B.eval_prompts()[0]
+    flow = {"kind": "TaskBot", "id": "z", "name": "z", "variables": [],
+            "steps": [{"id": "s1", "action": "ooa.file/zip", "args": {}}]}
+    src, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+    try:
+        p = os.path.join(src, "x_train.jsonl")
+        with open(p, "w") as f:
+            for req in (test, "Zip the scanned receipts folder for the auditors"):
+                f.write(json.dumps({"kind": "flow", "request": req, "flow": flow}) + "\n")
+        chat = os.path.join(src, "chat")
+        os.makedirs(chat)
+        with open(os.path.join(chat, "notask_train.jsonl"), "w") as f:
+            for req in (test.upper() + "!", "hello there"):
+                f.write(json.dumps({"messages": [{"role": "user", "content": req},
+                                                 {"role": "assistant", "content": "Hi."}]}) + "\n")
+        with open(os.path.join(chat, "val.jsonl"), "w") as f:
+            f.write(json.dumps({"messages": [{"role": "user", "content": test},
+                                             {"role": "assistant", "content": "Hi."}]}) + "\n")
+        rep = RD.render(chat, out, CATALOG, k=8, extra=[p], log=lambda *x: None)
+        fx, fc = rep["files"]["x_train.jsonl"], rep["files"]["notask_train.jsonl"]
+        assert (fx["skipped_test_leak"], fx["rows"], fx["written"]) == (1, 2, 1), fx
+        assert (fc["skipped_test_leak"], fc["written"]) == (1, 1), fc
+        assert rep["files"]["val.jsonl"]["skipped_test_leak"] == 0 and rep["totals"]["skipped_test_leak"] == 2
+        rows = [json.loads(l) for l in open(os.path.join(out, "x_train.jsonl"))]
+        assert len(rows) == 1 and "receipts" in rows[0]["messages"][0]["content"]
+        assert test not in open(os.path.join(out, "examples.jsonl")).read()
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+        shutil.rmtree(out, ignore_errors=True)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):
