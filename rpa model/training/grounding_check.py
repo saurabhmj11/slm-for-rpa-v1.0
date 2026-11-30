@@ -315,7 +315,9 @@ DATE_PARSE_ACTIONS = {"ooa.datetime/parse"}
 BROWSER_EXTRACT = {"ooa.browser/extract_table", "ooa.browser/extract_list"}
 # SQL only one kind of database runs: the flow must know which database it talks to
 DIALECT_SQL = re.compile(r"\b(?:GETDATE|DATEADD|DATEDIFF|DATEFROMPARTS|ISNULL|IFNULL|NVL|SYSDATE|CURDATE|DATE_SUB|"
-                         r"date_trunc|now)\s*\(|\bTOP\s+\d+\b|::\w+|\bINTERVAL\s+'", re.I)
+                         r"date_trunc|now|TRUNC)\s*\(|\bTOP\s+\d+\b|::\w+|\bINTERVAL\s+'|"
+                         # Oracle / ANSI dates: SQL Server has no SYSDATE, CURRENT_DATE or date arithmetic
+                         r"\b(?:SYSDATE|SYSTIMESTAMP|CURRENT_DATE)\b|\bCURRENT_TIMESTAMP\s*[-+]", re.I)
 
 
 def date_pattern_said(value, hay):
@@ -467,7 +469,8 @@ def site_aliases(value):
 _GIVEN = re.compile(r"\bthe given (?:folder|file|path|site|team|channel)\b", re.I)
 _AWKWARD = re.compile(r"\bthe the\b|\(for example the or\b|\bor the\)|\bon the sheet[,.]|\bsave it as the file\b|\bas the file\b|"
                       r"\bto the file\b to\b|\bfolder in the folder\b|\bin the folder in\b|\binto the folder folder\b|"
-                      r"\bon the sheet\b(?! (?-i:[A-Z]))|\b(?:read|open) the sheet of\b|\b(?:index|file|workbook|folder|document|report|template|script) the [\w ]{0,20}(?:file|folder|workbook|document|report|script|PDF)\b|\bthe file file\b|\bthe folder folder\b|\(\s*\)|\s[,.](?=\s|$)", re.I)
+                      r"\bon the sheet\b(?! (?-i:[A-Z]))|\b(?:read|open) the sheet of\b|\b(?:index|file|workbook|folder|document|report|template|script) the [\w ]{0,20}(?:file|folder|workbook|document|report|script|PDF)\b|\bthe file file\b|\bthe folder folder\b|\(\s*\)|\s[,.](?=\s|$)|"
+                      r"\b(?:each|every) (?:new )?(?:scanned )?PDFs\b", re.I)
 
 
 def text_style_issues(text, hay):
@@ -689,6 +692,93 @@ PROMISES = (re.compile(r"\bwithin \d+ (?:hours?|days?|minutes?)\b", re.I),
             re.compile(r"\bOur records show\b", re.I))
 
 
+# facts a text (a ticket, a message, the rewrite) may state only when the request does: (pattern, said by)
+FACT_PHRASES = [(re.compile(p, re.I), re.compile(g, re.I)) for p, g in (
+    (r"\blaptops?\b", r"laptop"),
+    (r"\bbackups?\b", r"backup|\.bak\b"),
+    (r"\busual place\b", r"usual place"),
+    (r"\bshared separately\b", r"separately"),
+    (r"\brenew(?:al|als|ed|ing)?\b", r"renew"),
+    (r"\bshortlist(?:ed)?\b", r"shortlist"),
+    (r"\b(?:we )?always use\b", r"alw\w* use"),
+    (r"\bclose code\b(?![^?]*\?)", r"close code|close_code|close notes"),     # asking for one is fine
+    (r"\ba task was created\b", r"\btasks?\b"),
+    (r"\bpolicy\b", r"polic"),
+    (r"\bsupplier invoices?\b", r"supplier"),
+    (r"\bof Inbox\b", r"inbox"),
+    (r"\bopen shipments?\b", r"open[ _]shipment"),
+    (r"\bshipment is delayed\b", r"^(?![\s\S]*exception)"),
+    (r"\bprices?\b", r"pr+ice|cost|^(?![\s\S]*\brate\b)[\s\S]*pricing"),
+)]
+# the free text a step sends (a ticket, a message, an email)
+SENT_KEYS = {"subject", "body", "message", "text", "description", "short_description", "summary", "notes",
+             "comment", "title", "close_notes", "work_notes"}
+GENERIC_WORDS = {"please", "your", "have", "from", "with", "were", "been", "will", "their", "there", "this", "that",
+                 "they", "them", "here", "what", "when", "which", "does", "could", "would", "should", "into", "over",
+                 "about", "after", "before", "than", "then", "also", "only", "just", "none", "some", "each", "every",
+                 "thanks", "thank", "dear", "hello", "send"}
+_SENTENCE_SPLIT = re.compile(r"((?<=[.!?])\s+|:\s+|;\s+)")
+
+
+def unsaid_sentences(text, hay_full):
+    """The sentences of a sent text that name something the request (and the known variables) never gives and
+    carry no value of the flow: 'Backup missing' for "Open a Zendesk ticket."."""
+    out = []
+    for sen in _SENTENCE_SPLIT.split(str(text or ""))[::2]:
+        if not sen.strip() or _REF.search(sen):
+            continue
+        words = re.findall(r"[a-z]{4,}", _strip_for_words(sen).lower())
+        if any(w not in GENERIC_WORDS and not _fuzzy_said(w, hay_full) and not _fuzzy_said(w.rstrip("s"), hay_full)
+               for w in words):
+            out.append(sen)
+    return out
+
+
+def sent_texts(step):
+    """[(holder dict, key, text)] of the free texts a step sends, also inside its record fields."""
+    a = step.get("args") if isinstance(step.get("args"), dict) else {}
+    out = [(a, k, v) for k, v in a.items() if k in SENT_KEYS and isinstance(v, str)]
+    if isinstance(a.get("fields"), dict):
+        out += [(a["fields"], k, v) for k, v in a["fields"].items() if k in SENT_KEYS and isinstance(v, str)]
+    return out
+
+
+def slack_html(fl, request):
+    """[(step id, var)] of an HTML table (ooa.datatable/to_html) that only a Slack message sends: Slack shows the
+    tags as text, so unless the request asks for HTML the table goes as CSV text."""
+    if re.search(r"html", str(request or ""), re.I) or not isinstance(fl, dict):
+        return []
+    steps = [s for s, _ in F.walk(fl.get("steps"))]
+    out = []
+    for s in steps:
+        h = (s.get("out") or {}).get("html") if s.get("action") == "ooa.datatable/to_html" else None
+        if not h:
+            continue
+        users = [x for x in steps if x is not s and re.search(r"\$\{?" + re.escape(h) + r"\b", json.dumps(x.get("args")))]
+        if users and all(x.get("action") == "ooa.slack/post_message" for x in users):
+            out.append((s.get("id"), h))
+    return out
+
+
+def part_attachments(rec):
+    """[(step id, value)] of files a step-builder part attaches though its request asks for no file: the part's own
+    input, not a known variable."""
+    if rec.get("variables") is None or not isinstance(rec.get("flow"), dict):
+        return []
+    req = str(rec.get("request") or "")
+    if re.search(r"attach|\bfiles?\b|workbook|\bcsv\b|\bpdf|excel|\blist\b|report|document|\.\w{3,4}\b", req, re.I):
+        return []
+    known = {str(v.get("name")) for v in rec.get("variables") or [] if isinstance(v, dict)}
+    out = []
+    for s, _ in F.walk(rec["flow"].get("steps")):
+        att = (s.get("args") or {}).get("attachments")
+        for v in att if isinstance(att, list) else [att] if isinstance(att, str) else []:
+            m = re.match(r"\$\{?(\w+)", str(v))
+            if m and m.group(1) not in known:
+                out.append((s.get("id"), v))
+    return out
+
+
 def request_numbers(text):
     """The numbers a request gives (digits or words) and the same amounts in the units a flow uses."""
     t = str(text or "").lower()
@@ -797,15 +887,73 @@ SQL_ARGS = {"sql", "query"}
 SQL_TOOLKITS = ("ooa.database/", "ooa.snowflake/", "ooa.databricks/", "ooa.bigquery/")   # tables only the user knows
 
 
+SQL_WORDS = {
+    "select", "from", "where", "and", "or", "not", "null", "is", "in", "as", "on", "join", "left", "right", "inner",
+    "outer", "full", "cross", "update", "set", "insert", "into", "values", "delete", "order", "by", "group", "having",
+    "limit", "top", "distinct", "count", "sum", "avg", "min", "max", "like", "between", "case", "when", "then", "else",
+    "end", "asc", "desc", "exec", "execute", "true", "false", "with", "union", "all", "exists", "offset", "fetch",
+    "rows", "only", "first", "next", "dbo", "public", "lower", "upper", "coalesce", "cast", "convert", "round",
+    "abs", "len", "length", "trim", "date", "day", "days", "month", "year", "interval", "current_date",
+    "current_timestamp", "sysdate", "systimestamp", "trunc", "getdate", "dateadd", "datediff", "now", "date_trunc",
+    "isnull", "ifnull", "nvl", "curdate", "date_sub", "varchar", "int", "integer", "decimal", "numeric", "text"}
+# short column names written out in words ('invoice_no' is said by "invoice number")
+SQL_ABBREV = {"no": ("number", "no", "num", "#"), "num": ("number",), "qty": ("quantity", "qty"),
+              "amt": ("amount",), "emp": ("employee", "staff"), "dept": ("department", "dept"), "id": ("id",),
+              "desc": ("description",), "dt": ("date",), "addr": ("address",)}
+
+
+def _sql_word_said(word, req_words):
+    alts = SQL_ABBREV.get(word, ()) + (word,)
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?:s|es)?(?![a-z0-9])", req_words) for a in alts)
+
+
+def sql_unsaid(sql, request):
+    """What a literal SQL takes from the database that the request does not give: [(kind, name)] for each table,
+    column or quoted value the request never names, and the query when it names no table at all. Empty when the
+    request quotes the query itself. Only the user knows the schema, so the flow must not guess it."""
+    req = norm(request)
+    if norm(sql) in req:
+        return []
+    req_words = re.sub(r"[_.]", " ", req)
+    body = re.sub(r"--[^\n]*", " ", str(sql))
+    values = re.findall(r"'((?:[^']|'')*)'", body)
+    body = re.sub(r"'(?:[^']|'')*'", " ", body)
+    body = re.sub(r"[@:]\w+|\?|\$\{?[\w.]+\}?", " ", body)                 # parameters
+    tables = re.findall(r"\b(?:FROM|UPDATE|INTO|JOIN)\s+([\w.\[\]\"]+)", body, re.I)
+    out = []
+    if not tables:
+        return [("query", sql)]
+    table_parts = set()
+    for t in tables:
+        for x in re.sub(r"[\[\]\"]", "", t).split("."):
+            if x.lower() in ("dbo", "public"):
+                continue
+            table_parts.add(x.lower())
+            if not _bounded(x.lower(), req) and not _bounded(x.lower().replace("_", " "), req_words):
+                out.append(("table", x))
+    aliases = {a.lower() for a in re.findall(r"\bAS\s+(\w+)", body, re.I)}
+    aliases |= {a.lower() for a in re.findall(r"\b(?:FROM|JOIN|UPDATE)\s+[\w.\[\]\"]+\s+(?!(?:WHERE|SET|ON|JOIN|LEFT|"
+                                              r"RIGHT|INNER|ORDER|GROUP|WITH|AS)\b)(\w+)", body, re.I)}
+    seen = set()
+    for tok in re.findall(r"[A-Za-z_][\w]*(?:\.[A-Za-z_]\w*)*", body):
+        col = tok.split(".")[-1].lower()
+        if col in SQL_WORDS or col in table_parts or col in aliases or col in seen or tok.lower() in table_parts:
+            continue
+        seen.add(col)
+        if _bounded(col, req) or _bounded(col.replace("_", " "), req_words):
+            continue
+        if all(_sql_word_said(p, req_words) for p in col.split("_") if p):
+            continue
+        out.append(("column", tok.split(".")[-1]))
+    for v in values:
+        if v.strip() and not _bounded(v.strip().lower(), req):
+            out.append(("value", v))
+    return out
+
+
 def sql_said(sql, request):
-    """The request gives the SQL (or its table and columns) itself."""
-    req = str(request or "")
-    if _SQL_TEXT.search(req) or re.search(r"\b(?:UPDATE|INSERT INTO|DELETE FROM|EXEC)\b", req):
-        return True
-    tables = re.findall(r"\b(?:FROM|UPDATE|INTO|JOIN)\s+([\w.\[\]]+)", sql, re.I)
-    parts = [x.lower() for t in tables for x in t.replace("[", "").replace("]", "").split(".")
-             if x.lower() not in ("dbo", "public")]
-    return bool(tables) and all(_bounded(x, norm(req)) for x in parts)
+    """The request gives the SQL itself, or every table, column and value the SQL uses."""
+    return not sql_unsaid(sql, request)
 
 
 def stale_facts(rec):
@@ -841,6 +989,13 @@ def word_issues(rec):
         if isinstance((s.get("args") or {}).get("count"), int):
             nums.add(str(s["args"]["count"]))                # 'failed (3 tries)' of a ping with count 3
     out = []
+    made_tables = set()                          # tables of SQL the request does not give, by their full name
+    for s, _ in F.walk(fl.get("steps")):
+        for k in SQL_ARGS & set(s.get("args") or {}):
+            v = s["args"][k]
+            if isinstance(v, str) and not v.strip().startswith("$"):
+                if sql_unsaid(v, req + " " + known):
+                    made_tables |= {t.lower() for t in re.findall(r"\b(?:FROM|UPDATE|INTO|JOIN)\s+([\w.]+)", v, re.I)}
     for where, text in word_texts(rec):
         t = _strip_for_words(re.sub(r"^\s*\d+\.\s*", "", text) if where == "steps" else text)
         for m in _NUM_TOKEN.finditer(t):
@@ -873,6 +1028,10 @@ def word_issues(rec):
                     out.append(("made_up_type", where, "", w))
         if not where.startswith("flow.") and _SQL_TEXT.search(text) and not _SQL_TEXT.search(req):
             out.append(("made_up_sql_text", where, "", _SQL_TEXT.search(text).group(0)))
+        for p, g in FACT_PHRASES:
+            m = p.search(text)
+            if m and not g.search(req + " " + known):
+                out.append(("made_up_fact", where, "", m.group(0)))
         if where.startswith("arg."):
             for p in PROMISES:
                 m = p.search(text)
@@ -907,8 +1066,26 @@ def word_issues(rec):
                     re.fullmatch(r"[A-Z]+:[A-Z]+", v.strip()) and v.strip() not in req:
                 out.append(("made_up_range", s.get("id"), k, v))
             if k in SQL_ARGS and action.startswith(SQL_TOOLKITS) and isinstance(v, str) and \
-                    not v.strip().startswith("$") and not sql_said(v, req):
-                out.append(("made_up_sql", s.get("id"), k, v[:80]))
+                    not v.strip().startswith("$"):
+                bad = sql_unsaid(v, req + " " + known)
+                if bad:
+                    out.append(("made_up_sql", s.get("id"), k,
+                                ", ".join(f"{a} {b}" for a, b in bad[:4]) + " | " + v[:80]))
+    if rec.get("variables") is not None:        # a step-builder part: its texts say only what its request does
+        hay_part = norm(req + " " + re.sub(r"(?<=[a-z])(?=[A-Z])", " ", known)).replace("_", " ").replace("-", " ")
+        for s, _ in F.walk(fl.get("steps")):
+            for _, k, v in sent_texts(s):
+                if not v.strip().startswith("$"):
+                    for sen in unsaid_sentences(v, hay_part):
+                        out.append(("made_up_text", s.get("id"), k, sen))
+        for sid, v in part_attachments(rec):
+            out.append(("made_up_attachment", sid, "attachments", v))
+    for where, text in word_texts(rec):
+        for t in re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*){1,2}\b|\b[a-z]+_[a-z_]+\b", _REF.sub(" ", text)):
+            if t.lower() in made_tables and not _bounded(t.lower(), norm(req)):
+                out.append(("made_up_sql_text", where, "", t))
+    for sid, h in slack_html(fl, req):
+        out.append(("html_in_slack", sid, "html", h))
     out += stale_facts(rec)
     for url in _URL.findall(req):
         u = url.rstrip(".,;:)!?")

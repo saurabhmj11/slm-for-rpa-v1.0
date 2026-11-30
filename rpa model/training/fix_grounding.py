@@ -996,7 +996,123 @@ class PreFix:
         self.unfixable()
         self.print_facts()
         self.unsaid_item_fields()
+        self.made_up_texts()
+        self.slack_tables()
         return self.text_subs
+
+    def slack_tables(self):
+        """An HTML table only a Slack message sends (Slack shows the tags as text): the table goes as CSV text
+        (ooa.datatable/to_csv_text), and the texts say so."""
+        found = G.slack_html(self.flow, self.req)
+        names = {v.get("name") for v in self.flow.get("variables") or []}
+        for sid, h in found:
+            new = "table_text" if "table_text" not in names else h
+            for s, _ in F.walk(self.flow.get("steps")):
+                if s.get("id") == sid:
+                    s["action"] = "ooa.datatable/to_csv_text"
+                    s["out"] = {"text": new}
+                    (s.get("args") or {}).pop("borders", None)
+                elif new != h and isinstance(s.get("args"), dict):
+                    s["args"] = json.loads(re.sub(r"\$(\{?)" + re.escape(h) + r"\b", lambda m: "$" + m.group(1) + new,
+                                                  json.dumps(s["args"], ensure_ascii=False)))
+            for v in self.flow.get("variables") or []:
+                if v.get("name") == h:
+                    v["name"], v["type"] = new, "String"
+            names.add(new)
+            self.notes.append(f"HTML table for Slack -> CSV text (${new})")
+        if found:
+            lines = self.rec.get("steps")
+            if isinstance(lines, list):
+                self.rec["steps"] = [str(l).replace("-> ooa.datatable/to_html", "-> ooa.datatable/to_csv_text")
+                                     for l in lines]
+            self.text_subs += [(re.compile(r"\b(?:an |the )?HTML table\b"), "CSV text"),
+                               (re.compile(r"\bHTML\b"), "CSV")]
+
+    _TEXT_NOUN = (("ooa.email/", "email"), ("ooa.microsoft365/send", "email"), ("ooa.gmail", "email"),
+                  ("ooa.slack/", "message"), ("ooa.microsoft365/teams", "message"), ("core/log", "log"),
+                  ("ooa.asana/", "task"), ("ooa.trello/", "card"))
+
+    def made_up_texts(self):
+        """Facts a text states that the request never gives. In a step-builder part (its request is all it knows):
+        a sentence with no value of the flow that names something the request does not ('Backup missing', 'The
+        pack is out.') goes, and a text left empty is an input; a file the part attaches though its request asks
+        for none goes. In every record: the customer mail says the status the carrier gave (not 'delayed' for an
+        exception), the owner mail says what was created (a Jira Bug is not 'a task')."""
+        r = self.rec
+        req_known = self.req + " " + self.known
+        for s, _ in F.walk(self.flow.get("steps")):
+            a, action = s.get("args"), s.get("action") or ""
+            if not isinstance(a, dict):
+                continue
+            for k, v in list(a.items()):
+                if not isinstance(v, str) or k not in G.SENT_KEYS:
+                    continue
+                if re.search(r"\bYour shipment is delayed\.", v) and re.search(r"exception", self.req, re.I):
+                    st = "${status}" if any(x.get("name") == "status" for x in self.flow.get("variables") or []) else ""
+                    a[k] = v = re.sub(r"\bYour shipment is delayed\.", f"Your shipment status is now {st}." if st
+                                      else "There is an update on your shipment.", v)
+                    self.notes.append("customer mail says the status, not 'delayed'")
+                if re.search(r"\ba task was created\b", v) and not re.search(r"\btasks?\b", req_known, re.I):
+                    made = [x for x, _ in F.walk(self.flow.get("steps")) if re.match(
+                        r"^(?:Create|Open|Raise|Log) an? ", str(x.get("description") or ""))]
+                    what = re.sub(r"^(?:Create|Open|Raise|Log) ", "", str(made[0]["description"])) if made else \
+                        "a ticket"
+                    a[k] = v = re.sub(r"\ba task was created\b", what + " was created", v)
+                    self.notes.append(f"'a task was created' -> '{what} was created'")
+
+    def part_texts(self, sentences=True):
+        """See made_up_texts: the attachments of a step-builder part (after the detail fix, which names the files)
+        and its sentences (after the wording fix)."""
+        r = self.rec
+        if r.get("variables") is None or not isinstance(self.flow, dict):
+            return
+        hay = G.norm(self.req + " " + re.sub(r"(?<=[a-z])(?=[A-Z])", " ", self.known))
+        hay = hay.replace("_", " ").replace("-", " ")
+        for s, _ in F.walk(self.flow.get("steps")) if sentences else []:
+            action = s.get("action") or ""
+            for a, k, v in G.sent_texts(s):
+                if v.strip().startswith("$"):
+                    continue
+                bad = G.unsaid_sentences(v, hay)
+                if not bad:
+                    continue
+                parts = G._SENTENCE_SPLIT.split(v)
+                kept = [(parts[i - 1] if i else "", parts[i]) for i in range(0, len(parts), 2)
+                        if parts[i].strip() and parts[i] not in bad]
+                new = (kept[0][1] + "".join(sep + sen for sep, sen in kept[1:])).strip(" ;:,") if kept else ""
+                desc = str(s.get("description") or "")
+                ask = re.match(r"^Ask (?:the \w+|them|him|her) for (the [\w ]+?)\.?$", desc)
+                if ask and any(b.rstrip().endswith("?") for b in bad):      # the question goes, the ask stays
+                    new = (new.rstrip(" .") + ". " if new else "") + f"Please send {ask.group(1)}."
+                if G._REF.search(new) or any(w not in G.GENERIC_WORDS for w in re.findall(r"[a-z]{4,}", new.lower())):
+                    # what is left still says something ('Please add them.' alone does not)
+                    a[k] = new[:1].upper() + new[1:] if not new.startswith("$") else new
+                    self.notes.append(f"made-up text dropped from {k}: {bad}")
+                    continue
+                said = re.match(r"^Log that (.+?)\.?$", desc)
+                if action == "core/log" and said and not G.unsaid_sentences(said.group(1), hay):
+                    a[k] = said.group(1)[:1].upper() + said.group(1)[1:] + "."          # the request's own words
+                    self.notes.append(f"made-up log text {v!r} -> {a[k]!r}")
+                    continue
+                noun = next((n for p, n in self._TEXT_NOUN if action.startswith(p)), "ticket")
+                key = {"short_description": "summary", "text": "text", "notes": "notes"}.get(k, k)
+                what = {"short_description": "short description", "close_notes": "close notes",
+                        "work_notes": "work notes"}.get(k, k)
+                a[k] = "$" + _add_input(self.flow, f"{noun}_{key}", f"{what[:1].upper() + what[1:]} of the {noun}.")
+                self.notes.append(f"made-up text {v!r} -> {a[k]}")
+        for sid, val in G.part_attachments(r):
+            for s, _ in F.walk(self.flow.get("steps")):
+                att = (s.get("args") or {}).get("attachments")
+                if s.get("id") == sid and att is not None:
+                    left = [x for x in (att if isinstance(att, list) else [att]) if x != val]
+                    if left:
+                        s["args"]["attachments"] = left
+                    else:
+                        del s["args"]["attachments"]
+                    m = re.match(r"\$\{?(\w+)", str(val))
+                    if m:
+                        _drop_unused_input(self.flow, m.group(1))
+                    self.notes.append(f"unasked attachment {val} dropped")
 
     _OPTIONAL_FIELDS = {"cmdb_ci", "asset_tag", "configuration_item"}
 
@@ -1115,14 +1231,33 @@ class PreFix:
         self.text_subs = []
         if isinstance(self.flow, dict):
             self.shared_item_name()
+            self.part_texts(sentences=False)
         return self.text_subs
 
     _SQL_STOP = {"the", "a", "an", "of", "for", "its", "it", "their", "them", "into", "to", "and", "from", "with",
                  "our", "this", "that", "each", "every", "all", "in", "on", "by", "as"}
 
+    def _flow_uses(self, col, skip):
+        """Does any step other than the query read the column ('$row.name', "name" as a key / column)?"""
+        body = json.dumps(self.flow.get("steps"), ensure_ascii=False).replace(json.dumps(skip)[1:-1], " ")
+        return re.search(r"(?<![\w-])" + re.escape(col) + r"(?![\w-])", body) is not None
+
+    def _prune_select(self, v):
+        """'SELECT sku, name, qty FROM stock ...' where the request never says 'name' and no step reads it: the
+        made-up column goes and the query keeps what the request gives."""
+        m = re.match(r"(\s*SELECT\s+)(.+?)(\s+FROM\b.*)$", v, re.I | re.S)
+        if not m or m.group(2).strip() == "*":
+            return v
+        cols = [c.strip() for c in re.split(r",(?![^()]*\))", m.group(2))]
+        bad = {b.lower() for kind, b in G.sql_unsaid(v, self.req) if kind == "column"}
+        keep = [c for c in cols if not (re.fullmatch(r"[\w.]+", c) and c.split(".")[-1].lower() in bad and
+                                        not self._flow_uses(c.split(".")[-1], v))]
+        return m.group(1) + ", ".join(keep) + m.group(3) if keep and keep != cols else v
+
     def sql_queries(self):
-        """SQL against a database the request does not describe (its tables and columns are unknown): the query is
-        the user's, an input named after what the step does; its parameters stay."""
+        """SQL against a database the request does not describe (its tables, columns or values are unknown, or it is
+        written for one kind of database while the kind is an input): the query is the user's, an input named after
+        what the step does; its parameters stay. A made-up column no step reads is dropped first."""
         made = {}
         dialect = {v for _, v in G.dialect_sql(self.flow, self.hay)}     # SQL of one kind of database
         for s, _ in F.walk(self.flow.get("steps")):
@@ -1131,8 +1266,14 @@ class PreFix:
                 continue
             for k in G.SQL_ARGS & set(a):
                 v = a[k]
-                if not isinstance(v, str) or v.strip().startswith("$") or \
-                        G.sql_said(v, self.req) and v not in dialect:
+                if not isinstance(v, str) or v.strip().startswith("$"):
+                    continue
+                pv = self._prune_select(v)
+                if pv != v and G.sql_said(pv, self.req) and v not in dialect:
+                    a[k] = pv
+                    self.notes.append(f"made-up SQL column dropped: {pv!r}")
+                    continue
+                if G.sql_said(v, self.req) and v not in dialect:
                     continue
                 if v not in made:
                     desc = str(s.get("description") or "run the query").strip().rstrip(".")
@@ -1143,6 +1284,7 @@ class PreFix:
                     cols = re.match(r"\s*SELECT\s+(?:TOP\s+\d+\s+)?(.+?)\s+FROM\b", v, re.I | re.S)
                     cols = [re.split(r"\s+AS\s+", c.strip(), flags=re.I)[-1].split(".")[-1]
                             for c in re.split(r",(?![^()]*\))", cols.group(1))] if cols else []
+                    cols = [c for c in cols if c == "*" or self._flow_uses(c, v)]   # what the next steps read
                     extra = []
                     if cols and cols != ["*"]:
                         extra.append("it returns " + ", ".join(cols))
@@ -1454,6 +1596,29 @@ TEXT_FIXES = [
     (r",?\s+every \d+ seconds\b", "", r"\bseconds?\b"),
     (r"\bthe claim reference\b", "the reference", r"claim"),
     (r"\bthat employee's manager\b", "their manager", r"employee"),
+    # facts a text states that the request never gives (grounding_check.FACT_PHRASES)
+    (r"\s*[;,]\s*the (?:CSV|file|report|workbook) is in the usual place\b", "", r"usual place"),
+    (r"\s*The password will be shared separately\.", "", r"separately"),
+    (r"\bCollect laptop from\b", "Asset return:", r"laptop"),
+    (r"\bfor the laptop\b", "for the asset return", r"laptop"),
+    (r"\b(the|a) laptop\b", r"\1 asset", r"laptop"),
+    (r"\bPlease decide on the renewal; (?=\w)", "", r"renew"),
+    (r"\bPlease decide on the renewal\b\.?", "", r"renew"),
+    (r"^Renew (\$\{[^}]+\})$", r"\1 is ending", r"renew"),
+    (r"\s+and set up renewal tasks\b", " and follow each one up", r"renew"),
+    (r"\beach shortlisted\b", "each", r"shortlist"),
+    (r"\bshortlisted\s+", "", r"shortlist"),
+    (r"\bthe shortlist\b", "the candidates workbook", r"shortlist"),
+    (r"\bthe folder we always use for exports\b", "the usual folder", r"alw\w* use"),
+    (r"\s+with the close code\b", "", r"close code|close_code"),
+    (r"\bthe policy (?:index|documents)\b", "the index", r"polic"),
+    (r"\bthe supplier invoices\b", "the attachments", r"supplier"),
+    (r"\s+of Inbox\b", "", r"inbox"),
+    (r"\b(each|every|the) open shipment(s?)\b", r"\1 shipment\2", r"open[ _]shipment"),
+    (r"\b(?:B|b)ackup file\b", "file", r"backup|\.bak\b"),
+    (r"\bthe prices?\b", "the rate", r"pr+ice|cost|^(?![\s\S]*\brate\b)"),
+    (r"\s*\(\s*\)", "", r"^$"),
+    (r"\b(each|every) (new )?(scanned )?PDFs\b", r"\1 \2\3PDF", r"^$"),
     # the request's own words for a place
     (r"\b(the|which) website\b", r"\1 portal", r"^(?![\s\S]*\bportal\b)|\bwebsite\b"),
     # file types a question / understand adds
@@ -1511,6 +1676,8 @@ def fix_words(rec, extra_subs, notes):
             t = re.sub(r"\s+([,.;:])", r"\1", t)
             t = re.sub(r"\bthe the\b", "the", t)
             t = re.sub(r"(^|[.!?]\s+)the ", lambda m: m.group(1) + "The ", t)
+            if o[:1].isupper() and t[:1].islower():
+                t = t[:1].upper() + t[1:]
         return t
     is_part = rec.get("variables") is not None
     for k in ("clear", "understand", "question"):
@@ -1579,6 +1746,8 @@ def fix_record(rec):
     subs += pre.after_fix()
     notes = pre_notes + notes
     fix_words(rec, subs, notes)
+    pre.notes = notes
+    pre.part_texts()
     stale = {(k, v) for _, _, k, v in G.stale_facts(rec)}
     if stale:
         rec["facts"] = [f for f in rec["facts"] if not (isinstance(f, list) and len(f) == 2 and tuple(f) in stale)]

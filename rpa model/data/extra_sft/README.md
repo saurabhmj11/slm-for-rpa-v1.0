@@ -35,16 +35,26 @@ variable (never "the given folder"); a step-builder part's understand is its req
 (clear, understand, the flow's description) names no file only the flow makes up: "save it as a new CSV file in
 D:\CRM" (the step still writes `D:\CRM\leads_unique.csv`). The format of a date text the flow reads
 (`ooa.datetime/parse`), a page selector (`$table_selector`, `$price_selector`), a sheet the request does not name (also
-"Sheet1") and SQL written for one kind of database when the request names none (GETDATE, date_trunc) are inputs; the
+"Sheet1") and SQL written for one kind of database when the request names none (GETDATE, date_trunc, TRUNC(SYSDATE),
+CURRENT_DATE) are inputs. A literal SQL keeps only the tables, columns and values the request gives (or the query it
+quotes): a made-up column no step reads is dropped, any other made-up schema makes the query an input (`$sql_...`,
+whose description lists only the columns later steps read); the texts never name a made-up table; the
 database type input reads "Kind of database (for example sqlserver or postgresql)."; a SharePoint site is named only
 when the request names the site ("the Legal site"), not because "Finance" appears elsewhere. A flow that only sends
 mail (each send with its own SMTP server) has no IMAP "Connect to mailbox" / disconnect pair. A new AD user is made in
 the OU the request names (`container_dn`), and the clear text keeps "in Employees (must change password)" and
-"named after the customer". A value built from a row inside
+"named after the customer". Tickets, messages and the rewrite state no fact the request does not: no "laptop" for an
+asset return, no "the CSV is in the usual place", "the password will be shared separately", "renewal", "shortlisted",
+"policy index", "the folder we always use"; the customer mail of a DELAYED-or-EXCEPTION shipment says the status, the
+owner mail says what was created ("A Jira Bug in SUP was created."). A step-builder part (it knows only its request
+and the known variables) sends no sentence that names something else without carrying a value ("The pack is out.",
+"Backup missing" for "Open a Zendesk ticket."): it goes, and a text left with nothing is an input
+(`$ticket_subject`); a part attaches no file its request does not ask for. An HTML table only a Slack message sends
+is CSV text (`ooa.datatable/to_csv_text`; Slack shows tags as text). A value built from a row inside
 text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). Clarify
 records carry "missing". Records the fix cannot make faithful (a made-up Salesforce field, a guessed reply field, two
 made-up folders that would read the same, a made-up extraction field or reply column) are dropped: 71 of 3366. The fix
-never changes an action, an iterator id, a separator or the per-item part of a path (`${output_folder}\${chg.number}`). After a regenerate, run
+never changes an action (except to_html -> to_csv_text for Slack), an iterator id, a separator or the per-item part of a path (`${output_folder}\${chg.number}`). After a regenerate, run
 `python training/fix_grounding.py data/extra_sft/*.jsonl` and `python training/grounding_check.py data/extra_sft/*.jsonl`
 (exit 0 = nothing made up).
 Records carry the thinking fields (understand, facts, missing, steps) for render_dataset.py --think.

@@ -262,7 +262,7 @@ def test_round2_made_up_sql_and_upload_name():
     assert "made_up_sql" in kinds(r)
     r, a = fixed(r)
     v = {x["name"]: x for x in r["flow"]["variables"]}[a["s1"]["sql"].lstrip("$")]
-    assert v["direction"] == "input" and "it returns sku, qty_on_hand" in v["description"]
+    assert v["direction"] == "input" and "it returns" not in v["description"]     # no step reads a column
     assert not G.sql_said("SELECT * FROM WMS.PUBLIC.STOCK", "stock below reorder level from Snowflake")
     assert G.sql_said("SELECT * FROM gl_cash", "Query gl_cash in the ledger DB")
     u = rec("upload the new leave policy to onedrive and send all staff a link to it",
@@ -406,6 +406,120 @@ def test_round4_said_back_and_request_words():
     assert "base_dn" not in a["s1"] and a["s2"]["container_dn"].startswith("$"), a
     assert "create the AD user in Employees (must change password)," in r["clear"], r["clear"]
     assert r["understand"] == "Check the price on the portal every day. Not said: which portal.", r["understand"]
+    assert G.check_record(r) == []
+
+
+def test_round5_sql_schema_and_dialect():
+    """A literal SQL keeps only tables, columns and values the request gives (or the whole query it quotes); a
+    made-up column no step reads is dropped, otherwise the query is an input; Oracle / ANSI date syntax is one
+    kind of database, so with the database type an input the query is the user's."""
+    assert G.sql_unsaid("SELECT * FROM payments WHERE status = 'APPROVED' AND pay_date = TRUNC(SYSDATE)",
+                        "Export today's APPROVED payments") == [("column", "status"), ("column", "pay_date")]
+    assert ("value", "PENDING") in G.sql_unsaid("SELECT * FROM orders WHERE state = 'PENDING'", "orders by state")
+    assert G.sql_said("SELECT * FROM orders WHERE status = 'PENDING'",
+                      "run 'SELECT * FROM orders WHERE status = 'PENDING'' into D:\\x.csv")      # quoted
+    assert G.sql_said("SELECT id FROM ap_invoices WHERE invoice_no = @inv", "look the invoice id up in ap_invoices "
+                      "by invoice number")                                          # 'invoice_no' = invoice number
+    assert not G.sql_said("UPDATE ar_invoices SET status = 'paid', paid_on = CURRENT_DATE WHERE invoice_no = @r",
+                          "UPDATE ar_invoices to paid where reference and amount match")
+    assert G.DIALECT_SQL.search("pay_date = TRUNC(SYSDATE)") and G.DIALECT_SQL.search("d >= current_date - 7")
+    conn = {"id": "s1", "action": "ooa.database/connect", "args": {"database_type": "$database_type"}}
+    r = rec("First query stock where qty_on_hand < reorder_level, then for each one POST an order (sku, reorder_qty)",
+            [conn, {"id": "s2", "action": "ooa.database/query", "description": "Find items below their reorder level",
+                    "args": {"sql": "SELECT sku, name, qty_on_hand, reorder_level, reorder_qty FROM stock "
+                                    "WHERE qty_on_hand < reorder_level"}, "out": {"table": "low"}},
+             {"id": "s3", "action": "core/loop", "args": {"items": "$low"}, "children": [
+                 {"id": "s4", "action": "core/log", "args": {"message": "${item.sku} ${item.reorder_qty}"}}]}])
+    assert "made_up_sql" in kinds(r)
+    r, a = fixed(r)
+    assert a["s2"]["sql"] == ("SELECT sku, qty_on_hand, reorder_level, reorder_qty FROM stock "
+                              "WHERE qty_on_hand < reorder_level"), a["s2"]
+    r = rec("Export the approved payments for today from the ERP database to D:\\out\\pay.csv",
+            [conn, {"id": "s2", "action": "ooa.database/export_to_file", "description": "Export today's approved payments",
+                    "args": {"sql": "SELECT * FROM payments WHERE status = 'APPROVED' AND pay_date = TRUNC(SYSDATE)",
+                             "path": "D:\\out\\pay.csv"}}])
+    assert {"made_up_sql", "dialect_sql"} <= set(kinds(r)), kinds(r)
+    r, a = fixed(r)
+    assert a["s2"]["sql"] == "$sql_export_approved_payments" and G.check_record(r) == []
+    s = rec("post the number of open tickets from snowflake into #support on slack",
+            [{"id": "s1", "action": "ooa.snowflake/execute_statement",
+              "args": {"sql": "SELECT COUNT(*) AS total FROM SUPPORT.PUBLIC.TICKETS WHERE status = 'OPEN'"}}],
+            clear="Count the open tickets in SUPPORT.PUBLIC.TICKETS and post it in #support.")
+    assert ("made_up_sql_text", "clear", "", "SUPPORT.PUBLIC.TICKETS") in G.check_record(s)
+
+
+def test_round5_made_up_facts_in_texts():
+    """A ticket, message or rewrite states only what the request does: 'laptop' for an asset return, 'the CSV is in
+    the usual place', 'the password will be shared separately', 'a task was created' for a Jira Bug, 'delayed'
+    for an exception, 'the folder we always use for exports' for 'the usual folder'."""
+    r = rec("for each leaver raise an incident in ServiceNow for the asset return; when shipments are DELAYED or "
+            "EXCEPTION email the customer; ending soon -> a Jira Bug in SUP + a mail to the owner",
+            [{"id": "s1", "action": "ooa.servicenow/create_record", "args": {"table": "incident", "fields": {
+                "short_description": "Collect laptop from ${p.Name}", "description": "Collect the laptop."}}},
+             {"id": "s2", "action": "ooa.jira/create_issue", "description": "Create a Jira Bug in SUP",
+              "args": {"project": "SUP", "summary": "${c.Title}"}},
+             {"id": "s3", "action": "ooa.email/send", "args": {"to": "$c.Owner", "subject": "${c.Title}",
+              "body": "Please decide on the renewal; a task was created.", **MAIL}},
+             {"id": "s4", "action": "ooa.email/send", "args": {"to": "$sh.Email", "subject": "${sh.No}",
+              "body": "Your shipment is delayed. ${n} rows; the CSV is in the usual place.", **MAIL}}],
+            clear="Raise a ServiceNow incident for the laptop, open a Jira Bug and email the owner.")
+    r["flow"]["variables"] = [{"name": "status", "type": "String", "direction": "local"}]
+    found = {(k, v) for k, w, _, v in G.check_record(r) if k == "made_up_fact"}
+    assert {("made_up_fact", "laptop"), ("made_up_fact", "usual place"), ("made_up_fact", "a task was created"),
+            ("made_up_fact", "renewal"), ("made_up_fact", "shipment is delayed")} <= found, found
+    r, a = fixed(r)
+    assert a["s1"]["fields"] == {"short_description": "Asset return: ${p.Name}", "description": "Collect the asset."}
+    assert a["s3"]["body"] == "A Jira Bug in SUP was created.", a["s3"]
+    assert a["s4"]["body"] == "Your shipment status is now ${status}. ${n} rows.", a["s4"]
+    assert "asset return" in r["clear"] and G.check_record(r) == [], G.check_record(r)
+    c = {"kind": "clarify", "request": "usual folder me 30 din se purani files delete kar do", "missing": ["folder"],
+         "understand": "Delete files older than 30 days from the folder we always use for exports. Not said: which "
+                       "folder.", "question": "Which folder should I clean up?"}
+    assert "made_up_fact" in kinds(c)
+    FX.fix_record(c)
+    assert c["understand"].startswith("Delete files older than 30 days from the usual folder."), c["understand"]
+
+
+def test_round5_step_builder_part_says_only_its_request():
+    """A part knows only its request and the known variables: a sentence that names something else and carries no
+    value goes ('The pack is out.'), a text left with nothing is an input ('Backup missing' for "Open a Zendesk
+    ticket."), and a file the request does not ask to attach is not attached."""
+    known = [{"name": "revenue", "type": "Number", "direction": "local"}]
+    r = rec("Email the finance controller the summary, then Post the grand total in #it-ops.",
+            [{"id": "s1", "action": "ooa.email/send", "args": {"to": "$controller_email", "subject": "Revenue: ${revenue}",
+              "body": "Revenue ${revenue}", "attachments": ["$finance_path"], **MAIL}},
+             {"id": "s2", "action": "ooa.slack/post_message", "args": {"channel": "#it-ops",
+              "text": "The pack is out. Revenue ${revenue}."}}], variables=known, understand=None)
+    r.pop("understand")
+    r["flow"]["variables"] = [{"name": n, "type": "String", "direction": "input", "required": True}
+                              for n in ("controller_email", "finance_path")] + known
+    assert {"made_up_text", "made_up_attachment"} <= set(kinds(r)), kinds(r)
+    r, a = fixed(r)
+    assert "attachments" not in a["s1"] and a["s2"]["text"] == "Revenue ${revenue}.", a
+    assert "finance_path" not in {v["name"] for v in r["flow"]["variables"]}
+    t = rec("Open a Zendesk ticket.", [{"id": "s1", "action": "ooa.zendesk/create_ticket", "args": {
+        "site": "$zendesk_site", "subject": "Backup missing", "description": "The backup file was not found."}}],
+            variables=[{"name": "zendesk_site", "type": "String", "direction": "input"}])
+    t["flow"]["variables"] = [{"name": "zendesk_site", "type": "String", "direction": "input", "required": True}]
+    t, b = fixed(t)
+    assert b["s1"]["subject"] == "$ticket_subject" and b["s1"]["description"] == "$ticket_description", b
+    assert G.check_record(t) == []
+
+
+def test_round5_html_table_is_not_posted_to_slack():
+    r = rec("keep the items below 1200 and post a table of them to #it-ops",
+            [{"id": "s1", "action": "ooa.datatable/to_html", "description": "Turn the cheap items into an HTML table",
+              "args": {"table": "$cheap", "borders": True}, "out": {"html": "html"}},
+             {"id": "s2", "action": "ooa.slack/post_message", "args": {"channel": "#it-ops", "text": "$html"}}])
+    r["steps"] = ["1. Turn the cheap items into an HTML table -> ooa.datatable/to_html",
+                  "2. Post it in #it-ops -> ooa.slack/post_message"]
+    r["flow"]["variables"] = [{"name": "html", "type": "String", "direction": "local"}]
+    assert "html_in_slack" in kinds(r)
+    r, a = fixed(r)
+    s1 = r["flow"]["steps"][0]
+    assert s1["action"] == "ooa.datatable/to_csv_text" and s1["out"] == {"text": "table_text"} and \
+        "borders" not in s1["args"] and a["s2"]["text"] == "$table_text"
+    assert r["steps"][0] == "1. Turn the cheap items into CSV text -> ooa.datatable/to_csv_text", r["steps"]
     assert G.check_record(r) == []
 
 
