@@ -159,12 +159,35 @@ def drop_test_leaks(loaded, guard, log=print):
 
 def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.3, reply_context=0.5,
            max_chars=F.MAX_ROW_CHARS, parts=True, log=print, max_tokens=F.MAX_ROW_TOKENS, answer_format=F.ANSWER_COMPACT,
-           gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=(), guard="auto"):
+           gold_dropout=F.GOLD_DROPOUT, dropout_frac=F.GOLD_DROPOUT_FRAC, examples_from=None, think=(), guard="auto",
+           tokenizer=None):
     """examples_from: an examples.jsonl of an earlier render (e.g. Colab's sft_render); its requests come first in the
     example index, then this render's, so a file rendered alone (training/local/data_pc.py: a new --extra file that
     Colab's render lacks) sees the same examples as in one render of everything.
     think: output file names whose rows get thinking answers ("all": every file).
-    guard: a beginner_score.LeakFilter ("auto": the eval sets next to beginner_score.py; None: no test-leak filter)."""
+    guard: a beginner_score.LeakFilter ("auto": the eval sets next to beginner_score.py; None: no test-leak filter).
+    tokenizer: the model's tokenizer folder: rows are measured with it exactly (else ooa_format.row_tokens' scaled
+    estimate; also when it cannot be loaded, with a warning)."""
+    token_count = f"approx x{F.TOKEN_FACTOR}"
+    if tokenizer:
+        count, why = F.tokenizer_counter(tokenizer)
+        if count is None:
+            log(f"WARNING: tokenizer {tokenizer} cannot be loaded ({why}): row lengths are the estimate x "
+                f"{F.TOKEN_FACTOR}")
+        else:
+            import hashlib
+            with open(os.path.join(str(tokenizer), "tokenizer.pkl"), "rb") as fh:
+                token_count = "tokenizer " + hashlib.sha1(fh.read()).hexdigest()[:12]
+            F.set_token_counter(count)
+    try:
+        return _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log,
+                       max_tokens, answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count)
+    finally:
+        F.set_token_counter(None)
+
+
+def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, max_chars, parts, log, max_tokens,
+            answer_format, gold_dropout, dropout_frac, examples_from, think, guard, token_count):
     t0 = time.time()
     src, out = Path(src), Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -215,7 +238,7 @@ def render(src, out, catalog, k=F.DEFAULT_K, seed=7, extra=(), variables_rate=0.
     log(f"example index: {len(ex_index)} requests ({time.time() - t0:.0f}s)")
 
     report = {"settings": {"k": k, "seed": seed, "variables_rate": variables_rate, "reply_context": reply_context,
-                           "max_chars": max_chars, "max_tokens": max_tokens,
+                           "max_chars": max_chars, "max_tokens": max_tokens, "token_count": token_count,
                            "format": F.FORMAT_COMPACT if answer_format == F.ANSWER_COMPACT else F.FORMAT_VERSION,
                            "answer_format": answer_format, "gold_dropout": gold_dropout,
                            "dropout_frac": list(dropout_frac), "think": sorted(set(think or ())),
@@ -318,7 +341,9 @@ def main(argv=None):
     ap.add_argument("--variables-rate", type=float, default=0.3)
     ap.add_argument("--reply-context", type=float, default=0.5)
     ap.add_argument("--max-chars", type=int, default=F.MAX_ROW_CHARS)
-    ap.add_argument("--max-tokens", type=int, default=F.MAX_ROW_TOKENS, help="estimated tokens (ooa_format.approx_tokens)")
+    ap.add_argument("--max-tokens", type=int, default=F.MAX_ROW_TOKENS, help="most tokens per row (ooa_format.row_tokens)")
+    ap.add_argument("--tokenizer", default=None, help="the model's tokenizer folder (tokenizer.pkl): rows are counted "
+                    "exactly; without it (or when it cannot be loaded) the estimate x ooa_format.TOKEN_FACTOR")
     ap.add_argument("--no-parts", action="store_true", help="skip flows that do not fit instead of training their parts")
     ap.add_argument("--answer-format", choices=(F.ANSWER_COMPACT, F.ANSWER_FULL), default=F.ANSWER_COMPACT,
                     help="compact: the flow without variables list / step ids / descriptions (expanded at serving)")
@@ -335,7 +360,7 @@ def main(argv=None):
     frac = tuple(float(x) for x in a.dropout_frac.split(","))
     render(a.src, a.out, a.catalog, a.k, a.seed, a.extra, a.variables_rate, a.reply_context, a.max_chars, not a.no_parts,
            max_tokens=a.max_tokens, answer_format=a.answer_format, gold_dropout=a.gold_dropout, dropout_frac=frac,
-           examples_from=a.examples_from, think=a.think)
+           examples_from=a.examples_from, think=a.think, tokenizer=a.tokenizer)
 
 
 if __name__ == "__main__":

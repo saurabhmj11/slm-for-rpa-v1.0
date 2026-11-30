@@ -338,7 +338,7 @@ def tokenizer_card(tok_dir, render_dirs=(), name="v6", log=print, extra=None):
             jchars += len(l)
             toks += t
             if F is not None:
-                ratio.append(t / max(1, F.row_tokens(row)))
+                ratio.append(t / max(1, getattr(F, "approx_row_tokens", F.row_tokens)(row)))   # the raw estimate
         card["measured_rows"] = len(lines[:3000])
         card["chars_per_token"] = round(chars / max(1, toks), 3)
         card["jsonl_chars_per_token"] = round(jchars / max(1, toks), 3)

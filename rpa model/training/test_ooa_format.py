@@ -729,6 +729,49 @@ def test_ask_first_gate():
     assert "Which folder" in two and "who should get it" in two
 
 
+class _FakeEnc:
+    """Stands in for a tiktoken Encoding in tokenizer.pkl: one token per character."""
+    def encode_ordinary(self, text):
+        return list(text)
+
+
+def test_row_tokens_scaled_or_exact():
+    """approx_tokens undercounts the real tokenizers (median 1.03, p99 1.11): row_tokens scales it by TOKEN_FACTOR, or
+    counts exactly with the model's tokenizer; non-ASCII rows are always counted (a token per byte is possible)."""
+    import math, pickle
+    row = {"messages": [{"role": "user", "content": "read the file " * 300},
+                        {"role": "assistant", "content": "Plan: read it."}]}
+    raw = F.approx_row_tokens(row)
+    assert F.row_tokens(row) == math.ceil(raw * F.TOKEN_FACTOR) and F.TOKEN_FACTOR >= 1.1
+    assert F.row_fits(row, 10 ** 6, F.row_tokens(row)) and not F.row_fits(row, 10 ** 6, raw)   # raw fit, true does not
+    hindi = {"messages": [{"role": "user", "content": "\u0928\u092e\u0938\u094d\u0924\u0947 " * 120}]}
+    assert F.row_chars(hindi) * 10 <= 2020 * 16 and not F.row_fits(hindi, 6500, 2020)   # short in chars, long in tokens
+    d = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(d, "tokenizer.pkl"), "wb") as f:
+            pickle.dump(_FakeEnc(), f)
+        count, why = F.tokenizer_counter(d)
+        assert count and not why and count("abc") == 3
+        F.set_token_counter(count)
+        try:
+            assert F.row_tokens(row) == F.row_chars(row) + 5                 # bos + start / end per message
+        finally:
+            F.set_token_counter(None)
+        assert F.row_tokens(row) == math.ceil(raw * F.TOKEN_FACTOR)
+        assert F.tokenizer_counter(os.path.join(d, "missing"))[0] is None
+        src, out = os.path.join(d, "src"), os.path.join(d, "out")
+        os.makedirs(src)
+        with open(os.path.join(src, "x_train.jsonl"), "w") as f:
+            f.write(json.dumps({"messages": [{"role": "user", "content": "hello there"},
+                                             {"role": "assistant", "content": "Hi."}]}) + "\n")
+        rep = RD.render(src, out, CATALOG, k=8, log=lambda *x: None, tokenizer=d)
+        assert rep["settings"]["token_count"].startswith("tokenizer ") and F._TOKEN_COUNTER[0] is None
+        rep = RD.render(src, out, CATALOG, k=8, log=lambda *x: None, tokenizer=os.path.join(d, "missing"))
+        assert rep["settings"]["token_count"] == f"approx x{F.TOKEN_FACTOR}"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

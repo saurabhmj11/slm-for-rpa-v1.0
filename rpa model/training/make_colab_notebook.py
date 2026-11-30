@@ -506,6 +506,11 @@ if RENDER:
                "answer_format": ANSWER_FORMAT, "gold_dropout": GOLD_DROPOUT}
     if THINK_FILES:
         _want6d["think"] = sorted(THINK_FILES)
+    # rows are measured with the base model's own tokenizer (exact; the estimate undercounted, and chat_sft skipped
+    # rows longer than the window); without it render_dataset uses the estimate x ooa_format.TOKEN_FACTOR
+    _tk6d = os.path.join(os.environ["NANOCHAT_BASE_DIR"], "tokenizer")
+    if os.path.exists(os.path.join(_tk6d, "tokenizer.pkl")):
+        _want6d["tokenizer"] = hashlib.sha1(open(os.path.join(_tk6d, "tokenizer.pkl"), "rb").read()).hexdigest()[:12]
     SKIP6D, _why6d = _SC.data_skip(DRIVE_DIR, _SC.STAMP6D, _want6d, _SC.CELL6D_OUT, globals().get("FORCE_DATA", False),
                                    os.environ["NANOCHAT_BASE_DIR"], restart=globals().get("RESTART_SFT", False))
     if SKIP6D:
@@ -519,7 +524,8 @@ if RENDER:
             shutil.rmtree(f"{DRIVE_DIR}/sft_render")
         _x = " ".join(_extra)
         _th = ("--think " + " ".join(THINK_FILES)) if THINK_FILES else ""
-        !cd /content/ooa && python render_dataset.py {_src} {DRIVE_DIR}/sft_render --catalog {DRIVE_DIR}/sft/catalog.jsonl --max-chars {ROW_CHARS} --max-tokens {ROW_TOKENS} --answer-format {ANSWER_FORMAT} --gold-dropout {GOLD_DROPOUT} {_th} --extra {_x}
+        _tk = f"--tokenizer {_tk6d}" if "tokenizer" in _want6d else ""
+        !cd /content/ooa && python render_dataset.py {_src} {DRIVE_DIR}/sft_render --catalog {DRIVE_DIR}/sft/catalog.jsonl --max-chars {ROW_CHARS} --max-tokens {ROW_TOKENS} --answer-format {ANSWER_FORMAT} --gold-dropout {GOLD_DROPOUT} {_th} {_tk} --extra {_x}
         # catalog question rows stay as they are
         shutil.copy(f"{_src}/train_catalog.jsonl", f"{DRIVE_DIR}/sft_render/train_catalog.jsonl")
         _r = json.load(open(f"{DRIVE_DIR}/sft_render/render_report.json"))

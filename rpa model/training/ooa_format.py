@@ -36,6 +36,7 @@ import hashlib
 import heapq
 import json
 import math
+import os
 import re
 from collections import Counter
 
@@ -2203,9 +2204,9 @@ _PIECES = re.compile(r"[A-Za-z]+|[0-9]{1,3}|\n\s*|[ \t]+|[\x21-\x7e]|[^\x00-\x7f
 
 def approx_tokens(text):
     """Token count estimate for the model's tokenizer (16k BPE) without loading it: one per punctuation mark, digit
-    group, line break and word, plus one per 3 letters beyond 4, plus the bytes of non-ASCII characters. Fitted on
-    rendered rows over 1,500 tokens: true / estimate averages 0.91, is under 1.0 for 99% of rows and under 1.04 for
-    all, so a row estimated at MAX_ROW_TOKENS fits 2048 tokens (the rare rest loses a few tokens at the end)."""
+    group, line break and word, plus one per 3 letters beyond 4, plus the bytes of non-ASCII characters. First fitted
+    at true / estimate 0.91; re-measured on later rendered rows it runs 1.03 (median) to 1.11 (p99), so row_tokens
+    scales it by TOKEN_FACTOR (or counts exactly with the model's tokenizer, set_token_counter)."""
     n = 0
     for p in _PIECES.findall(str(text)):
         c = p[0]
@@ -2220,18 +2221,59 @@ def approx_tokens(text):
     return n
 
 
-def row_tokens(row):
-    """approx_tokens over every message, plus the turn markers."""
+# approx_tokens undercounts the tokenizers in use: on rendered rows (16k tokenizer, 2026-11) true / estimate had a
+# median of 1.03, 50% of the rows over 1,500 tokens above 1.0, p99 1.11 and max 1.21, so rows estimated to fit the
+# window were longer than it and chat_sft skipped them (counted only in its log). row_tokens therefore scales the
+# estimate by TOKEN_FACTOR (p99 and a little), unless an exact counter (the model's own tokenizer, set_token_counter;
+# render_dataset.py --tokenizer) is set.
+TOKEN_FACTOR = 1.12
+_TOKEN_COUNTER = [None]
+
+
+def set_token_counter(count=None):
+    """count(text) -> tokens with the model's tokenizer (row_tokens then counts exactly); None: the scaled estimate."""
+    _TOKEN_COUNTER[0] = count
+
+
+def tokenizer_counter(tok_dir):
+    """count(text) of a nanochat tokenizer folder (tokenizer.pkl, a tiktoken Encoding; needs tiktoken), or None with
+    why when it cannot be loaded."""
+    import pickle
+    try:
+        with open(os.path.join(str(tok_dir), "tokenizer.pkl"), "rb") as f:
+            enc = pickle.load(f)
+        enc.encode_ordinary("x")
+    except Exception as ex:                                            # noqa: BLE001  (no tiktoken, no file)
+        return None, f"{type(ex).__name__}: {str(ex)[:100]}"
+    return (lambda text: len(enc.encode_ordinary(str(text)))), ""
+
+
+def approx_row_tokens(row):
+    """approx_tokens over every message, plus the turn markers (the raw estimate, unscaled)."""
     msgs = [m for m in row.get("messages", []) if isinstance(m, dict)]
     return sum(approx_tokens(m.get("content") or "") for m in msgs) + 2 * len(msgs) + 1
+
+
+def row_tokens(row):
+    """Tokens of a row as chat_sft renders it (bos, a start and an end token per message): exact with the counter of
+    set_token_counter, else approx_row_tokens x TOKEN_FACTOR (rounded up)."""
+    msgs = [m for m in row.get("messages", []) if isinstance(m, dict)]
+    count = _TOKEN_COUNTER[0]
+    if count is not None:
+        return sum(count(m.get("content") or "") for m in msgs) + 2 * len(msgs) + 1
+    return math.ceil(approx_row_tokens(row) * TOKEN_FACTOR)
 
 
 def row_fits(row, max_chars=MAX_ROW_CHARS, max_tokens=MAX_ROW_TOKENS):
     n = row_chars(row)
     if n > max_chars:
         return False
-    # rows run 2.5-3.1 characters per token: a short row needs no estimate (it is the slow part of rendering)
-    return n * 10 <= max_tokens * 16 or row_tokens(row) <= max_tokens
+    # ASCII rows run 2.3-3.1 characters per token: a short one needs no count (it is the slow part of rendering).
+    # Non-ASCII text (Hindi script, symbols) can take a token per byte: always counted.
+    if n * 10 <= max_tokens * 16 and all(str(m.get("content") or "").isascii()
+                                         for m in row.get("messages", []) if isinstance(m, dict)):
+        return True
+    return row_tokens(row) <= max_tokens
 
 
 # ---------------------------------------------------------------------------------------------- agent team (serving)
