@@ -1322,7 +1322,8 @@ def test_colab_run_continues_on_the_pc(monkeypatch, capsys):
         assert not (rpa / "local_run/colab").exists()                                     # --check writes nothing
         calls = []
 
-        def fake_write(nano, d, views, smoltalk, seed, compile_ok):
+        def fake_write(nano, d, views, smoltalk, seed, compile_ok, fixes=()):
+            assert tuple(fixes) == ()        # a Colab run started before sft_setup.FIXES keeps the patch it started with
             calls.append(("script", dict(views), smoltalk, seed))
 
         def fake_chunk(cmd, cwd, env, log, total, offset, prio, watch):

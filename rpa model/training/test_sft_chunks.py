@@ -70,7 +70,7 @@ def fake_drive(root, report="r1"):
 class FakeSFT:
     """Stands in for run_chunk: 'trains' by writing a model to the chunk's chatsft_checkpoints, records every call."""
     def __init__(self, nan_when=None, broken_out=False):
-        self.calls = []
+        self.calls, self.fixes = [], []
         self.nan_when = nan_when or (lambda call: False)
         self.broken_out = broken_out
 
@@ -103,7 +103,7 @@ def offset_plus(call, steps):
 def setup_fakes(mp, sft):
     mp.setattr(T, "nonfinite_tensors", fake_nonfinite)
     mp.setattr(SC, "run_chunk", sft)
-    mp.setattr(SC, "write_script", lambda *a, **k: None)
+    mp.setattr(SC, "write_script", lambda *a, **k: sft.fixes.append(tuple(a[7] if len(a) > 7 else k.get("fixes", ()))))
 
 
 def run(base, data, work, **kw):
@@ -189,16 +189,23 @@ def test_resume_across_sessions_with_a_fake_chat_sft(monkeypatch=None):
             except SystemExit as ex:
                 assert "optimizer steps (SFT_ITERS / 4): 12 -> 24" in str(ex) and "RESTART_SFT = True" in str(ex)
             assert json.loads((base / "sft_run/state.json").read_text(encoding="utf-8"))["done"] == 1
+            # the run in progress is one that started before sft_setup.FIXES (its state has no "fixes"): it is
+            # continued as it started, with the old step count and the old patch
+            stf = base / "sft_run/state.json"
+            old = json.loads(stf.read_text(encoding="utf-8"))
+            assert old.pop("fixes") == list(T.FIXES)
+            stf.write_text(json.dumps(old, indent=1), encoding="utf-8")
             # session 2: continues with chunks 2 and 3, then installs the model
             r = run(base, data, t)
             assert r["status"] == "finished" and r["trained_now"] == 2
             assert len(sft.calls) == 3
+            assert sft.fixes == [tuple(T.FIXES), (), ()], sft.fixes          # chunks 2-3: the old run's own patch
             for k, c in enumerate(sft.calls):                                       # one run's schedule
                 lr0, wd, final = SC.lr_for_span(k / 3, (k + 1) / 3, 0.8)
                 f = c["flags"]
                 assert (float(f["init-lr-frac"]), float(f["warmdown-ratio"]), float(f["final-lr-frac"])) == \
                     (round(lr0, 6), round(wd, 6), round(final, 6)), (k, f)
-                assert c["offset"] == 4 * k and f["num-iterations"] == str(4 * 4)  # 4 steps x 4 micro-batches
+                assert c["offset"] == 4 * k and f["num-iterations"] == str(4 * 4 + (k == 0))  # + 1: steps_exact
                 assert f["unembedding-lr"] == "0.008" and f["embedding-lr"] == "0.3" and f["matrix-lr"] == "0.02"
                 assert f["load-optimizer"] == "1" and f["model-tag"] == "d8"
                 assert c["data_start"] == 40 * k                                    # continues the data stream
