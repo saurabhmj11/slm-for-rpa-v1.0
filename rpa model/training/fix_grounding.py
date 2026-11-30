@@ -237,6 +237,9 @@ def file_role(action, key, value):
     return base, f"the {noun}", noun[0].upper() + noun[1:]
 
 
+_ACTION_ID = re.compile(r"(?:ooa|core)\.?[a-z0-9_.]*/[a-z0-9_]+")
+
+
 class Fixer:
     def __init__(self, rec):
         self.rec = rec
@@ -422,6 +425,11 @@ class Fixer:
                                    (re.compile(r"\b" + e + r"\b"), "the report")]
             self.exact[value] = new_folder + new_last
             return
+        if is_folder_value and lit and G._REF.fullmatch(last.strip()) and not G._REF.search(lit):
+            # 'D:\\Audit\\Changes\\${chg.number}': the made-up folder is a variable, the per-item part stays
+            ref, words = self.folder_var(action, key, lit, for_desc)
+            self.exact[value] = ref + folder[len(lit):] + last
+            return
         if is_folder_value:
             ref, words = self.folder_var(action, key, value.rstrip("\\/"), for_desc)
             self.exact[value] = ref
@@ -460,6 +468,8 @@ class Fixer:
         base, words = folder_role(action, key)
         toks = [t for t in self.said_tokens(re.split(r"[\\/]", lit)[-1])
                 if re.search(r"(?<![a-z])" + re.escape(t) + r"s? folder", G.words_hay(self.hay))][:1]
+        if base == "remote_folder":
+            toks = []                      # 'the catalogue folder' of the request is the local one
         if toks:
             base, words = "_".join(toks) + "_folder", "the " + " ".join(toks) + " folder"
         fdesc = {"remote_folder": "Remote folder", "download_folder": "Folder to download into",
@@ -527,8 +537,8 @@ class Fixer:
                 if not v or G._FULL_REF.fullmatch(v):
                     continue
                 if key in G.DETAIL_KEYS and not G.exempt(action, key, val):
-                    bad = self.literal_bad(action, key, val, written)
-                    prod = G.is_producer(action, key)
+                    bad = self.literal_bad(action, key, val, written, s)
+                    prod = G.is_producer(action, key, s)
                     if bad:
                         self.decide(s, key, val, prod)
                     elif prod:
@@ -537,8 +547,12 @@ class Fixer:
                     if not all(G._word_in(p, G.words_hay(hay)) for _, p in G._DN_PART.findall(v)):
                         self.decide_dn("filter", val)
 
-    def literal_bad(self, action, key, val, written):
+    def literal_bad(self, action, key, val, written, step=None):
         hay, v = self.hay, val.strip()
+        if key in G.NAME_KEYS and "$" not in v:
+            known = " ".join(str(x.get("name")) for x in self.rec.get("variables") or [] if isinstance(x, dict))
+            if not G.name_said(v, self.request + " " + known):
+                return True
         if key == "extension" or key in ("pattern", "name_pattern") and v.startswith("*."):
             return G.type_filter_issue(action, key, val, hay)
         if key == "database_type":
@@ -551,12 +565,17 @@ class Fixer:
             return not re.search(r"\b(?:location|room|venue|online|at)\b", hay) or not G._word_in(v, hay)
         if G.norm(v) in written:
             return False
-        return G.judge(val, hay, producer=G.is_producer(action, key)) not in ("said", "derived")
+        return G.judge(val, hay, producer=G.is_producer(action, key, step)) not in ("said", "derived")
 
     def sub_value(self, key, x):
         """The replacement of one argument string: whole value, folder prefix, or inside free text."""
+        if key in ("iterator", "source") and _ACTION_ID.fullmatch(x.strip()):
+            return x                           # 'ooa.csv/rows' names a platform iterator, not a detail
         if x in self.exact:
-            return self.exact[x]
+            new = self.exact[x]
+            if x.endswith("/") and len(x) > 1 and isinstance(new, str) and not new.endswith("/"):
+                new += "/"                     # 'Folder/': the uploaded file keeps its own name
+            return new
         for lit, (ref, _) in sorted(self.folders.items(), key=lambda p: -len(p[0])):
             if lit and (x == lit or x.startswith(lit + "\\") or x.startswith(lit + "/")):
                 return ref + x[len(lit):]
@@ -591,6 +610,9 @@ class Fixer:
             keep[f"\x01{len(keep)}\x01"] = m.group(0)
             return f"\x01{len(keep) - 1}\x01"
         t = G._EMAIL.sub(mask, t)
+        # a link the request gives stays as it is (also when the request ends it with a full stop)
+        t = G._URL.sub(lambda m: mask(m) if G.norm(m.group(0).rstrip(".,;:")).rstrip("/") in self.hay
+                       else m.group(0), t)
         # company names the request never gives; links and paths it never gives
         for org in G.ORG_WORDS:
             if re.search(r"(?<![\w$])" + re.escape(org) + r"(?![\w-])", t, re.I) and not G._bounded(org, hay):
@@ -619,6 +641,8 @@ class Fixer:
             if name in t and not G.grounded(name, self.hay) and G.norm(name) not in made:
                 t = re.sub(r"(?<![\w\\/.-])" + re.escape(name), f"the {NOUNS.get(_ext(name), 'file')}", t)
                 t = re.sub(r"(^|[.!?]\s+)the ", lambda mm: mm.group(1) + "The ", t)
+        if plural_text(t) == x:
+            return x                              # unchanged: a separator ', ' or a delimiter '\n' keeps its spaces
         return plural_text(re.sub(r"\s{2,}", " ", t).strip())
 
     def made_names(self):
@@ -793,11 +817,582 @@ class Fixer:
         return self.notes
 
 
+# ---------------------------------------------------------------- before the detail fix: names, links, numbers
+_UPLOAD = re.compile(r"/(?:upload|upload_file|upload_files)$")
+
+
+def _args_strings(flow):
+    """(step, args dict, key, value) of every string argument at the top level of a step's args."""
+    for s, _ in F.walk(flow.get("steps")):
+        a = s.get("args")
+        if isinstance(a, dict):
+            for k, v in list(a.items()):
+                yield s, a, k, v
+
+
+def _replace_everywhere(flow, old, new):
+    """Every argument string equal to old (also inside lists / dicts) becomes new; texts get ${...} copies."""
+    n = 0
+
+    def walk(x):
+        nonlocal n
+        if isinstance(x, dict):
+            for k, v in list(x.items()):
+                if v == old:
+                    x[k] = new
+                    n += 1
+                else:
+                    walk(v)
+        elif isinstance(x, list):
+            for i, v in enumerate(x):
+                if v == old:
+                    x[i] = new
+                    n += 1
+                else:
+                    walk(v)
+    for s, _ in F.walk(flow.get("steps")):
+        walk(s.get("args"))
+    return n
+
+
+def _var_used(flow, name):
+    text = json.dumps([s.get("args") for s, _ in F.walk(flow.get("steps"))] +
+                      [s.get("condition") for s, _ in F.walk(flow.get("steps"))], ensure_ascii=False)
+    return re.search(r"\$\{?" + re.escape(name) + r"(?![\w])", text) is not None
+
+
+def _drop_unused_input(flow, name):
+    if not _var_used(flow, name):
+        flow["variables"] = [v for v in flow.get("variables") or [] if v.get("name") != name]
+        return True
+    return False
+
+
+def _add_input(flow, name, description, vtype="String"):
+    names = {v.get("name") for v in flow.get("variables") or []}
+    base, k = name, 2
+    while name in names:
+        name, k = f"{base}_{k}", k + 1
+    v = {"name": name, "type": vtype, "direction": "input", "required": True, "description": description}
+    flow.setdefault("variables", [])
+    ins = [i for i, x in enumerate(flow["variables"]) if x.get("direction") == "input"]
+    flow["variables"].insert(ins[-1] + 1 if ins else 0, v)
+    return name
+
+
+def _said_tokens(name, hay):
+    toks = [t.lower() for t in re.split(r"[_\-\s.]+", name or "") if len(t) >= 3 and not t.isdigit()]
+    out = []
+    for t in toks:
+        if G._bounded(t, hay):
+            out.append(t)
+        elif t.endswith("s") and len(t) > 4 and G._bounded(t[:-1], hay):
+            out.append(t[:-1])
+    return out[:2]
+
+
+class PreFix:
+    """Repairs the detail fix cannot express as 'this literal -> that variable': a remote name an upload makes up
+    (the file keeps its own name), a made-up file name under a folder variable (the whole path is the user's), a
+    link the request gives that an earlier fix turned into a variable, a number / level / range / name / project
+    only the user can give (dropped when the action has a default, else a variable)."""
+
+    def __init__(self, rec, notes):
+        self.rec, self.flow, self.notes = rec, rec.get("flow"), notes
+        self.req = str(rec.get("request") or "")
+        self.known = " ".join(str(v.get("name")) for v in rec.get("variables") or [] if isinstance(v, dict))
+        self.hay = G.haystack(rec)
+        self.whay = G.words_hay(self.hay)
+        self.nums = G.request_numbers(self.req + " " + self.known) | G.ALWAYS_NUMBERS
+        self.text_subs = []                  # (pattern, replacement) for the record's texts
+
+    def run(self):
+        r = self.rec
+        req = r.get("request")
+        if isinstance(req, str) and G._REQUEST_TEMPLATE.search(req):
+            new = re.sub(r"\b1 (printout|cop|print|file|row|email|ticket|time)(?:s|ies)\b",
+                         lambda m: "1 " + ("copy" if m.group(1) == "cop" else m.group(1)), req, flags=re.I)
+            if r.get("understand") == req:
+                r["understand"] = new
+            r["request"] = self.req = new
+            self.hay = G.haystack(r)
+            self.notes.append("request template text")
+        if not isinstance(self.flow, dict):
+            return self.text_subs
+        self.restore_links()
+        self.uploads()
+        self.files_under_folder_vars()
+        self.sql_queries()
+        self.numbers_and_levels()
+        self.new_workbook_sheets()
+        self.jql()
+        self.unfixable()
+        self.print_facts()
+        self.unsaid_item_fields()
+        return self.text_subs
+
+    _OPTIONAL_FIELDS = {"cmdb_ci", "asset_tag", "configuration_item"}
+
+    def unsaid_item_fields(self):
+        """'cmdb_ci': '$row.AssetTag' when the request never mentions an asset tag or configuration item: an
+        optional record field filled from a made-up column is left out."""
+        for s, _ in F.walk(self.flow.get("steps")):
+            f = (s.get("args") or {}).get("fields")
+            if not isinstance(f, dict):
+                continue
+            for k in list(f):
+                v = f[k]
+                m = re.fullmatch(r"\$\{?\w+\.(\w+)\}?", v.strip()) if isinstance(v, str) else None
+                if k in self._OPTIONAL_FIELDS and m:
+                    words = re.sub(r"(?<=[a-z])(?=[A-Z])|_", " ", m.group(1)).lower()
+                    if not G._bounded(words, G.norm(self.req)) and not G._bounded(m.group(1).lower(), G.norm(self.req)):
+                        del f[k]
+                        self.notes.append(f"made-up column {m.group(1)} for {k} dropped")
+
+    def after_fix(self):
+        """Repairs that need the variables the detail fix made (run after Fixer)."""
+        self.text_subs = []
+        if isinstance(self.flow, dict):
+            self.shared_item_name()
+        return self.text_subs
+
+    _SQL_STOP = {"the", "a", "an", "of", "for", "its", "it", "their", "them", "into", "to", "and", "from", "with",
+                 "our", "this", "that", "each", "every", "all", "in", "on", "by", "as"}
+
+    def sql_queries(self):
+        """SQL against a database the request does not describe (its tables and columns are unknown): the query is
+        the user's, an input named after what the step does; its parameters stay."""
+        made = {}
+        for s, _ in F.walk(self.flow.get("steps")):
+            action, a = s.get("action") or "", s.get("args")
+            if not action.startswith(G.SQL_TOOLKITS) or not isinstance(a, dict):
+                continue
+            for k in G.SQL_ARGS & set(a):
+                v = a[k]
+                if not isinstance(v, str) or v.strip().startswith("$") or G.sql_said(v, self.req):
+                    continue
+                if v not in made:
+                    desc = str(s.get("description") or "run the query").strip().rstrip(".")
+                    words = [w for w in re.findall(r"[a-z]+", re.sub(r"\w+'s\b", "", desc.lower()))
+                             if w not in self._SQL_STOP and len(w) > 2][:3]
+                    params = sorted((a.get("parameters") or {}).keys()) if isinstance(a.get("parameters"), dict) else []
+                    text = "SQL to " + desc[:1].lower() + desc[1:]
+                    cols = re.match(r"\s*SELECT\s+(?:TOP\s+\d+\s+)?(.+?)\s+FROM\b", v, re.I | re.S)
+                    cols = [re.split(r"\s+AS\s+", c.strip(), flags=re.I)[-1].split(".")[-1]
+                            for c in re.split(r",(?![^()]*\))", cols.group(1))] if cols else []
+                    extra = []
+                    if cols and cols != ["*"]:
+                        extra.append("it returns " + ", ".join(cols))
+                    if params:
+                        extra.append("parameters " + ", ".join("@" + x for x in params))
+                    if extra:
+                        text += " (" + "; ".join(extra) + ")"
+                    made[v] = _add_input(self.flow, "_".join(["sql"] + words) if words else "sql_query", text + ".")
+                a[k] = "$" + made[v]
+                self.notes.append(f"made-up SQL -> ${made[v]}")
+
+    def shared_item_name(self):
+        """'Upload the budget draft and email a link.' whose upload reads $finance_path ('the finance workbook',
+        named after the folder): the file is called what the request calls it."""
+        m = re.match(r"^Upload the (.+?) and email a link\.$", str(self.flow.get("description") or ""))
+        if not m:
+            return
+        item = m.group(1)
+        for s, _ in F.walk(self.flow.get("steps")):
+            lp = (s.get("args") or {}).get("local_path") if _UPLOAD.search(s.get("action") or "") else None
+            if not isinstance(lp, str) or not G._FULL_REF.fullmatch(lp.strip()):
+                continue
+            old = lp.strip().lstrip("$").strip("{}")
+            toks = [t for t in re.split(r"_", old) if t not in ("path", "file", "workbook", "document", "pdf")]
+            if not toks:
+                continue
+            words = re.compile(r"\bthe " + "[ _]".join(map(re.escape, toks)) +
+                               r" (?:workbook|file|PDF|document|presentation)\b")
+            if any(t in item.lower() for t in toks):
+                self.text_subs.append((words, "the " + item))
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", re.sub(r"^new ", "", item.lower())).strip("_")
+            name = _add_input(self.flow, slug + "_file", f"Path of the {item}.")
+            self.flow["variables"] = [v for v in self.flow["variables"] if v.get("name") != old]
+            s["args"]["local_path"] = "$" + name
+            self.text_subs.append((words, "the " + item))
+            self.notes.append(f"${old} -> ${name} ({item})")
+
+    def print_facts(self):
+        """A print record states its file, printer and copies as facts when the request gives them."""
+        if self.rec.get("facts") != [] or not isinstance(self.flow, dict):
+            return
+        facts = []
+        m = G._FILE.search(self.req)
+        for s, _ in F.walk(self.flow.get("steps")):
+            a = s.get("args") or {}
+            if (s.get("action") or "").endswith("/print_file"):
+                if m:
+                    facts.append(["file", m.group(0)])
+                p = a.get("printer")
+                if isinstance(p, str) and "$" not in p and G.name_said(p, self.req):
+                    facts.append(["printer", p])
+                c = a.get("copies")
+                if c is not None and str(c) in G.request_numbers(self.req):
+                    facts.append(["copies", str(c)])
+        if facts:
+            self.rec["facts"] = facts
+            self.notes.append(f"facts {facts}")
+
+    def restore_links(self):
+        urls = [u.rstrip(".,;:)!?") for u in G._URL.findall(self.req)]
+        if not urls:
+            return
+        for v in list(self.flow.get("variables") or []):
+            n = v.get("name", "")
+            if v.get("direction") != "input" or "link" not in n:
+                continue
+            body = json.dumps(self.flow, ensure_ascii=False)
+            if any(u in body for u in urls) or len(urls) != 1:
+                continue
+            u = urls[0]
+
+            def walk(x):
+                if isinstance(x, dict):
+                    return {k: walk(y) for k, y in x.items()}
+                if isinstance(x, list):
+                    return [walk(y) for y in x]
+                if isinstance(x, str):
+                    return re.sub(r"\$\{" + re.escape(n) + r"\}|\$" + re.escape(n) + r"(?!\w)", u, x)
+                return x
+            for s, _ in F.walk(self.flow.get("steps")):
+                if isinstance(s.get("args"), dict):
+                    s["args"] = walk(s["args"])
+            _drop_unused_input(self.flow, n)
+            self.notes.append(f"link {u} given by the request restored")
+
+    def uploads(self):
+        """An upload names the remote file only when the request does or the local file has that name."""
+        written = {G.norm(v) for s, a, k, v in _args_strings(self.flow)
+                   if isinstance(v, str) and k != "remote_path" and G.is_producer(s.get("action"), k, s)}
+        for s, a, k, v in list(_args_strings(self.flow)):
+            if k != "remote_path" or not _UPLOAD.search(s.get("action") or "") or not isinstance(v, str):
+                continue
+            lp = a.get("local_path")
+            if "/" not in v and "\\" not in v or G.is_producer(s.get("action"), k, s) and isinstance(lp, str) and \
+                    (G._bounded(G.norm(G.path_parts(lp)[1]), self.hay) or G.norm(lp) in written):
+                continue                       # the remote file keeps the name of a local file the request gives
+            folder, last = G.path_parts(v)
+            if not G._EXT.search(last) or G._bounded(G.norm(last), self.hay) or "$" in last:
+                continue
+            action = s.get("action") or ""
+            if action.startswith("ooa.microsoft365/") or action.startswith("ooa.google/"):
+                new = folder                                     # ending with '/': the file keeps its name
+                item = None
+                outs = s.get("out") or {}
+                if "item_id" in outs:
+                    item = "id:${" + outs["item_id"] + "}"
+                old = v
+                a[k] = new
+                for s2, a2, k2, v2 in list(_args_strings(self.flow)):
+                    if s2 is not s and v2 == old:
+                        if item is None:
+                            raise Unfixable(f"made-up upload name read later: {old!r}")
+                        a2[k2] = item
+            else:
+                name = _add_input(self.flow, "remote_file_name", "Name to give the file on the server.")
+                new = folder + "${" + name + "}"
+                old = v
+                _replace_everywhere(self.flow, old, new)
+            self.text_subs.append((re.compile(r"\b" + re.escape(last) + r"\b"), "the file"))
+            self.notes.append(f"upload keeps the file name: {v!r} -> {a.get(k)!r}")
+
+    def files_under_folder_vars(self):
+        """'${input_folder}\\sales.xlsx' where the request never names sales.xlsx: the whole path is an input."""
+        written = set()
+        for s, _ in F.walk(self.flow.get("steps")):
+            action = s.get("action") or ""
+            for k, v in G.all_values(s):
+                if not isinstance(v, str):
+                    continue
+                m = re.fullmatch(r"\$\{(\w+)\}([\\/])([^\\/$]+\.[A-Za-z0-9]{2,5})", v.strip())
+                if G.is_producer(action, k, s):
+                    written.add(G.norm(v))
+                if not m or G.norm(v) in written or k not in G.DETAIL_KEYS or \
+                        k == "remote_path" and _UPLOAD.search(action):
+                    continue
+                fvar, last = m.group(1), m.group(3)
+                if G._bounded(G.norm(last), self.hay) or G._word_in(last, self.whay):
+                    continue
+                if G.is_producer(action, k, s):
+                    continue
+                ext = _ext(last)
+                noun = NOUNS.get(ext, "file")
+                toks = _said_tokens(re.sub(r"\.[A-Za-z0-9]{2,5}$", "", last), self.whay)
+                toks = [" ".join(toks)] if len(toks) == 2 and G._bounded(" ".join(toks), self.whay) else toks[:1]
+                base = {"workbook": "workbook", "CSV file": "csv_file", "PDF": "pdf_file", "document": "document",
+                        "zip file": "zip_file", "image": "image_file", "presentation": "presentation"}.get(noun, "file")
+                if toks:
+                    base = toks[0].replace(" ", "_") + "_" + (base if base.endswith(("workbook", "document",
+                                                                                         "presentation")) else "file")
+                words = "the " + (toks[0] + " " if toks else "") + noun
+                where = "in OneDrive" if fvar == "remote_folder" and "onedrive" in self.whay else ""
+                desc = f"{noun[0].upper() + noun[1:]}{' ' + where if where else ''} (its path)."
+                if toks:
+                    desc = f"Path of the {toks[0]} {noun}{' in OneDrive' if where else ''}."
+                name = _add_input(self.flow, base, desc)
+                _replace_everywhere(self.flow, v, "$" + name)
+                for s2, _ in F.walk(self.flow.get("steps")):            # inside texts: ${name}
+                    for k2, v2 in list((s2.get("args") or {}).items()):
+                        if isinstance(v2, str) and v in v2:
+                            s2["args"][k2] = v2.replace(v, "${" + name + "}")
+                fwords = {"remote_folder": "the OneDrive folder", "input_folder": "the input folder"}.get(fvar)
+                if _drop_unused_input(self.flow, fvar) and fwords:
+                    self.text_subs.append((re.compile(r"\s+(?:in|from|on|to|under) " + re.escape(fwords) +
+                                                      r"\b"), ""))
+                    self.text_subs.append((re.compile(r"\s+(?:in|from|on|to|under) the remote folder\b"), ""))
+                self.text_subs.append((re.compile(r"(?<![\w\\/.-])" + re.escape(last) + r"\b"), words))
+                self.notes.append(f"made-up file name {last!r} under ${fvar}: -> ${name}")
+
+    def numbers_and_levels(self):
+        for s, a, k, v in list(_args_strings(self.flow)):
+            action = s.get("action") or ""
+            if k in G.NUMBER_ARGS and isinstance(v, (int, float, str)) and not str(v).startswith("$") and \
+                    str(v) not in self.nums:
+                del a[k]
+                self.notes.append(f"made-up {k} {v} dropped (the action's default)")
+                if k == "copies":
+                    self.text_subs += [(re.compile(r"\bprint \d+ cop(?:y|ies)\b"), "print it"),
+                                       (re.compile(r"\b(\d+) cop(?:y|ies) of\b"), "")]
+                if k == "sentences":
+                    self.text_subs.append((re.compile(r"\s+in \d+ sentences\b"), ""))
+                if k == "max_messages":
+                    self.text_subs.append((re.compile(r"\bup to \d+ "), ""))
+                if k == "max_seconds":
+                    self.text_subs.append((re.compile(r",?\s+for (?:at most )?\d+ hours\b"), ""))
+                if k in ("max_results", "limit", "top"):
+                    self.text_subs.append((re.compile(r"\b(?:the )?(?:first|last|top) \d+ "), "the "))
+            if k == "priority" and isinstance(v, str) and not v.startswith("$") and not G._LEVEL_SAID.search(self.req):
+                del a[k]
+                self.notes.append(f"made-up priority {v!r} dropped")
+                self.text_subs.append((re.compile(r",? (?:with |at )?(?:a )?" + re.escape(v) + r" priority\b", re.I), ""))
+            if k == "fields" and isinstance(v, dict):
+                for fk in list(G.LEVEL_FIELDS & set(v)):
+                    if not str(v[fk]).startswith("$") and not G._LEVEL_SAID.search(self.req):
+                        del v[fk]
+                        self.notes.append(f"made-up {fk} dropped")
+            if k == "range" and action.endswith("sheets_append") and isinstance(v, str) and \
+                    re.fullmatch(r"[A-Z]+:[A-Z]+", v.strip()) and v.strip() not in self.req:
+                a[k] = "A1"
+                self.notes.append(f"range {v} -> A1 (the table start)")
+
+    def new_workbook_sheets(self):
+        """A sheet name the flow gives a workbook it creates, when the request names none: no name (the default
+        sheet), in every step of that workbook."""
+        made = set()
+        for s, a, k, v in list(_args_strings(self.flow)):
+            if (s.get("action") or "").endswith("create_workbook") and k in ("sheet", "sheet_name") and \
+                    isinstance(v, str) and "$" not in v and not G.name_said(v, self.req + " " + self.known):
+                made.add(v)
+        for s, a, k, v in list(_args_strings(self.flow)):
+            if k in ("sheet", "sheet_name") and v in made:
+                del a[k]
+        for v in made:
+            e = re.escape(v)
+            self.text_subs += [(re.compile(r"\s*\((?:on )?(?:the )?sheet '?" + e + r"'?\)"), ""),
+                               (re.compile(r",? on (?:a |the )?(?:sheet '?" + e + r"'?|'?" + e + r"'? sheet)\b"), ""),
+                               (re.compile(r"\b(?:sheet '?" + e + r"'?|'?" + e + r"'? sheet)\b"), "the sheet")]
+            self.notes.append(f"made-up sheet {v!r} of a new workbook dropped")
+
+    def jql(self):
+        for s, a, k, v in list(_args_strings(self.flow)):
+            if k != "jql" or not isinstance(v, str):
+                continue
+            new = v
+            for p in G._JQL_PROJECT.findall(v):
+                if not G._bounded(p.lower(), G.norm(self.req + " " + self.known)):
+                    name = _add_input(self.flow, "jira_project", "Key of the Jira project to search.")
+                    new = re.sub(r"(\bproject\s*(?:=|in)\s*\(?\"?)" + re.escape(p) + r"\b", r"\g<1>${" + name + "}",
+                                 new)
+                    self.text_subs.append((re.compile(r"\b(?:in|from) " + re.escape(p) + r"\b"), ""))
+                    self.text_subs.append((re.compile(r"\b" + re.escape(p) + r" "), ""))
+            if re.search(r"this week|is hafte", self.req, re.I):
+                new = new.replace("created >= -7d", "created >= startOfWeek()")
+            if new != v:
+                a[k] = new
+                self.notes.append(f"jql {v!r} -> {new!r}")
+
+    def unfixable(self):
+        for kind, where, key, val in G.word_issues(self.rec):
+            if kind in ("made_up_field", "made_up_extension"):
+                raise Unfixable(f"{kind} {val}")
+
+
+# ---------------------------------------------------------------- after the detail fix: the words of the texts
+# (pattern, replacement, words that keep the text as it is when the request says one of them)
+_TEAM_SAID = r"(?-i:\b(?:IT|HR|Ops|OPS)\b)|\b(?:sales|finance|legal|payroll)\b"
+TEXT_FIXES = [
+    # whole template sentences first
+    (r"\bowners of licences expiring this month\b", "owners of the licences listed there", r"month"),
+    (r"Create accounts for this week's new hires in AD and Okta and tell HR\.",
+     "Create AD and Okta accounts for the new hires in the Workday report and post how many were made.", r"\bHR\b"),
+    (r"Remind everyone who has not filled in their hours this week\.",
+     "Remind everyone who has not filled in their hours.", r"\bweek|hafte"),
+    (r"Score today's Salesforce leads with AI and alert sales about hot ones\.",
+     "Score the new Salesforce leads with AI and post the hot ones.", r"\bsales\b"),
+    # promises and claims a sent text makes
+    (r" We are on it and will update you within \d+ hours\.", " We are on it.", r"within \d+ hours"),
+    (r"\bthe customer did not answer for (\d+) days\b", r"no change for \1 days in Waiting on Customer",
+     r"did not answer"),
+    (r"Our records show laptop \$\{r\.AssetTag\} is still with you\.", "Please return your laptop.", r"asset ?tag"),
+    (r"Last day \$\{p\.LastDay\}\. ?", "", r"last (?:working )?day"),
+    (r"\bCollect laptop \$\{p\.AssetTag\}\.", "Collect the laptop.", r"asset ?tag"),
+    (r"\bthe ticket workbook\b", "the ticket export", r"^(?![\s\S]*\bticket export)"),
+    (r"Please finish the compliance training by Friday\.", "Please finish the compliance training.", r"friday"),
+    (r"Your hours for this week are missing\.", "Your hours are missing.", r"\bweek|hafte"),
+    (r" Please add them by 5 pm\.", " Please add them.", r"5 ?pm"),
+    (r"Score this lead 0-100 for fit with a mid-market finance software buyer\.",
+     "Score this lead 0-100 for how likely it is to buy.", r"mid-market|software buyer"),
+    # times the request does not give
+    (r"\bWrite today\b", "Write the date", r"\btoday"),
+    (r"\s+today(?=\s*[;.:!]|\s*$)", "", r"\btoday|\baaj\b"),
+    (r"\btoday's\s+(?!date\b)", "the ", r"\btoday|\baaj\b"),
+    (r"(?<![\w-])this month(?:'s)?\s*", "", r"\bmonth|mahin"),
+    (r"\bMonth-end revenue\b", "Revenue", r"month"),
+    (r"\bMonth-end pack\b", "The pack", r"month"),
+    (r" is due to close this week\.", " is due to close.", r"\bweek|hafte"),
+    (r"\bthis week's\s+", "the ", r"\bweek|hafte"),
+    (r"\s+(?:this|every) week\b", "", r"\bweek|hafte"),
+    (r"\blast night's backup\b", "the backup", r"\bnight\b|\braat\b"),
+    (r"\bevery morning\b", "every day", r"(?<![a-z])(?:daily|every day|roz)"),
+    (r"\s+every (?i:morning|evening|friday|monday)\b", "", r"\b(?:morning|evening|friday|monday|subah|shaam)"),
+    (r"\bweekly\s+", "", r"\bweekly|every week|har hafte"),
+    (r"\s+from today's mails\b", " from the mails", r"\btoday"),
+    # teams and departments the request does not name
+    (r"\bthe finance controller\b", "the controller", r"finance"),
+    (r"\bthe (?:IT|Sales|Ops|HR|Finance) Teams channel\b", "the Teams channel", _TEAM_SAID),
+    (r"\b(?:IT|Sales|Ops|HR|Finance) > ", "", _TEAM_SAID),
+    (r"\bin (?:IT|Sales|Ops) Teams\b", "in Teams", _TEAM_SAID),
+    (r"\bOpen a claim\b", "Open a ticket", r"claim"),
+    (r"\b(?:to|on) the claim\b", "to the ticket", r"claim"),
+    (r"\bDamage claim: ", "Damage: ", r"claim"),
+    (r"\bin Ops Tasks\b", "in the Asana project", _TEAM_SAID),
+    (r"\bthe team Teams channel\b", "the Teams channel", r"^$"),
+    (r"\bthe team > ", "", r"^$"),
+    (r"\bthe sheet tab\b", "the sheet", r"^$"),
+    (r"\b(Read|Open|read|open) the sheet of (?=the |[A-Za-z]:\\|\$)", r"\1 ", r"^$"),
+    (r"\bTeams channel > ", "Teams channel ", r"^$"),
+    (r"(?<=\bin) > (?=\w)", " ", r"^$"),
+    (r"\bof Ops Tasks\b", "of the project to add the tasks to", _TEAM_SAID),
+    (r"\bthe sales database\b", "the database", r"sales"),
+    (r"\bthe (?:finance|ops|sales|hr|it|legal|payroll) (workbook|file|folder|CSV file|PDF|document|sheet)\b",
+     r"the \1", _TEAM_SAID),
+    (r"\band alert sales about hot ones\b", "and post the hot ones", r"\bsales\b"),
+    (r"\bevery unread support email\b", "every unread email", r"support"),
+    (r"\bAdd it to the staff group\b", "Add it to the group", r"staff"),
+    # SQL the request never gives, numbers that only repeated a made-up value
+    (r"\s*\(SELECT [^()]*(?:\([^()]*\)[^()]*)*\)", "", r"(?i:select )"),
+    (r"\bexport the this week's\b", "export this week's", r"^$"),
+    (r",?\s+every \d+ seconds\b", "", r"\bseconds?\b"),
+    (r"\bthe claim reference\b", "the reference", r"claim"),
+    (r"\bthat employee's manager\b", "their manager", r"employee"),
+    # file types a question / understand adds
+    (r"\binvoice PDFs\b", "invoice attachments", r"(?i:pdf)"),
+]
+_TEXT_FIXES = [(re.compile(p), r, re.compile(g, re.I)) for p, r, g in TEXT_FIXES]
+
+
+def fix_words(rec, extra_subs, notes):
+    """Neutral wording for made-up words (times, teams, promises, SQL) in every text of the record, then texts that
+    still say what the request does not are replaced by the clear rewrite or the record is dropped."""
+    req = str(rec.get("request") or "")
+    known = " ".join(str(v.get("name")) for v in rec.get("variables") or [] if isinstance(v, dict))
+    hay = (req + " " + known).replace("_", " ").replace(".", " ").replace("@", " ")
+    subs = [(p, r) for p, r in extra_subs] + [(p, r) for p, r, g in _TEXT_FIXES if not g.search(hay)]
+    nums = G.request_numbers(req + " " + known) | G.ALWAYS_NUMBERS
+
+    def threshold(t):
+        """'Metal Prices under 1200' in a subject when the request does not give 1200: the subject without it."""
+        return re.sub(r"\s+(?:under|over|above|below) (\d[\d,]*)$",
+                      lambda m: "" if m.group(1).replace(",", "") not in nums else m.group(0), t)
+
+    def fix(t):
+        if not isinstance(t, str) or not t:
+            return t
+        o = t
+        for p, r in subs:
+            t = p.sub(r, t)
+        if t != o:
+            t = re.sub(r"\s{2,}", " ", t).strip()
+            t = re.sub(r"\s+([,.;:])", r"\1", t)
+            t = re.sub(r"\bthe the\b", "the", t)
+            t = re.sub(r"(^|[.!?]\s+)the ", lambda m: m.group(1) + "The ", t)
+        return t
+    is_part = rec.get("variables") is not None
+    for k in ("clear", "understand", "question"):
+        if isinstance(rec.get(k), str) and not (k == "understand" and is_part):
+            rec[k] = fix(rec[k])
+    if isinstance(rec.get("steps"), list):
+        out = []
+        for line in rec["steps"]:
+            head, sep, tail = str(line).partition(" -> ")
+            m = re.match(r"^(\s*\d+\.\s*(?:Otherwise: )?)(.*)$", head)
+            if m:
+                body = fix(m.group(2))
+                head = m.group(1) + (body[:1].upper() + body[1:] if body else body)
+            else:
+                head = fix(head)
+            out.append(head + sep + tail)
+        rec["steps"] = out
+    fl = rec.get("flow")
+    if isinstance(fl, dict):
+        fl["description"] = fix(fl.get("description"))
+        for v in fl.get("variables") or []:
+            if isinstance(v, dict) and isinstance(v.get("description"), str):
+                v["description"] = fix(v["description"])
+        for s, _ in F.walk(fl.get("steps")):
+            if isinstance(s.get("description"), str):
+                d = fix(s["description"])
+                s["description"] = d[:1].upper() + d[1:] if d else d
+            for k, v in list((s.get("args") or {}).items()):
+                if k in G.TEXT_KEYS and isinstance(v, str):
+                    s["args"][k] = fix(threshold(v))
+                elif k == "fields" and isinstance(v, dict):
+                    for fk, fv in list(v.items()):
+                        if isinstance(fv, str) and "$" not in fv[:1]:
+                            v[fk] = fix(fv)
+    if rec.get("kind") == "rewrite" and isinstance(rec.get("clear"), str):
+        bad = {w for kind, w, _, _ in G.word_issues(rec) if kind.startswith("made_up") or kind == "dropped_ask"}
+        if not {"clear"} & bad and bad & {"understand", "flow.description"}:
+            for k in ("understand",):
+                if k in bad and isinstance(rec.get(k), str):
+                    rec[k] = rec["clear"]
+                    notes.append("understand -> the clear rewrite")
+            if "flow.description" in bad and isinstance(fl, dict):
+                fl["description"] = rec["clear"]
+                notes.append("flow description -> the clear rewrite")
+    if re.search(r"\b(?:let|tell|inform|notify)\b[^.]{0,20}\battendees\b", req, re.I) and \
+            isinstance(rec.get("clear"), str) and "attendee" not in rec["clear"].lower() and isinstance(fl, dict) and \
+            any((s.get("action") or "").endswith("/update_event") for s, _ in F.walk(fl.get("steps"))):
+        for k in ("clear", "understand"):
+            if isinstance(rec.get(k), str):
+                rec[k] = re.sub(r" \(start and end\)", " (start and end; the update goes to the attendees)", rec[k])
+        if isinstance(fl.get("description"), str):
+            fl["description"] = re.sub(r" \(start and end\)", " (start and end; the update goes to the attendees)",
+                                       fl["description"])
+        notes.append("clear says the attendees get the update")
+
+
 def fix_record(rec):
     """Fix one record in place; returns the notes (empty when nothing changed). Raises Unfixable for a record the
     fix cannot make faithful cleanly."""
     before = json.dumps(rec, sort_keys=True)
+    pre_notes = []
+    pre = PreFix(rec, pre_notes)
+    subs = pre.run()
     notes = Fixer(rec).run()
+    subs += pre.after_fix()
+    notes = pre_notes + notes
+    fix_words(rec, subs, notes)
+    stale = {(k, v) for _, _, k, v in G.stale_facts(rec)}
+    if stale:
+        rec["facts"] = [f for f in rec["facts"] if not (isinstance(f, list) and len(f) == 2 and tuple(f) in stale)]
+        notes.append(f"stale facts dropped {sorted(stale)}")
     if json.dumps(rec, sort_keys=True) != before and not notes:
         notes = ["texts"]
     left = G.check_record(rec)

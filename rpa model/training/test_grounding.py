@@ -136,13 +136,16 @@ def test_download_and_unzip_use_the_same_variable():
 def test_upload_and_sharing_link_use_the_same_variable():
     r = rec("upload the new leave policy to onedrive and send all staff a link to it",
             [{"id": "s1", "action": "ooa.microsoft365/upload_file", "description": "Upload policy_2027.pdf",
-              "args": {"local_path": "D:\\HR\\policy_2027.pdf", "remote_path": "HR/Policies/policy_2027.pdf"}},
+              "args": {"local_path": "D:\\HR\\policy_2027.pdf", "remote_path": "HR/Policies/policy_2027.pdf"},
+              "out": {"item_id": "item_id"}},
              {"id": "s2", "action": "ooa.microsoft365/create_sharing_link", "args": {"item": "HR/Policies/policy_2027.pdf"}}],
             clear="Upload policy_2027.pdf to HR/Policies and email all staff a link.")
     assert ("item", "HR/Policies/policy_2027.pdf") in {(i[2], i[3]) for i in G.check_record(r)}
     r, a = fixed(r)
-    assert a["s1"]["remote_path"] == a["s2"]["item"] == "${remote_folder}/policy_2027.pdf"
+    # the uploaded file keeps its own name (no made-up year); the link step takes the id of what was uploaded
+    assert a["s1"]["remote_path"] == "${remote_folder}/" and a["s2"]["item"] == "id:${item_id}"
     assert a["s1"]["local_path"] == "$policy_file"
+    assert "2027" not in json.dumps(r)
     assert r["clear"] == "Upload the policy PDF to the OneDrive folder and email all staff a link.", r["clear"]
 
 
@@ -214,6 +217,104 @@ def test_clarify_gets_missing():
     assert kinds(r) == ["clarify_without_missing"]
     FX.fix_record(r)
     assert r["missing"] == ["details", "place"] and G.check_record(r) == []
+
+
+def test_round2_link_copies_promise_sheet_and_facts():
+    """A link the request ends with a full stop stays literal; a copy count, a promise, a tab that is only part of
+    the spreadsheet's name and the fact that repeats it are made up."""
+    r = rec("Reply to the #it-helpdesk messages with the portal https://help.ourfirm.com. Print menu_card.pdf on "
+            "Canteen-HP. Read our NPS responses Google Sheet and mail the delayed customers.",
+            [{"id": "s1", "action": "ooa.slack/send_message",
+              "args": {"channel": "#it-helpdesk", "text": "Please use ${help_link}"}},
+             {"id": "s2", "action": "ooa.print/print_file", "args": {"path": "menu_card.pdf", "printer": "Canteen-HP",
+                                                                     "copies": 5}},
+             {"id": "s3", "action": "ooa.google/sheets_read",
+              "args": {"spreadsheet_id": "$sheet_id", "sheet": "Responses"}, "out": {"table": "t"}},
+             {"id": "s4", "action": "ooa.email/send",
+              "args": {"to": "$c.Email", "subject": "Delay",
+                       "body": "Your shipment is delayed. We are on it and will update you within 24 hours.", **MAIL}}],
+            clear="Reply with the portal link, print 5 copies of menu_card.pdf on Canteen-HP, read the Responses tab "
+                  "of the NPS responses Google Sheet and mail the customers.",
+            facts=[["sheet", "Responses"], ["printer", "Canteen-HP"]])
+    r["flow"]["variables"] = [{"name": "help_link", "type": "String", "direction": "input", "required": True},
+                              {"name": "sheet_id", "type": "String", "direction": "input", "required": True}]
+    k = set(kinds(r))
+    assert {"said_link_lost", "made_up_number", "made_up_claim", "made_up_name"} <= k, k
+    r, a = fixed(r)
+    assert a["s1"]["text"] == "Please use https://help.ourfirm.com"
+    assert "help_link" not in json.dumps(r["flow"])
+    assert "copies" not in a["s2"] and "5 copies" not in r["clear"]
+    assert a["s3"]["sheet"].startswith("$") and "within 24 hours" not in a["s4"]["body"]
+    assert ["sheet", "Responses"] not in r["facts"] and ["printer", "Canteen-HP"] in r["facts"]
+    assert "Responses" not in r["clear"] and G.check_record(r) == [], (r["clear"], G.check_record(r))
+
+
+def test_round2_made_up_sql_and_upload_name():
+    """SQL on tables the request never names is the user's (an input that says what it must return); an upload
+    under a folder variable keeps the file's own name and the link step uses the uploaded item."""
+    r = rec("Find the items in the inventory database that are below their reorder level and post them in #ops",
+            [{"id": "s1", "action": "ooa.database/query", "description": "Find items below their reorder level",
+              "args": {"sql": "SELECT sku, qty_on_hand FROM stock WHERE qty_on_hand < reorder_level"},
+              "out": {"table": "items"}}])
+    assert "made_up_sql" in kinds(r)
+    r, a = fixed(r)
+    v = {x["name"]: x for x in r["flow"]["variables"]}[a["s1"]["sql"].lstrip("$")]
+    assert v["direction"] == "input" and "it returns sku, qty_on_hand" in v["description"]
+    assert not G.sql_said("SELECT * FROM WMS.PUBLIC.STOCK", "stock below reorder level from Snowflake")
+    assert G.sql_said("SELECT * FROM gl_cash", "Query gl_cash in the ledger DB")
+    u = rec("upload the new leave policy to onedrive and send all staff a link to it",
+            [{"id": "s1", "action": "ooa.microsoft365/upload_file",
+              "args": {"local_path": "$policy_file", "remote_path": "${remote_folder}/policy_2027.pdf"},
+              "out": {"item_id": "item_id"}},
+             {"id": "s2", "action": "ooa.microsoft365/create_sharing_link",
+              "args": {"item": "${remote_folder}/policy_2027.pdf"}}])
+    u["flow"]["variables"] = [{"name": n, "type": "String", "direction": "input", "required": True}
+                              for n in ("policy_file", "remote_folder")]
+    u, b = fixed(u)
+    assert b["s1"]["remote_path"] == "${remote_folder}/" and b["s2"]["item"] == "id:${item_id}"
+
+
+def test_spreadsheet_name_is_not_a_tab():
+    assert not G.name_said("Responses", "Read the NPS responses sheet.")
+    assert not G.name_said("Responses", "get all answers from our NPS responses Google Sheet")
+    assert G.name_said("Responses", "Read the Responses tab of the 'NPS responses' Google Sheet")
+    assert G.name_said("Register", "invoices.csv ka data Register sheet mein A2 se daalo")
+    assert G.name_said("Log", "Open the Log sheet of fuel_log.xlsx")
+
+
+def test_round3_structure_is_kept():
+    """Fixing details never touches an iterator id, a separator's spaces or the per-item part of a path, and an
+    optional field filled from a column the request never mentions is left out."""
+    r = rec("raise a servicenow ticket for every row in laptop_issues.csv and list the names joined by commas; "
+            "make a folder per change",
+            [{"id": "s1", "action": "ooa.csv/open", "args": {"path": "D:\\IT\\laptop_issues.csv", "session": "i"}},
+             {"id": "s2", "action": "core/loop", "args": {"iterator": "ooa.csv/rows", "iterator_args": {"session": "i"},
+                                                          "as": "row"},
+              "children": [{"id": "s3", "action": "ooa.servicenow/create_record",
+                            "args": {"table": "incident", "fields": {"short_description": "$row.Problem",
+                                                                     "cmdb_ci": "$row.AssetTag"}}}]},
+             {"id": "s4", "action": "ooa.list/join", "args": {"list": "$names", "separator": ", "}},
+             {"id": "s5", "action": "ooa.folder/create", "args": {"path": "D:\\Audit\\Changes\\${chg.number}"}}])
+    r, a = fixed(r)
+    assert a["s2"]["iterator"] == "ooa.csv/rows" and a["s4"]["separator"] == ", "
+    assert "cmdb_ci" not in a["s3"]["fields"]
+    assert a["s5"]["path"].endswith("\\${chg.number}") and a["s5"]["path"].startswith("${"), a["s5"]["path"]
+
+
+def test_round3_shared_item_is_called_what_the_request_calls_it():
+    r = rec("Share the budget draft with the budget owners: put it on OneDrive (Finance/Budget) and send them an "
+            "organisation link, not an attachment.",
+            [{"id": "s1", "action": "ooa.microsoft365/upload_file", "description": "Upload budget_v3.xlsx",
+              "args": {"local_path": "D:\\Finance\\budget_v3.xlsx", "remote_path": "Finance/Budget/budget_v3.xlsx"},
+              "out": {"item_id": "item_id"}},
+             {"id": "s2", "action": "ooa.microsoft365/create_sharing_link",
+              "args": {"item": "Finance/Budget/budget_v3.xlsx"}}],
+            description="Upload the budget draft and email a link.",
+            clear="Upload budget_v3.xlsx to Finance/Budget and email the budget owners a link.")
+    r, a = fixed(r)
+    assert "budget_v3" not in json.dumps(r) and "finance" not in a["s1"]["local_path"].lower(), a["s1"]
+    assert "the budget draft" in r["clear"] or "the workbook" in r["clear"], r["clear"]
+    assert G.check_record(r) == []
 
 
 def test_extra_sft_files_are_grounded():

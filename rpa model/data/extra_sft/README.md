@@ -3,15 +3,15 @@
 Neutral records (`{"kind": "flow" | "rewrite" | "clarify" | ...}`) of `training/sft_setup.RENDER_EXTRA` files that were
 made after the last Colab render, so the PC notebook can train on them even when they are not on Google Drive yet:
 
-- `session_train.jsonl` (730 records: 680 flows + 50 friendly questions): sign in / open once, later steps reuse the
+- `session_train.jsonl` (725 records: 675 flows + 50 friendly questions): sign in / open once, later steps reuse the
   session, sign out / close at the end.
-- `decomposition_train.jsonl` (1269 records: 961 long flows + 308 step-builder parts): 7-16-step business processes
+- `decomposition_train.jsonl` (1263 records: 961 long flows + 302 step-builder parts): 7-16-step business processes
   (finance / AP / HR / IT / sales / ops) across 2-3 apps with sessions, loops, ifs, try / catch and the glue steps
   (table -> to_records -> loop, now -> parse -> difference -> if, rest/request -> json/to_table, OCR -> extract ->
   rename, AI inside email loops, the right ticketing app), each with a clear request and the gold flow; plus single
   parts of those flows asked the way the server's parts builder asks them ("With the current <item>: ...", the
   variables the earlier steps made given as known variables) -> a 1-3 action fragment.
-- `wording_train.jsonl` (1353 records: 1106 flows + 247 questions): messy wording -> clear request + flow: Indian
+- `wording_train.jsonl` (1307 records: 1062 flows + 245 questions): messy wording -> clear request + flow: Indian
   English ("kindly do the needful", "today itself", "one excel", "prepone"), story style, voice-style rambling,
   Hinglish, typos, very short requests; and the same styles with a detail only the user knows left out (which folder,
   who gets it, which rule, which system) -> one question.
@@ -34,7 +34,8 @@ descriptions) only repeat the request and say "the download folder", "the policy
 variable (never "the given folder"); a step-builder part's understand is its request. A value built from a row inside
 text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). Clarify
 records carry "missing". Records the fix cannot make faithful (a made-up Salesforce field, a guessed reply field, two
-made-up folders that would read the same) are dropped: 14 of 3366. After a regenerate, run
+made-up folders that would read the same, a made-up extraction field or reply column) are dropped: 71 of 3366. The fix
+never changes an action, an iterator id, a separator or the per-item part of a path (`${output_folder}\${chg.number}`). After a regenerate, run
 `python training/fix_grounding.py data/extra_sft/*.jsonl` and `python training/grounding_check.py data/extra_sft/*.jsonl`
 (exit 0 = nothing made up).
 Records carry the thinking fields (understand, facts, missing, steps) for render_dataset.py --think.
