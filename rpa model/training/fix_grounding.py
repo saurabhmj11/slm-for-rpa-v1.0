@@ -990,6 +990,7 @@ class PreFix:
         self.uploads()
         self.files_under_folder_vars()
         self.sql_queries()
+        self.round6()
         self.numbers_and_levels()
         self.new_workbook_sheets()
         self.jql()
@@ -1295,6 +1296,105 @@ class PreFix:
                     made[v] = _add_input(self.flow, "_".join(["sql"] + words) if words else "sql_query", text + ".")
                 a[k] = "$" + made[v]
                 self.notes.append(f"made-up SQL -> ${made[v]}")
+
+    def round6(self):
+        """A step, an app or a value the request does not give, and an ask the flow drops:
+        - dropped (no faithful flow without guessing): a Teams post when the request names no app ('post it in
+          Pipeline'), "every time new files come in" done as one upload of every file, "all the X who still have Y"
+          with no filter, an 'add them to their own group' step the request never asks for;
+        - 'their own group' / 'their dept group' is a column of each row ($row.Group / $row.Department), not one
+          fixed group for every user;
+        - a close code, a template placeholder ('{{Customer}}') only the user knows is an input; a mail folder that
+          is the action's default ('Inbox') is dropped;
+        - a column of a table the flow builds that only copies a row field nobody named ('Payer': '$r.Payer') goes;
+        - a merged PDF is not written inside the folder it merges (a re-run would include it): it goes to a folder
+          input;
+        - the SQL input's description lists the columns later steps read from its result ('TOTAL')."""
+        fl, req = self.flow, self.req
+        hay_full = G.norm(req + " " + self.known).replace(".", " ").replace("_", " ").replace("@", " ").replace("-", " ")
+        for kind, where, key, val in G.round6_issues(self.rec, req, self.known, hay_full, fl):
+            if kind == "made_up_app" or kind == "dropped_ask" and where in ("flow", "clear") or \
+                    kind == "made_up_step" and not re.search(r"\bown group|\bdept\b|department|team group", req, re.I):
+                raise Unfixable(f"{kind} {val}")
+        for s, _ in F.walk(fl.get("steps")):
+            if re.search(r"\btheir own group\b", str(s.get("description") or "")) and \
+                    not re.search(r"\bown group|\bdept\b|department|team group|their (?:own )?groups?\b", req, re.I):
+                raise Unfixable("made_up_step their own group")
+        loops = {}
+        for s, _ in F.walk(fl.get("steps")):
+            for c, _ in F.walk(s.get("children")):
+                if s.get("action") == "core/loop":
+                    loops.setdefault(c.get("id"), (s.get("args") or {}).get("as"))
+        placeholders = {}
+        for s, _ in F.walk(fl.get("steps")):
+            action, a = s.get("action") or "", s.get("args")
+            if not isinstance(a, dict):
+                continue
+            g = a.get("group")
+            lv = loops.get(s.get("id"))
+            if re.search(r"\btheir own group\b", str(s.get("description") or "")) and isinstance(g, str) and \
+                    lv and not g.startswith(f"${lv}.") and not G.name_said(g, req):
+                col = "Department" if re.search(r"\bdept\b|department", req, re.I) else "Group"
+                a["group"] = f"${loops[s.get('id')]}.{col}"
+                if g.startswith("$"):
+                    _drop_unused_input(fl, g[1:])
+                self.notes.append(f"'their own group' -> ${loops[s.get('id')]}.{col}")
+            if action == "ooa.outlook_desktop/move_all" and a.get("folder") == "Inbox" and \
+                    not re.search(r"inbox", req, re.I):
+                del a["folder"]
+                self.notes.append("default folder Inbox dropped")
+            f = a.get("fields") if isinstance(a.get("fields"), dict) else {}
+            cc = f.get("close_code")
+            if isinstance(cc, str) and not cc.startswith("$") and not re.search(r"close code|close_code", req, re.I):
+                f["close_code"] = "$" + _add_input(fl, "close_code", "Value of close_code to set on the records.") \
+                    if "close_code" not in {v.get("name") for v in fl.get("variables") or []} else "$close_code"
+                self.notes.append("close code -> $close_code")
+            fd = a.get("find")
+            if action.endswith("word/replace_text") and isinstance(fd, str) and not fd.startswith("$") and \
+                    fd not in req:
+                if fd not in placeholders:
+                    what = re.sub(r"^(?:Fill in|Replace|Put in|Write) ", "", str(s.get("description") or "")).strip(" .")
+                    what = what if what.startswith("the ") else "the " + (what or "value")
+                    base = "placeholder_" + (re.sub(r"\W+", "_", fd).strip("_").lower() or "text")
+                    placeholders[fd] = _add_input(fl, base, f"Placeholder text in the template for {what}.")
+                a["find"] = "$" + placeholders[fd]
+                self.notes.append(f"template placeholder {fd} -> ${placeholders[fd]}")
+            if action == "ooa.pdf/merge" and isinstance(a.get("folder"), str) and isinstance(a.get("target"), str):
+                tgt = a["target"]
+                folder, name = G.path_parts(tgt)[0], G.path_parts(tgt)[1]
+                if folder.rstrip("\\").lower() == a["folder"].rstrip("\\").lower() and G.norm(tgt) not in G.norm(req):
+                    var = _add_input(fl, "output_folder", f"Folder to save {name} in (not the folder of the PDFs "
+                                                          f"to merge).")
+                    _replace_everywhere(fl, tgt, "${" + var + "}\\" + name)
+                    self.notes.append(f"merged file out of the merged folder -> ${{{var}}}\\{name}")
+        hay_cols = hay_full
+        bad = G.made_up_columns(fl, hay_cols, self.rec.get("variables") is not None)
+        tabs = G.table_columns(fl)
+        for t, c in bad:
+            ct, rows = tabs.get(t, (None, []))
+            if ct is not None:
+                cols = (ct.get("args") or {}).get("columns") or []
+                ct["args"]["columns"] = [x for x in cols if x != c]
+                if not ct["args"]["columns"]:
+                    raise Unfixable(f"made_up_column all of {t}")
+            for vals in rows:
+                vals.pop(c, None)
+                if not vals:
+                    raise Unfixable(f"made_up_column all of {t}")
+            self.notes.append(f"made-up column {c} of {t} dropped")
+        for sid, var, col in G.sql_result_columns(fl):
+            for v in fl.get("variables") or []:
+                if v.get("name") == var:
+                    d = str(v.get("description") or "").rstrip(".")
+                    m = re.search(r"\(it returns ([^;)]*)", d)
+                    if m:
+                        d = d[:m.end(1)] + ", " + col + d[m.end(1):]
+                    elif d.endswith(")"):
+                        d = d[:-1] + "; it returns " + col + ")"
+                    else:
+                        d += f" (it returns {col})"
+                    v["description"] = d + "."
+                    self.notes.append(f"SQL input {var} lists the column {col}")
 
     def shared_item_name(self):
         """'Upload the budget draft and email a link.' whose upload reads $finance_path ('the finance workbook',
@@ -1619,6 +1719,23 @@ TEXT_FIXES = [
     (r"\bthe prices?\b", "the rate", r"pr+ice|cost|^(?![\s\S]*\brate\b)"),
     (r"\s*\(\s*\)", "", r"^$"),
     (r"\b(each|every) (new )?(scanned )?PDFs\b", r"\1 \2\3PDF", r"^$"),
+    # round 6: facts a text states that the request never gives (grounding_check.FACT_PHRASES)
+    (r"\bERP ", "", r"\berp\b"),
+    (r"\bsend (\S+) the count and (?:the )?hash\b", r"let \1 know", r"\bcount\b|\bhash\b"),
+    (r"\b(Email [\w .@-]+?) the count and the hash\b", r"\1 the result", r"\bcount\b|\bhash\b"),
+    (r"\bthe count and the hash\b", "the result", r"\bcount\b|\bhash\b"),
+    (r"\bbank (statements?)\b", r"\1", r"bank"),
+    (r"\bthe partner API\b", "the API", r"partner"),
+    (r"\bthe partner accepted\b", "the API accepted", r"partner"),
+    (r"\bwith the partner secret\b", "with the shared secret", r"partner"),
+    (r"\bwith the partner\b", "for the API", r"partner"),
+    (r"\bthe (?:EDI |bank |)partner's ", "the ", r"partner"),
+    (r"(?<![\w@.$-])partner (?=SFTP|FTP|server|portal)", "", r"partner"),
+    (r"\bsalesperson\b", "person", r"\bsales"),
+    (r"\bsalespeople\b", "people", r"\bsales"),
+    (r"\bwhose Achieved is (?:below|less than|under) (?:their )?Target\b", "who is below target", r"achiev"),
+    (r"\s*Let's talk about the plan\.", "", r"\btalk\b"),
+    (r"\s*Please approve or reject\.", "", r"approv|reject"),
     # the request's own words for a place
     (r"\b(the|which) website\b", r"\1 portal", r"^(?![\s\S]*\bportal\b)|\bwebsite\b"),
     # file types a question / understand adds
@@ -1673,7 +1790,7 @@ def fix_words(rec, extra_subs, notes):
             t = p.sub(r, t)
         if t != o:
             t = re.sub(r"\s{2,}", " ", t).strip()
-            t = re.sub(r"\s+([,.;:])", r"\1", t)
+            t = re.sub(r"\s+([,.;:])(?![\w*])", r"\1", t)
             t = re.sub(r"\bthe the\b", "the", t)
             t = re.sub(r"(^|[.!?]\s+)the ", lambda m: m.group(1) + "The ", t)
             if o[:1].isupper() and t[:1].islower():
@@ -1735,6 +1852,45 @@ def fix_words(rec, extra_subs, notes):
         notes.append("clear says the attendees get the update")
 
 
+def round6_texts(rec, notes):
+    """A schedule fact the request does not give goes; the rewrite names no file the flow makes as if it were the
+    user's ('as a PDF (C:\\Admin\\x.pdf)'); a clarify's understand keeps the request's words ('the spreadsheet
+    thing') and its schedule ('every evening')."""
+    req = str(rec.get("request") or "")
+    if isinstance(rec.get("facts"), list):
+        keep = [f for f in rec["facts"] if not (isinstance(f, list) and len(f) == 2 and f[0] == "schedule" and
+                                                 not G.schedule_said(f[1], req))]
+        if len(keep) != len(rec["facts"]):
+            notes.append("unsaid schedule fact dropped")
+            rec["facts"] = keep
+
+    def unparen(t):
+        return G._PAREN_PATH.sub(lambda m: m.group(0) if G.norm(m.group(1)) in G.norm(req) else "", t)
+    for k in ("clear", "understand"):
+        if isinstance(rec.get(k), str) and not (k == "understand" and rec.get("variables") is not None):
+            new = unparen(rec[k])
+            if new != rec[k]:
+                rec[k] = new
+                notes.append(f"{k}: made file path dropped")
+    fl = rec.get("flow")
+    if isinstance(fl, dict) and isinstance(fl.get("description"), str):
+        fl["description"] = unparen(fl["description"])
+    if rec.get("kind") == "clarify" and isinstance(rec.get("understand"), str):
+        u = rec["understand"]
+        m = re.search(r"\bthe (\w+) th+ing\b", req, re.I)
+        if m:
+            u = re.sub(r"\bthe (\w+) thing\b", lambda x: x.group(0) if re.search(
+                r"\b" + re.escape(x.group(1)) + r" th+ing", req, re.I) else f"the {m.group(1).lower()} thing", u)
+        clean = G._FILE.sub(" ", G._WINPATH.sub(" ", G._URL.sub(" ", req)))
+        sm = re.search(r"\bevery (?:evening|morning|day|week|month|friday|monday)\b|\bdaily\b", clean, re.I)
+        if sm and sm.group(0).lower() not in u.lower():
+            head, sep, tail = u.partition(". Not said:")
+            u = head.rstrip(". ") + " " + sm.group(0).lower() + (sep + tail if sep else ".")
+        if u != rec["understand"]:
+            rec["understand"] = u
+            notes.append("clarify understand keeps the request's words")
+
+
 def fix_record(rec):
     """Fix one record in place; returns the notes (empty when nothing changed). Raises Unfixable for a record the
     fix cannot make faithful cleanly."""
@@ -1752,6 +1908,7 @@ def fix_record(rec):
     if stale:
         rec["facts"] = [f for f in rec["facts"] if not (isinstance(f, list) and len(f) == 2 and tuple(f) in stale)]
         notes.append(f"stale facts dropped {sorted(stale)}")
+    round6_texts(rec, notes)
     if json.dumps(rec, sort_keys=True) != before and not notes:
         notes = ["texts"]
     left = G.check_record(rec)

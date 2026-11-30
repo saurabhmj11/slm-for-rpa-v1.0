@@ -709,7 +709,173 @@ FACT_PHRASES = [(re.compile(p, re.I), re.compile(g, re.I)) for p, g in (
     (r"\bopen shipments?\b", r"open[ _]shipment"),
     (r"\bshipment is delayed\b", r"^(?![\s\S]*exception)"),
     (r"\bprices?\b", r"pr+ice|cost|^(?![\s\S]*\brate\b)[\s\S]*pricing"),
+    (r"(?-i:\bERP\b)", r"\berp\b"),
+    (r"\bthe count and (?:the )?hash\b", r"\bcount\b|\bhash\b"),
+    (r"\bbank statements?\b", r"bank"),
+    (r"(?<![\w@.-])partner(?![\w@-])", r"partner"),
+    (r"\bsalespe(?:rson|ople)\b", r"\bsales"),
+    (r"\bwhose Achieved\b", r"achiev"),
+    (r"\blet's talk\b", r"\btalk\b"),
+    (r"\bapprove or reject\b", r"approv|reject"),
+    (r"\btheir own group\b", r"\bown group|\bdept\b|department|\bteam group|their (?:own |dept |team )?groups?\b"),
 )]
+# a schedule fact is said only by a schedule of the same kind in the request (not by a file 'daily_receipts.csv',
+# a folder C:\Backups\Daily or a meeting 'Weekly Sales Review')
+SCHEDULE_UNITS = (
+    ("friday", r"friday|shukravar"), ("monday", r"monday|somvar"), ("morning", r"morning|subah"),
+    ("evening", r"evening|shaam"), ("hour", r"every hour|hourly|har ghant"),
+    ("month", r"monthly|every month|each month|month[- ]end|har mahin"),
+    ("week", r"(?-i:\b[Ww]eekly\b(?! [A-Z]))|every week|each week|once a week|har haft"),
+    ("da", r"\bdaily\b|every ?day|each day|har din|\broz\b"),
+)
+
+
+def schedule_said(value, request):
+    """Does the request give the schedule of a 'schedule' fact (Every Friday, Daily at 8, Weekly)?"""
+    req = _FILE.sub(" ", _WINPATH.sub(" ", _URL.sub(" ", str(request or ""))))
+    req = re.sub(r"'[^']*'|\"[^\"]*\"", " ", req)
+    v = str(value or "").lower()
+    units = [(u, g) for u, g in SCHEDULE_UNITS if u in v]
+    if not units:
+        return True
+    return all(re.search(g, req, re.I) for u, g in units[:1])
+
+
+# a step the request does not ask for, a value only the user knows, an ask the flow drops (round 6)
+_NEW_FILES_ASK = re.compile(r"\b(?:every time|whenever) (?:a )?new [\w*. ]{0,12}files? (?:comes?|arrives?|lands?)|"
+                            r"\bnew files (?:come|arrive|land)", re.I)
+_WHO_FILTER = re.compile(r"\b(?:all|every|each) (?:the |of the )?\w+ who (?:still |already )?(?:have|has|are|is)\b", re.I)
+_PAREN_PATH = re.compile(r" \(((?:[A-Za-z]:\\|\\\\)[^()\s]+)\)")
+_APP_SAID = {"ooa.microsoft365/teams_message": r"\bteams\b|microsoft|\bm365\b|office 365"}
+
+
+def _said_col(col, hay_full):
+    if _bounded(str(col).lower(), hay_full):
+        return True
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])|_", " ", str(col)).lower().split()
+    return bool(words) and all(_fuzzy_said(w, hay_full) or _fuzzy_said(w.rstrip("s"), hay_full) for w in words)
+
+
+def table_columns(fl):
+    """{table variable: (create step, [add_row value dicts])} of the tables a flow builds row by row."""
+    out = {}
+    for s, _ in F.walk(fl.get("steps")):
+        if (s.get("action") or "").endswith("datatable/create_table") and isinstance((s.get("out") or {}).get("table"), str):
+            out.setdefault(s["out"]["table"], [None, []])[0] = s
+    for s, _ in F.walk(fl.get("steps")):
+        a = s.get("args") or {}
+        if (s.get("action") or "").endswith("datatable/add_row") and isinstance(a.get("values"), dict):
+            t = re.sub(r"^\$\{?|\}$", "", str(a.get("table") or ""))
+            out.setdefault(t, [None, []])[1].append(a["values"])
+    return out
+
+
+def made_up_columns(fl, hay_full, part=False):
+    """Columns of a table the flow builds that the request never names and that only copy a row field of the same
+    name ('Payer': '$r.Payer' for "reference and amount"), or that no row ever fills: [(table, column)]."""
+    out = []
+    for t, (ct, rows) in table_columns(fl).items():
+        cols = [c for c in ((ct or {}).get("args") or {}).get("columns") or [] if isinstance(c, str)]
+        keys = set()
+        for vals in rows:
+            for k, v in vals.items():
+                keys.add(k)
+                if isinstance(v, str) and re.fullmatch(r"\$\{?\w+\." + re.escape(k) + r"\}?", v.strip()) and \
+                        not _said_col(k, hay_full):
+                    out.append((t, k))
+        for c in cols:
+            if (rows or part) and c not in keys and not _said_col(c, hay_full) and (t, c) not in out:
+                out.append((t, c))
+    return out
+
+
+def sql_result_columns(fl):
+    """Columns later steps read from the result of a query that is an input ($sql_...) but that the input's
+    description does not list: [(step id, variable, column)]."""
+    desc = {v.get("name"): str(v.get("description") or "") for v in fl.get("variables") or [] if isinstance(v, dict)}
+    tables = {}
+    for s, _ in F.walk(fl.get("steps")):
+        a, o = s.get("args") or {}, s.get("out") or {}
+        if (s.get("action") or "").startswith(SQL_TOOLKITS):
+            for k in SQL_ARGS & set(a):
+                m = re.fullmatch(r"\$\{?(\w+)\}?", str(a[k]).strip())
+                if m and m.group(1) in desc:
+                    for ov in o.values():
+                        if isinstance(ov, str):
+                            tables[ov] = m.group(1)
+    out = []
+    for s, _ in F.walk(fl.get("steps")):
+        a = s.get("args") or {}
+        t = re.sub(r"^\$\{?|\}$", "", str(a.get("table") or ""))
+        if t in tables and isinstance(a.get("column"), str) and not a["column"].startswith("$"):
+            col, var = a["column"], tables[t]
+            if not re.search(r"(?<![\w])" + re.escape(col) + r"(?![\w])", desc[var]):
+                out.append((s.get("id"), var, col))
+    return out
+
+
+def round6_issues(rec, req, known, hay_full, fl):
+    out = []
+    for f in rec.get("facts") or []:
+        if isinstance(f, (list, tuple)) and len(f) == 2 and f[0] == "schedule" and not schedule_said(f[1], req):
+            out.append(("made_up_schedule", "facts", "schedule", str(f[1])))
+    if fl:
+        for t, c in made_up_columns(fl, hay_full, rec.get("variables") is not None):
+            out.append(("made_up_column", t, "columns", c))
+        for sid, var, col in sql_result_columns(fl):
+            out.append(("sql_column_unlisted", sid, var, col))
+        has_filter = False
+        for s, _ in F.walk(fl.get("steps")):
+            action, a, sid = s.get("action") or "", s.get("args") or {}, s.get("id")
+            desc = str(s.get("description") or "")
+            if action == "core/if" or "filter" in action or "where" in json.dumps(a).lower():
+                has_filter = True
+            if action == "ooa.outlook_desktop/move_all" and a.get("folder") == "Inbox" and \
+                    not re.search(r"inbox", req, re.I):
+                out.append(("made_up_value", sid, "folder", "Inbox"))     # the action's own default, not said
+            fields = a.get("fields") if isinstance(a.get("fields"), dict) else {}
+            cc = fields.get("close_code")
+            if isinstance(cc, str) and not cc.startswith("$") and not re.search(r"close code|close_code", req, re.I):
+                out.append(("made_up_value", sid, "close_code", cc))
+            if action.endswith("word/replace_text") and isinstance(a.get("find"), str) and \
+                    not a["find"].startswith("$") and a["find"] not in req:
+                out.append(("made_up_value", sid, "find", a["find"]))      # a placeholder only the template knows
+            if action in _APP_SAID and not re.search(_APP_SAID[action], req + " " + known, re.I) and \
+                    rec.get("variables") is None:
+                out.append(("made_up_app", sid, "action", action))
+            if action == "ooa.pdf/merge" and isinstance(a.get("folder"), str) and isinstance(a.get("target"), str):
+                tgt = a["target"]
+                if path_parts(tgt)[0].rstrip("\\").lower() == a["folder"].rstrip("\\").lower() and \
+                        norm(tgt) not in norm(req):
+                    out.append(("made_up_path", sid, "target", tgt))   # the merged file inside the merged folder
+            if re.search(r"\btheir own group\b", desc) and isinstance(a.get("group"), str) and \
+                    not a["group"].startswith("$row.") and not a["group"].startswith("$r."):
+                out.append(("made_up_step", sid, "group", a["group"]))    # one fixed group for 'their own group'
+        if _WHO_FILTER.search(req) and not has_filter and not re.search(r"\bare listed\b|\beach gets\b", req):
+            out.append(("dropped_ask", "flow", "", _WHO_FILTER.search(req).group(0)))
+    if _NEW_FILES_ASK.search(req) and isinstance(rec.get("clear"), str) and \
+            not re.search(r"\bnew\b", rec["clear"], re.I):
+        out.append(("dropped_ask", "clear", "", _NEW_FILES_ASK.search(req).group(0)))
+    for where in ("clear", "understand"):
+        t = rec.get(where)
+        if isinstance(t, str) and not (where == "understand" and rec.get("variables") is not None):
+            for m in _PAREN_PATH.finditer(t):
+                if norm(m.group(1)) not in norm(req):
+                    out.append(("text_detail", where, "", m.group(1)))   # a file the flow makes, named as the user's
+    if isinstance(fl, dict) and isinstance(fl.get("description"), str):
+        for m in _PAREN_PATH.finditer(fl["description"]):
+            if norm(m.group(1)) not in norm(req):
+                out.append(("text_detail", "flow.description", "", m.group(1)))
+    if rec.get("kind") == "clarify" and isinstance(rec.get("understand"), str):
+        u = rec["understand"]
+        for m in re.finditer(r"\bthe (\w+) thing\b", u):
+            if not re.search(r"\b" + re.escape(m.group(1)) + r" th+ing", req, re.I):
+                out.append(("text_changed", "understand", "", m.group(0)))
+        m = re.search(r"\bevery (?:evening|morning|day|week|month|friday|monday)\b|\bdaily\b",
+                      _FILE.sub(" ", _WINPATH.sub(" ", _URL.sub(" ", req))), re.I)
+        if m and m.group(0).lower() not in u.lower():
+            out.append(("dropped_ask", "understand", "", m.group(0)))
+    return out
 # the free text a step sends (a ticket, a message, an email)
 SENT_KEYS = {"subject", "body", "message", "text", "description", "short_description", "summary", "notes",
              "comment", "title", "close_notes", "work_notes"}
@@ -1111,6 +1277,7 @@ def word_issues(rec):
     m = _REQUEST_TEMPLATE.search(req)
     if m:
         out.append(("text_style", "request", "", m.group(0)))
+    out += round6_issues(rec, req, known, hay_full, fl)
     return out
 
 

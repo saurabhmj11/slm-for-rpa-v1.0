@@ -3,15 +3,15 @@
 Neutral records (`{"kind": "flow" | "rewrite" | "clarify" | ...}`) of `training/sft_setup.RENDER_EXTRA` files that were
 made after the last Colab render, so the PC notebook can train on them even when they are not on Google Drive yet:
 
-- `session_train.jsonl` (725 records: 675 flows + 50 friendly questions): sign in / open once, later steps reuse the
+- `session_train.jsonl` (717 records: 667 flows + 50 friendly questions): sign in / open once, later steps reuse the
   session, sign out / close at the end.
-- `decomposition_train.jsonl` (1263 records: 961 long flows + 302 step-builder parts): 7-16-step business processes
+- `decomposition_train.jsonl` (1217 records: 921 long flows + 296 step-builder parts): 7-16-step business processes
   (finance / AP / HR / IT / sales / ops) across 2-3 apps with sessions, loops, ifs, try / catch and the glue steps
   (table -> to_records -> loop, now -> parse -> difference -> if, rest/request -> json/to_table, OCR -> extract ->
   rename, AI inside email loops, the right ticketing app), each with a clear request and the gold flow; plus single
   parts of those flows asked the way the server's parts builder asks them ("With the current <item>: ...", the
   variables the earlier steps made given as known variables) -> a 1-3 action fragment.
-- `wording_train.jsonl` (1307 records: 1062 flows + 245 questions): messy wording -> clear request + flow: Indian
+- `wording_train.jsonl` (1303 records: 1058 flows + 245 questions): messy wording -> clear request + flow: Indian
   English ("kindly do the needful", "today itself", "one excel", "prepone"), story style, voice-style rambling,
   Hinglish, typos, very short requests; and the same styles with a detail only the user knows left out (which folder,
   who gets it, which rule, which system) -> one question.
@@ -53,10 +53,22 @@ and the known variables) sends no sentence that names something else without car
 is CSV text (`ooa.datatable/to_csv_text`; Slack shows tags as text). A value built from a row inside
 text is written `${row.Name}` (`D:\out\${row.Name}.txt`; a bare `$row.Name` inside text is sent literally). Clarify
 records carry "missing". Records the fix cannot make faithful (a made-up Salesforce field, a guessed reply field, two
-made-up folders that would read the same, a made-up extraction field or reply column) are dropped: 71 of 3366. The fix
+made-up folders that would read the same, a made-up extraction field or reply column, a Teams post when the request
+names no app, "every time new files come in" done as one upload of everything, "all the X who still have Y" with no
+filter, an unasked "their own group" step, a table whose columns are all made up) are dropped: 129 of 3366. The fix
 never changes an action (except to_html -> to_csv_text for Slack), an iterator id, a separator or the per-item part of a path (`${output_folder}\${chg.number}`). After a regenerate, run
 `python training/fix_grounding.py data/extra_sft/*.jsonl` and `python training/grounding_check.py data/extra_sft/*.jsonl`
 (exit 0 = nothing made up).
+Also: a "schedule" fact is kept only when the request gives that schedule (not from daily_receipts.csv,
+C:\Backups\Daily or a 'Weekly Sales Review' meeting); "their own / dept group" is a column of each row
+(`$row.Group` / `$row.Department`), not one fixed group; a close code and a template placeholder (`{{Customer}}`) only
+the user knows are inputs; a mail folder that is the action's default (Inbox) is left out; a table the flow builds has
+no column that only copies a row field nobody named (`Payer`); a merged PDF goes to an `${output_folder}`, not into the
+folder it merges; the description of a SQL input lists the columns later steps read from its result, in their case
+(`it returns TOTAL`); texts say no ERP, partner, bank statement, salesperson, "whose Achieved is below Target", "Let's
+talk about the plan.", "Please approve or reject." or "the count and hash" the request does not; the rewrite names no
+file the flow makes as if it were the user's ("as a PDF (C:\Admin\x.pdf)"); a clarify's understand keeps the
+request's own words ("the spreadsheet thing") and its schedule ("every evening").
 Records carry the thinking fields (understand, facts, missing, steps) for render_dataset.py --think.
 
 `training/local/data_pc.py` uses a file from here only when Drive's `sft/` does not have it (Drive's upload wins), and

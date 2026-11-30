@@ -523,6 +523,115 @@ def test_round5_html_table_is_not_posted_to_slack():
     assert G.check_record(r) == []
 
 
+def test_round6_columns_values_and_schedules():
+    """A table column that only copies a row field nobody named goes ('Payer'); a SQL input lists the column read
+    from its result ('TOTAL', also when the query wrote 'total'); a close code and a template placeholder are inputs;
+    the default Inbox is left out; a merged PDF is not written into the merged folder; a schedule fact needs the
+    request's schedule; 'their own group' is a row column."""
+    r = rec("download daily_receipts.csv, then UPDATE ar_invoices to paid where reference and amount match; "
+            "unmatched ones go to unapplied_cash.csv",
+            [{"id": "s1", "action": "ooa.datatable/create_table", "args": {"columns": ["Reference", "Amount", "Payer"]},
+              "out": {"table": "unmatched"}},
+             {"id": "s2", "action": "core/loop", "args": {"over": "$receipts", "as": "r"}, "children": [
+                 {"id": "s3", "action": "ooa.datatable/add_row", "args": {"table": "$unmatched", "values": {
+                     "Reference": "$r.Reference", "Amount": "$r.Amount", "Payer": "$r.Payer"}}}]}],
+            facts=[["schedule", "daily"]])
+    assert {"made_up_column", "made_up_schedule"} <= set(kinds(r)), kinds(r)
+    r, a = fixed(r)
+    assert a["s1"]["columns"] == ["Reference", "Amount"] and "Payer" not in a["s3"]["values"]
+    assert r["facts"] == [] and G.check_record(r) == []
+    assert G.schedule_said("Every Monday", "Each Monday: download it") and \
+        not G.schedule_said("daily", "Each Monday: download daily_receipts.csv") and \
+        not G.schedule_said("Weekly", "move the Weekly Sales Review meeting") and \
+        not G.schedule_said("Daily", "clean C:\\Backups\\Daily")
+    q = rec("Get yesterday's invoiced total from Snowflake and post it in #finance on Slack",
+            [{"id": "s1", "action": "ooa.snowflake/execute_statement", "description": "Query the invoiced total",
+              "args": {"sql": "SELECT SUM(amount) AS total FROM SALES.PUBLIC.INVOICES WHERE invoice_date = "
+                              "CURRENT_DATE - 1"}, "out": {"table": "result"}},
+             {"id": "s2", "action": "ooa.datatable/column_to_list", "args": {"table": "$result", "column": "TOTAL"}}])
+    q, b = fixed(q)
+    v = {x["name"]: x["description"] for x in q["flow"]["variables"]}
+    assert b["s1"]["sql"].startswith("$") and "TOTAL" in v[b["s1"]["sql"][1:]], v
+    t = rec("close out all the incidents resolved for over three days; move the out-of-office replies into Deleted "
+            "Items; merge all PDFs in C:\\Legal\\Annexures into annexures_combined.pdf and upload it; fill "
+            "D:\\t.docx for each customer",
+            [{"id": "s1", "action": "ooa.servicenow/update_record", "args": {"fields": {"state": "7",
+              "close_code": "Solved (Permanently)"}}},
+             {"id": "s2", "action": "ooa.outlook_desktop/move_all", "args": {"folder": "Inbox",
+              "subject_contains": "Out of office", "to_folder": "Deleted Items"}},
+             {"id": "s3", "action": "ooa.pdf/merge", "args": {"folder": "C:\\Legal\\Annexures", "pattern": "*.pdf",
+              "target": "C:\\Legal\\Annexures\\annexures_combined.pdf"}},
+             {"id": "s4", "action": "ooa.word/replace_text", "description": "Fill in the customer",
+              "args": {"find": "{{Customer}}", "replace_with": "$b.customer"}}])
+    assert {("made_up_value", "close_code"), ("made_up_value", "folder"), ("made_up_value", "find"),
+            ("made_up_path", "target")} <= {(k, key) for k, _, key, _ in G.check_record(t)}
+    t, c = fixed(t)
+    assert c["s1"]["fields"]["close_code"] == "$close_code" and "folder" not in c["s2"], c
+    assert c["s3"]["target"] == "${output_folder}\\annexures_combined.pdf" and \
+        c["s4"]["find"] == "$placeholder_customer" and G.check_record(t) == []
+    o = rec("make okta accounts for everyone in interns.csv, put them in Interns + their dept group",
+            [{"id": "s1", "action": "core/loop", "args": {"as": "row"}, "children": [
+                {"id": "s2", "action": "ooa.okta/add_user_to_group", "description": "Add them to their own group",
+                 "args": {"group": "Interns-2026", "user": "$user_id"}}]}])
+    o, d = fixed(o)
+    assert d["s2"]["group"] == "$row.Department" and G.check_record(o) == []
+
+
+def test_round6_unasked_steps_apps_and_words():
+    """Dropped: a Teams post the request names no app for, an unasked 'their own group' step, "every time new files
+    come in" done as one upload of all files, "all the X who still have Y" with no filter. Texts lose ERP, partner,
+    salesperson, 'Please approve or reject.', 'Let's talk about the plan.'; a clarify keeps 'the spreadsheet thing'
+    and 'every evening'; the rewrite names no file the flow makes."""
+    def dropped(r):
+        try:
+            FX.fix_record(r)
+        except FX.Unfixable:
+            return True
+        return False
+    assert dropped(rec("score the leads and if 75 or higher post it in Pipeline",
+                       [{"id": "s1", "action": "ooa.microsoft365/teams_message",
+                         "args": {"team_name": "$team_name", "channel_name": "Pipeline", "message": "Hot"}}]))
+    assert dropped(rec("add each one to Interns", [{"id": "s1", "action": "core/loop", "args": {"as": "row"},
+                       "children": [{"id": "s2", "action": "ooa.okta/add_user_to_group",
+                                     "description": "Add them to their own group", "args": {"group": "$row.Team"}}]}]))
+    assert dropped(rec("Every time new files come into C:\\GST I upload them to SharePoint",
+                       [{"id": "s1", "action": "ooa.file/list", "args": {"folder": "C:\\GST"}}],
+                       clear="Upload every file in C:\\GST to SharePoint."))
+    assert dropped(rec("send a mail to all the leavers who still have a laptop listed in Admin/assets.xlsx",
+                       [{"id": "s1", "action": "core/loop", "args": {"as": "r"}, "children": [
+                           {"id": "s2", "action": "core/log", "args": {"message": "${r.Email}"}}]}]))
+    r = rec("Dump the payments into D:\\p.csv, upload it to the SFTP and let Alerts know; for every claim "
+            "over 25,000 email the manager; mail each person below target",
+            [{"id": "s1", "action": "ooa.email/send", "description": "Email the manager",
+              "args": {"to": "$c.Mgr", "subject": "Claim", "body": "${c.Name} claimed ${c.Amt}. Please approve or "
+                       "reject.", **MAIL}},
+             {"id": "s2", "action": "ooa.email/send", "description": "Email them their gap",
+              "args": {"to": "$p.Email", "subject": "Target", "body": "You are at ${p.A}. Let's talk about the plan.",
+                       **MAIL}}],
+            clear="Export the payments from the ERP database to D:\\p.csv, upload it to the partner SFTP "
+                  "server and send Alerts the count and hash; for each salesperson whose Achieved is below Target, "
+                  "email them.")
+    assert {"made_up_fact"} <= set(kinds(r))
+    r, a = fixed(r)
+    assert r["clear"] == ("Export the payments from the database to D:\\p.csv, upload it to the SFTP server "
+                          "and let Alerts know; for each person who is below target, email them."), r["clear"]
+    assert a["s1"]["body"] == "${c.Name} claimed ${c.Amt}." and a["s2"]["body"] == "You are at ${p.A}.", a
+    c = {"kind": "clarify", "request": "update the spreadsheet thing with the new Salesforce leads every evening",
+         "missing": ["sheet"], "question": "Which sheet or file do you mean?",
+         "understand": "Add the new leads from Salesforce to the excel thing. Not said: which sheet."}
+    assert {"text_changed", "dropped_ask"} <= set(kinds(c))
+    FX.fix_record(c)
+    assert c["understand"] == "Add the new leads from Salesforce to the spreadsheet thing every evening. Not said: " \
+                              "which sheet.", c["understand"]
+    w = rec("Please convert C:\\Admin\\c.docx into PDF format and send it to a@ourfirm.com",
+            [{"id": "s1", "action": "ooa.word/save_as", "args": {"path": "C:\\Admin\\c.pdf", "format": "pdf"}}],
+            clear="Save C:\\Admin\\c.docx as a PDF (C:\\Admin\\c.pdf) and email it to a@ourfirm.com.")
+    assert "text_detail" in kinds(w)
+    w, _ = fixed(w)
+    assert "(C:\\Admin\\c.pdf)" not in w["clear"] and G.check_record(w) == [], w["clear"]
+    assert FX.round6_texts(w, []) is None and FX.G._PAREN_PATH.sub("", "a PDF (C:\\Admin\\c.pdf)") == "a PDF"
+
+
 def test_extra_sft_files_are_grounded():
     """The shipped files: no made-up detail, no bare reference in text, every clarify has 'missing', and the fix
     has nothing left to do."""
