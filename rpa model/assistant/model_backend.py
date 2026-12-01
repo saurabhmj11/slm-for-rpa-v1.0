@@ -181,6 +181,18 @@ class AnswerWatch:
         return False
 
 
+PLAN_LINES = 40          # AnswerWatch: a plan longer than this is a runaway answer
+PARTS_PLAN_LINES = 22    # ... when the caller builds a long plan in parts (on_plan given): a real plan is under 20
+                         # lines (training answers), and one past 22 lines that never reached "Flow:" is a runaway; at
+                         # 40 lines it had cost about 11 s on CPU before the stop
+
+
+def plan_line_limit(on_plan):
+    """AnswerWatch's max_plan_lines for an answer: PARTS_PLAN_LINES when the caller builds long plans in parts (it
+    passes on_plan: smart / ultra), else PLAN_LINES (fast mode's answers are watched as before)."""
+    return PARTS_PLAN_LINES if on_plan is not None else PLAN_LINES
+
+
 class Guards:
     """Several guards pushed together (each has push(tok) -> bool and reason); reason / kind come from the one that
     stopped. kind: "loop" (RepetitionGuard always) or what the guard says (AnswerWatch: "loop" or "plan")."""
@@ -377,7 +389,8 @@ class NanochatLocal:
         reply, given (e.g. a plan and "Flow:"): the model continues it, and the text returned starts with it."""
         use_guard = self.guard_enabled if guard is None else guard
         prefix = prefix or ""
-        g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix)) if use_guard else (
+        g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix,
+                                                  max_plan_lines=plan_line_limit(on_plan))) if use_guard else (
             Guards(AnswerWatch(self._decode1, on_plan, prefix=prefix, max_plan_lines=10 ** 6, max_same_line=10 ** 6,
                                max_same_id=10 ** 6)) if on_plan is not None else None)
         prompt = self._prompt(text) + (self.tok.encode(prefix) if prefix else [])
@@ -442,7 +455,8 @@ class NanochatLocal:
             attempt = int(it.get("attempt", 0) or 0)
             prefix = it.get("prefix") or ""
             on_plan = it.get("on_plan")
-            g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix)) if self.guard_enabled else (
+            g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix,
+                                                      max_plan_lines=plan_line_limit(on_plan))) if self.guard_enabled else (
                 Guards(AnswerWatch(self._decode1, on_plan, prefix=prefix, max_plan_lines=10 ** 6, max_same_line=10 ** 6,
                                    max_same_id=10 ** 6)) if on_plan is not None else None)
             prompt = self._prompt(it["prompt"]) + (self.tok.encode(prefix) if prefix else [])

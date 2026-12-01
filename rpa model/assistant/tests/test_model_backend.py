@@ -302,6 +302,94 @@ def test_batched_decode_matches_one_prompt():
             assert r.reason == "max_tokens"
 
 
+def _tiny_model():
+    nd = os.environ.get("OOA_NANOCHAT_DIR")
+    try:
+        import torch
+    except ImportError:
+        raise Skip("needs torch")
+    if not nd:
+        raise Skip("set OOA_NANOCHAT_DIR")
+    os.environ.setdefault("NANOCHAT_DTYPE", "float32")
+    sys.path.insert(0, str(Path(nd).resolve()))
+    from nanochat.gpt import GPT, GPTConfig
+    torch.manual_seed(0)
+    cfg = GPTConfig(sequence_len=256, vocab_size=96, n_layer=4, n_head=2, n_kv_head=2, n_embd=64, window_pattern="SL")
+    with torch.device("meta"):
+        model = GPT(cfg)
+    model.to_empty(device="cpu")
+    model.init_weights()
+    for prm in model.parameters():
+        prm.data.add_(0.02 * torch.randn_like(prm))
+    model.eval()
+    return model
+
+
+def test_batched_decode_shared_prefill_and_finish_order():
+    """Prompts that start like an earlier prompt of the batch (a given answer start, the understander's start) are
+    prefilled only past the shared tokens, and rows that finish first (here the first row) leave the cache by moving
+    a running row into their slot instead of copying the whole cache: the answers stay exactly the one-prompt
+    decoder's, greedy and sampled (tiny random nanochat model, needs torch and OOA_NANOCHAT_DIR)."""
+    model = _tiny_model()
+    import torch
+    import constrained as C
+    base = [1 + (i * 7) % 90 for i in range(150)]
+    prompts = [base, base + [5, 9, 13, 17], base[:120], [2 + (i * 5) % 90 for i in range(170)], base + [5, 9]]
+    lens = [4, 20, 9, 14, 6]                          # the first row finishes first, others in mixed order
+    for temp, seed in ((0.0, 1), (0.8, 5)):
+        one = [C.generate(model, p, None, 24, temp, 50, seed + k, set(), lambda t: "x")[0]
+               for k, p in enumerate(prompts)]
+        rows = [C.BatchRow(p, lens[k], temp, seed + k, top_k=50) for k, p in enumerate(prompts)]
+        calls = {"n": 0}
+        real = C._prefill_from
+
+        def counted(*a, **k):
+            calls["n"] += 1
+            return real(*a, **k)
+        C._prefill_from = counted
+        try:
+            C.generate_batch(model, rows, set(), lambda t: "x")
+        finally:
+            C._prefill_from = real
+        assert calls["n"] == 3, calls                  # base + 4 tokens, base[:120], base + 2 tokens: shared
+        for k, r in enumerate(rows):
+            assert r.out == one[k][:lens[k]], (temp, k, r.out, one[k])
+    # the shared prefill gives the whole prompt's logits and cache (up to float rounding)
+    from nanochat.engine import KVCache
+    m = model.config
+    hd = m.n_embd // m.n_head
+    q = base + [5, 9, 13, 17]
+    with torch.inference_mode():
+        c = KVCache(batch_size=1, seq_len=len(q) + 1, device="cpu", dtype=model.cos.dtype, num_heads=m.n_kv_head,
+                    head_dim=hd, num_layers=m.n_layer)
+        full = model.forward(torch.tensor([q]), kv_cache=c)[:, -1, :]
+        c2 = KVCache(batch_size=1, seq_len=len(base) + 1, device="cpu", dtype=model.cos.dtype, num_heads=m.n_kv_head,
+                     head_dim=hd, num_layers=m.n_layer)
+        model.forward(torch.tensor([base]), kv_cache=c2)
+        K1 = torch.zeros(m.n_layer, 1, len(q) + 1, m.n_kv_head, hd)
+        V1 = torch.zeros_like(K1)
+        n = len(base)
+        K1[:, :, :n], V1[:, :, :n] = c2.k_cache[:, :, :n], c2.v_cache[:, :, :n]
+        pe = C._norm(model.transformer.wte(torch.tensor([[base[-1]]])).to(model.cos.dtype))
+        lg, pe2 = C._prefill_from(model, q, n, K1, V1, pe)
+    assert float((lg - full).abs().max()) < 1e-4
+    assert float((K1[:, :, :len(q)] - c.k_cache[:, :, :len(q)]).abs().max()) < 1e-4
+    assert float((pe2 - c.prev_embedding).abs().max()) == 0.0
+
+
+def test_plan_guard_is_shorter_when_plans_are_built_in_parts():
+    """A plan-first answer whose caller builds long plans in parts (on_plan: smart / ultra) is stopped as a runaway
+    past PARTS_PLAN_LINES plan lines; without on_plan (fast) the limit stays PLAN_LINES."""
+    import model_backend as MB
+    assert MB.plan_line_limit(None) == MB.PLAN_LINES == 40
+    assert MB.plan_line_limit(lambda plan: False) == MB.PARTS_PLAN_LINES < 24
+    plan = "Plan:\n" + "".join(f"{i}. Step number {i} of the work\n" for i in range(1, 31))
+    w = AnswerWatch(lambda piece: piece, on_plan=lambda p: False, max_plan_lines=MB.plan_line_limit(lambda p: False))
+    assert _watch_feed(w, plan) is not None and "past 22 lines" in w.reason and w.kind == "loop"
+    w = AnswerWatch(lambda piece: piece, max_plan_lines=MB.plan_line_limit(None))
+    assert _watch_feed(w, plan) is None
+
+
 # ---------------------------------------------------------------- real model
 def _real():
     md, nd = os.environ.get("OOA_MODEL_DIR"), os.environ.get("OOA_NANOCHAT_DIR")
