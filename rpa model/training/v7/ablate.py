@@ -21,8 +21,13 @@ train: GPTv7 at --shape (default 8 x 256, 4 q / 2 kv heads) with the given V7Con
   - json_acc: same over flow targets that are a structure token or a JSON punctuation token ({}[]":, only);
   - flow_acc: same over every flow token;
   - gen_*: greedy decode (GPTv7.prefill_from + batched decode_step, the serving path) of the first --n-gen held-out
-    prompts: JSON parses, action sequence equals the reference, flow equals the reference exactly.
-Writes <out>/<name>_s<seed>.json (config, curve, metrics, tok/s).
+    prompts: JSON parses, action sequence equals the reference, flow equals the reference exactly, and gen_act_pos
+    (share of reference actions matched position by position, read from the text even when the JSON is broken).
+    E1 and E2 prompts are the same user turn, so E1_gen_* and E2_gen_* are the same decode (the model chooses
+    whether to write a plan); only the E2 numbers are needed.
+Writes <out>/<name>_s<seed>.json (config, curve, metrics, tok/s, three generated samples); with --save also the state
+dict (MTP dropped) as <name>_s<seed>.pt, which `evalckpt --runs <json>...` re-evaluates later.
+Two runs at --threads 2 --micro 2 share a 4-core, 16 GB machine (about 3 GB each; --micro 4 needs about 5.5 GB).
 
 bench: decode_step ms/token at shape C, 900 tokens of context, float32, 4 threads; options interleaved over --rounds
 rounds (min per round, median over rounds), since this shared CPU moves +-25% between runs.
@@ -33,6 +38,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 
@@ -237,6 +243,8 @@ def generate(model, data, n_gen, max_new):
             nxt = lg.argmax(-1)
             pos = pos + 1
         ok_json = ok_seq = ok_exact = 0
+        act_pos = []
+        samples = []
         for b, it in enumerate(items):
             parts = []
             for t in outs[b]:
@@ -246,6 +254,11 @@ def generate(model, data, n_gen, max_new):
             text = model_decode(parts, outs[b], data)
             flow = text.split("Flow:\n", 1)[-1].strip()
             ref = it["flow"].strip()
+            if b < 3:
+                samples.append({"gen": text, "ref": ref})
+            want = actions_of(json.loads(ref), [])          # positional action match, tolerant of broken JSON
+            have = re.findall(r'"action":"([^"]*)"', flow)
+            act_pos.append(sum(a == h for a, h in zip(want, have)) / max(len(want), 1))
             try:
                 got = json.loads(flow)
                 ok_json += 1
@@ -256,6 +269,8 @@ def generate(model, data, n_gen, max_new):
         res[f"{form}_gen_json"] = ok_json / B
         res[f"{form}_gen_actions"] = ok_seq / B
         res[f"{form}_gen_exact"] = ok_exact / B
+        res[f"{form}_gen_act_pos"] = sum(act_pos) / B
+        res[f"{form}_gen_samples"] = samples
     return res
 
 
@@ -331,10 +346,15 @@ def train(args):
     t0 = time.time()
     if cfg.mtp_depth:
         model.drop_mtp()
+    if args.save:
+        os.makedirs(args.out, exist_ok=True)
+        torch.save(model.state_dict(), os.path.join(args.out, f"{args.name}_s{args.seed}.pt"))
     metrics = evaluate(model, data, args.n_gen, args.max_new)
+    samples = {k: metrics.pop(k) for k in [k for k in metrics if k.endswith("_samples")]}
     out = {"name": args.name, "seed": args.seed, "opts": opts, "config": cfg.to_meta(), "params": pc,
            "tokens": steps * tok_per_step, "train_tok_s": (steps - 2) * tok_per_step / max(t_train, 1e-9),
            "train_loss_last10": sum(curve[-10:]) / len(curve[-10:]), "curve": curve, "metrics": metrics,
+           "gen_samples": samples,
            "eval_s": time.time() - t0,
            "args": {k: v for k, v in vars(args).items() if k not in ("func",)}}
     os.makedirs(args.out, exist_ok=True)
@@ -342,6 +362,31 @@ def train(args):
         json.dump(out, f, indent=1)
     print(json.dumps({"name": args.name, "seed": args.seed, **{k: round(v, 4) for k, v in metrics.items()},
                       "train_tok_s": round(out["train_tok_s"])}), flush=True)
+
+
+def evalckpt(args):
+    """Re-run the eval of a finished run from its saved state dict and update its metrics in the run json."""
+    import pickle
+    import torch
+    torch.set_num_threads(args.threads)
+    data = torch.load(args.data, weights_only=False)
+    with open(os.path.join(args.tokenizer, "tokenizer.pkl"), "rb") as f:
+        _DECODER["enc"] = pickle.load(f)
+    for path in args.runs:
+        with open(path) as f:
+            out = json.load(f)
+        from v7.config import V7Config
+        from v7.model import build
+        c = V7Config.from_meta(out["config"])
+        c.mtp_depth = 0
+        model = build(c, "cpu")
+        model.load_state_dict(torch.load(path[:-5] + ".pt"))
+        metrics = evaluate(model, data, args.n_gen, args.max_new)
+        out["gen_samples"] = {k: metrics.pop(k) for k in [k for k in metrics if k.endswith("_samples")]}
+        out["metrics"].update(metrics)
+        with open(path, "w") as f:
+            json.dump(out, f, indent=1)
+        print(path, json.dumps({k: round(v, 4) for k, v in metrics.items()}), flush=True)
 
 
 # --------------------------------------------------------------------------------------------------------- bench
@@ -418,7 +463,16 @@ def main():
     a.add_argument("--n-gen", type=int, default=48)
     a.add_argument("--max-new", type=int, default=420)
     a.add_argument("--threads", type=int, default=4)
+    a.add_argument("--save", action="store_true", help="also write <out>/<name>_s<seed>.pt (state dict, MTP dropped)")
     a.set_defaults(func=train)
+    a = sub.add_parser("evalckpt")
+    a.add_argument("--data", required=True)
+    a.add_argument("--tokenizer", required=True)
+    a.add_argument("--runs", nargs="+", required=True, help="run json files with a .pt beside them (train --save)")
+    a.add_argument("--n-gen", type=int, default=48)
+    a.add_argument("--max-new", type=int, default=420)
+    a.add_argument("--threads", type=int, default=4)
+    a.set_defaults(func=evalckpt)
     a = sub.add_parser("bench")
     a.add_argument("--opts", required=True)
     a.add_argument("--rounds", type=int, default=5)
