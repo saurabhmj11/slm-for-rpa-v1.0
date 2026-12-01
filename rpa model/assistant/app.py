@@ -237,6 +237,7 @@ class Assistant:
             raise ApiError(429, "busy: the model did not become free in time; try again shortly",
                            {"Retry-After": str(RETRY_AFTER)})
         try:
+            self.recorder.stats = []            # per request: the chat path appended to it for the process's life
             yield deadline
         finally:
             self.model_lock.release()
@@ -299,8 +300,13 @@ class Assistant:
                     "reason": "The model was not tried: requests with more than 6 steps (or longer than "
                               f"{MAX_REQUEST} characters) are skipped because the local model fails on them. "
                               "Split it into smaller requests."}
-        for a, st in zip([a for a in attempts if a.get("source") == "local"], stats):
-            a.update({k: st[k] for k in ("tokens", "stop", "seconds") if k in st})
+        if not any(k in a for a in attempts for k in ("tokens", "seconds")):
+            # a router that does not put each answer's stats on its attempt (one generation per attempt, as before
+            # the agent team): pair them in order, only when the counts match
+            local = [a for a in attempts if a.get("source") == "local"]
+            if len(local) == len(stats):
+                for a, st in zip(local, stats):
+                    a.update({k: st[k] for k in ("tokens", "stop", "seconds") if k in st})
         flow = json.loads(res["flow"]) if res.get("verified") and res.get("flow") else None
         out = {"verified": flow is not None, "flow": flow, "problems": res.get("problems", []) if flow is None else [],
                "repairs": res.get("repairs", []) if flow is not None else [], "seconds": res.get("seconds"),

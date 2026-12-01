@@ -317,6 +317,40 @@ def test_build_not_tried_is_said_plainly():
     assert r["model_tried"] is True
 
 
+def test_build_attempt_stats_are_each_attempts_own():
+    """Fix: the attempts were zipped with the per-answer stats rows, which in batched modes are one per sampled answer
+    (best-of-4: 1 checked attempt, 4 rows), so each attempt showed another answer's tokens / stop / seconds. The
+    Router now puts each answer's stats on its attempt; rows that do not match one to one are never paired; the
+    stats list starts empty for every request (the chat path made it grow for the life of the process)."""
+    app = STATE["app"]
+    real = app.router.run
+
+    def fake_run(request, deadline=None, mode=None):
+        app.recorder.stats.extend([{"tokens": 1, "stop": "end", "seconds": 0.1}] * 4)
+        return {"verified": False, "problems": ["x"], "seconds": 0.5,
+                "attempts": [{"source": "local", "ok": False, "tokens": 77, "stop": "max_tokens", "seconds": 2.0},
+                             {"source": "local", "ok": False, "step": 1, "of": 2, "samples": 3, "tokens": 30}]}
+    app.router.run = fake_run
+    try:
+        st, r = call("POST", "/api/build", {"request": BAD, "mode": "ultra"})
+        assert st == 200, r
+        a = r["attempts"]
+        assert a[0]["tokens"] == 77 and a[0]["stop"] == "max_tokens" and a[0]["seconds"] == 2.0, a
+        assert a[1]["tokens"] == 30 and "stop" not in a[1], a
+
+        def fake_old(request, deadline=None, mode=None):          # no stats on the attempts, 4 rows for 1 attempt
+            app.recorder.stats.extend([{"tokens": k, "stop": "end"} for k in range(4)])
+            return {"verified": False, "problems": ["x"], "seconds": 0.5, "attempts": [{"source": "local", "ok": False}]}
+        app.router.run = fake_old
+        st, r = call("POST", "/api/build", {"request": BAD})
+        assert r["attempts"] == [{"source": "local", "ok": False}], r["attempts"]
+    finally:
+        app.router.run = real
+    app.recorder.stats.append({"tokens": 5})
+    with app.generation():
+        assert app.recorder.stats == []
+
+
 def test_malformed_flow_is_not_a_500():
     """Fix: non-list variables/elseIf/catch raised TypeError -> HTTP 500."""
     for f in ({"variables": 5, "steps": []},
