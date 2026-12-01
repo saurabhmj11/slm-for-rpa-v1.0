@@ -1,0 +1,435 @@
+"""CPU ablation harness for the GPTv7 architecture options (DESIGN_V7 section 11): small shape, fixed token budget, the
+same data order and seed for every option, held-out OOA rows for eval.
+
+    python training/v7/ablate.py prep  --rows <rendered OOA jsonl with "messages"> --text <parquet with "text"> \
+        --tokenizer <dir with the 16,384-id tokenizer.pkl> --registry data/catalog/action_tokens.json --out data.pt
+    python training/v7/ablate.py train --data data.pt --name base --opts '{}' --seed 0 --out runs/
+    python training/v7/ablate.py bench --opts '{"base": {}, "swiglu": {"mlp": "swiglu"}}' --rounds 5
+
+prep: every conversation is rendered with the chat template (nanochat render_conversation through V7Tokenizer, so
+action ids and structure strings are single tokens). Each training conversation is kept as is (plan, then flow) or,
+for half of them (fixed by a hash), with the plan removed, so the flow has to copy every action id from the context
+list (median distance ~600 tokens, p90 ~1000). Rows of sequence_len + 1 tokens: one conversation, then plain-text
+documents (each from its own BOS) until the row is full. Loss on every token (a from-scratch run: the context lines are
+domain text too). Held-out rows: the last `--n-eval` conversations of a fixed shuffle, kept in both forms (E1 with the
+plan, E2 without).
+
+train: GPTv7 at --shape (default 8 x 256, 4 q / 2 kv heads) with the given V7Config options, nanochat's MuonAdamW
+(setup_optimizer), linear warmup, constant, linear warmdown to 0, grad clip 1.0, float32. Then eval:
+  - asst_loss / asst_bpb: CE over the assistant tokens of the held-out rows (bpb with the v7 token_bytes);
+  - act_acc: teacher-forced argmax == target where the target is an action token, plan and flow parts apart;
+  - json_acc: same over flow targets that are a structure token or a JSON punctuation token ({}[]":, only);
+  - flow_acc: same over every flow token;
+  - gen_*: greedy decode (GPTv7.prefill_from + batched decode_step, the serving path) of the first --n-gen held-out
+    prompts: JSON parses, action sequence equals the reference, flow equals the reference exactly.
+Writes <out>/<name>_s<seed>.json (config, curve, metrics, tok/s).
+
+bench: decode_step ms/token at shape C, 900 tokens of context, float32, 4 threads; options interleaved over --rounds
+rounds (min per round, median over rounds), since this shared CPU moves +-25% between runs.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault("NANOCHAT_DTYPE", "float32")
+
+JSON_CHARS = set('{}[]":,')
+SHAPE = (8, 256, 4, 2)
+
+
+def _tok(tokenizer_dir, registry_path):
+    from v7.tokenizer import V7Tokenizer
+    from v7 import registry as R
+    return V7Tokenizer.from_directory(tokenizer_dir, R.load(registry_path))
+
+
+def strip_plan(conv):
+    msgs = [dict(m) for m in conv["messages"]]
+    a = msgs[-1]["content"]
+    k = a.find("\nFlow:\n")
+    if a.startswith("Plan:") and k >= 0:
+        msgs[-1]["content"] = a[k + 1:]
+    return {"messages": msgs}
+
+
+def render(tok, conv, flow_tag="Flow:\n"):
+    """ids, the assistant start index, the flow start index (first token at or after the flow JSON)."""
+    ids, mask = tok.render_conversation(conv, max_tokens=100000)
+    a0 = mask.index(1)
+    text = conv["messages"][-1]["content"]
+    fpos = text.find(flow_tag)
+    fchar = len(text[:fpos + len(flow_tag)].encode("utf-8")) if fpos >= 0 else 10 ** 9
+    off, f0 = 0, len(ids)
+    for i in range(a0, len(ids)):
+        if off >= fchar:
+            f0 = i
+            break
+        off += len(tok.decode_single_token_bytes(ids[i]))
+    return ids, a0, f0
+
+
+def prep(args):
+    import torch
+    import pyarrow.parquet as pq
+    tok = _tok(args.tokenizer, args.registry)
+    T = args.seq + 1
+    convs = []
+    for path in args.rows:
+        convs += [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+    rng = random.Random(1234)
+    rng.shuffle(convs)
+    ev, tr = convs[-args.n_eval:], convs[:-args.n_eval]
+    texts = []
+    for path in args.text:
+        texts += [t for t in pq.read_table(path, columns=["text"]).column("text").to_pylist()]
+    rng.shuffle(texts)
+    text_ids = tok.encode(texts[:args.n_text])
+    bos = tok.get_bos_token_id()
+    text_docs = []
+    for t in text_ids:                           # documents of at most 1024 tokens, each from its own BOS
+        for k in range(0, len(t), 1023):
+            text_docs.append([bos] + t[k:k + 1023])
+    rows, n_conv_tok, n_text_tok, ti, n_noplan = [], 0, 0, 0, 0
+    for c in tr:
+        noplan = int(hashlib.sha256(c["messages"][0]["content"].encode()).hexdigest(), 16) % 2 == 1
+        ids, _, _ = render(tok, strip_plan(c) if noplan else c)
+        n_noplan += noplan
+        ids = ids[:T]
+        n_conv_tok += len(ids)
+        while len(ids) < T:
+            d = text_docs[ti % len(text_docs)]
+            ti += 1
+            d = d[:T - len(ids)]
+            n_text_tok += len(d)
+            ids += d
+        rows.append(ids)
+    ev_items = []
+    for c in ev:
+        for form, cc in (("E1", c), ("E2", strip_plan(c))):
+            ids, a0, f0 = render(tok, cc)
+            ev_items.append({"form": form, "ids": ids, "a0": a0, "f0": f0,
+                             "flow": cc["messages"][-1]["content"].split("Flow:\n", 1)[-1]})
+    acts = sorted(tok.action_token_ids())
+    struct = sorted(tok.struct.values())
+    jsonp = [i for i in range(tok.registry["base_vocab"])
+             if (lambda b: b and all(ch in JSON_CHARS for ch in b.decode("utf-8", "replace")))(
+                 tok.decode_single_token_bytes(i))]
+    base_tb = torch.load(os.path.join(args.tokenizer, "token_bytes.pt"))
+    out = {"train": torch.tensor(rows, dtype=torch.int32), "eval": ev_items, "action_ids": acts,
+           "struct_ids": struct, "json_punct_ids": jsonp, "token_bytes": tok.token_bytes(base_tb),
+           "registry": tok.registry, "bos": bos, "assistant_end": tok.encode_special("<|assistant_end|>"),
+           "stats": {"train_rows": len(rows), "seq": args.seq, "conv_tokens": n_conv_tok, "text_tokens": n_text_tok,
+                     "noplan_share": n_noplan / max(len(tr), 1), "eval_convs": len(ev),
+                     "rows_files": args.rows, "text_files": args.text}}
+    torch.save(out, args.out)
+    print(json.dumps(out["stats"]))
+
+
+# --------------------------------------------------------------------------------------------------------- train
+def build_model(data, opts, seed, seq):
+    import torch
+    from v7.config import make_config
+    from v7.model import build
+    torch.manual_seed(seed)
+    shape = tuple(opts.pop("shape", SHAPE))
+    c = make_config(shape, data["registry"], sequence_len=seq, **opts)
+    return build(c, "cpu"), c
+
+
+def evaluate(model, data, n_gen, max_new):
+    import torch
+    import torch.nn.functional as F
+    model.eval()
+    acts = torch.zeros(model.config.vocab_size, dtype=torch.bool)
+    acts[data["action_ids"]] = True
+    js = torch.zeros_like(acts)
+    js[data["struct_ids"]] = True
+    js[data["json_punct_ids"]] = True
+    tb = data["token_bytes"].float()
+    agg = {}
+
+    def add(k, n, d):
+        a = agg.setdefault(k, [0.0, 0.0])
+        a[0] += n
+        a[1] += d
+
+    with torch.inference_mode():
+        for it in data["eval"]:
+            ids = torch.tensor([it["ids"]])
+            x, y = ids[:, :-1], ids[0, 1:]
+            logits = model(x)[0]
+            pos = torch.arange(y.numel())
+            asst = pos >= it["a0"] - 1                # targets from the first assistant token on
+            flow = pos >= it["f0"] - 1
+            plan = asst & ~flow
+            ce = F.cross_entropy(logits, y, reduction="none")
+            pred = logits.argmax(-1)
+            ok = (pred == y).float()
+            f = it["form"]
+            add(f"{f}_asst_loss", ce[asst].sum().item(), asst.sum().item())
+            add(f"{f}_asst_bpb", ce[asst].sum().item() / math.log(2), tb[y[asst]].sum().item())
+            isact = acts[y]
+            add(f"{f}_act_acc_flow", ok[flow & isact].sum().item(), (flow & isact).sum().item())
+            if plan.any():
+                add(f"{f}_act_acc_plan", ok[plan & isact].sum().item(), (plan & isact).sum().item())
+            add(f"{f}_json_acc", ok[flow & js[y]].sum().item(), (flow & js[y]).sum().item())
+            add(f"{f}_flow_acc", ok[flow].sum().item(), flow.sum().item())
+        res = {k: n / max(d, 1) for k, (n, d) in agg.items()}
+        res.update(generate(model, data, n_gen, max_new))
+    return res
+
+
+def actions_of(node, out):
+    if isinstance(node, dict):
+        if "action" in node:
+            out.append(node["action"])
+        for v in node.values():
+            actions_of(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            actions_of(v, out)
+    return out
+
+
+def generate(model, data, n_gen, max_new):
+    """Greedy decode of the first n_gen held-out prompts of each form through the serving path."""
+    import torch
+    c = model.config
+    reg = data["registry"]
+    string_of = {int(t): s for s, t in reg["actions"].items()}
+    string_of.update({int(i): s for i, s in reg["structure"].items()})
+    res = {}
+    for form in ("E1", "E2"):
+        items = [it for it in data["eval"] if it["form"] == form][:n_gen]
+        B = len(items)
+        if not B:
+            continue
+        P = max(it["a0"] for it in items)
+        Tm = P + max_new + 1
+        K = torch.zeros(c.n_layer, B, Tm, c.n_kv_head, c.head_dim)
+        V = torch.zeros_like(K)
+        prevs, last = [], []
+        for b, it in enumerate(items):
+            prompt = it["ids"][:it["a0"]]
+            lg, pv = model.prefill_from(prompt, 0, K[:, b:b + 1], V[:, b:b + 1], torch.zeros(1, 1, c.n_embd))
+            prevs.append(pv)
+            last.append(lg)
+        prev = torch.cat(prevs, 0)
+        nxt = torch.cat(last, 0).argmax(-1)
+        pos = torch.tensor([it["a0"] for it in items])
+        outs = [[] for _ in range(B)]
+        done = torch.zeros(B, dtype=torch.bool)
+        for _ in range(max_new):
+            for b in range(B):
+                if not done[b]:
+                    outs[b].append(int(nxt[b]))
+                    if int(nxt[b]) == data["assistant_end"]:
+                        done[b] = True
+            if done.all():
+                break
+            lg, prev = model.decode_step(nxt.view(B, 1), K, V, pos, prev)
+            nxt = lg.argmax(-1)
+            pos = pos + 1
+        ok_json = ok_seq = ok_exact = 0
+        for b, it in enumerate(items):
+            parts = []
+            for t in outs[b]:
+                if t == data["assistant_end"]:
+                    break
+                parts.append(string_of[t].encode() if t in string_of else None)
+            text = model_decode(parts, outs[b], data)
+            flow = text.split("Flow:\n", 1)[-1].strip()
+            ref = it["flow"].strip()
+            try:
+                got = json.loads(flow)
+                ok_json += 1
+                ok_seq += actions_of(got, []) == actions_of(json.loads(ref), [])
+                ok_exact += flow == ref
+            except ValueError:
+                pass
+        res[f"{form}_gen_json"] = ok_json / B
+        res[f"{form}_gen_actions"] = ok_seq / B
+        res[f"{form}_gen_exact"] = ok_exact / B
+    return res
+
+
+_DECODER = {}
+
+
+def model_decode(parts, ids, data):
+    """Text of generated ids (stops at assistant_end); registry tokens decode to their strings."""
+    enc = _DECODER.get("enc")
+    out = []
+    for t, p in zip(ids, parts):
+        if t == data["assistant_end"]:
+            break
+        if p is not None:
+            out.append(p)
+        else:
+            out.append(enc.decode_single_token_bytes(t) if t < enc.n_vocab else b"")
+    return b"".join(out).decode("utf-8", "replace")
+
+
+def train(args):
+    import pickle
+    import torch
+    import torch._dynamo
+    torch._dynamo.config.cache_size_limit = 256
+    torch._dynamo.config.accumulated_cache_size_limit = 1024
+    torch.set_num_threads(args.threads)
+    data = torch.load(args.data, weights_only=False)
+    with open(os.path.join(args.tokenizer, "tokenizer.pkl"), "rb") as f:
+        _DECODER["enc"] = pickle.load(f)
+    opts = json.loads(args.opts)
+    seq = data["stats"]["seq"]
+    model, cfg = build_model(data, dict(opts), args.seed, seq)
+    model.train()
+    opt = model.setup_optimizer(matrix_lr=args.matrix_lr, embedding_lr=args.embedding_lr, weight_decay=args.wd)
+    rows = data["train"]
+    order = torch.randperm(rows.size(0), generator=torch.Generator().manual_seed(1000 + args.seed))
+    tok_per_step = args.batch * seq
+    steps = args.tokens // tok_per_step
+    warm, down = args.warmup, int(args.warmdown * steps)
+    curve, t_train, r = [], 0.0, 0
+    pc = model.num_scaling_params()
+    print(f"[{args.name} s{args.seed}] {steps} steps x {tok_per_step} tok, params {pc['total']:,} "
+          f"(serving {pc['serving_total']:,})", flush=True)
+    for step in range(steps):
+        lrm = min((step + 1) / warm, 1.0) if step < warm else 1.0
+        if step >= steps - down:
+            lrm = (steps - step) / down
+        for g in opt.param_groups:
+            g["lr"] = g["initial_lr"] * lrm
+        t0 = time.time()
+        tot, mtp = 0.0, 0.0
+        for _ in range(args.batch // args.micro):
+            idx = order[torch.arange(r, r + args.micro) % rows.size(0)]
+            r += args.micro
+            b = rows[idx].long()
+            loss = model(b[:, :-1].contiguous(), b[:, 1:].contiguous()) / (args.batch // args.micro)
+            loss.backward()
+            tot += loss.item()
+            mtp += getattr(model, "last_mtp_loss", torch.zeros(())).item() / (args.batch // args.micro)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        model.zero_grad(set_to_none=True)
+        dt = time.time() - t0
+        if step > 1:
+            t_train += dt
+        curve.append(round(tot, 4))
+        if step % 10 == 0 or step == steps - 1:
+            print(f"  step {step:4d} loss {tot:.4f}{f' mtp {mtp:.3f}' if cfg.mtp_depth else ''} lrm {lrm:.2f} "
+                  f"{tok_per_step / dt:.0f} tok/s", flush=True)
+        if not math.isfinite(tot):
+            break
+    t0 = time.time()
+    if cfg.mtp_depth:
+        model.drop_mtp()
+    metrics = evaluate(model, data, args.n_gen, args.max_new)
+    out = {"name": args.name, "seed": args.seed, "opts": opts, "config": cfg.to_meta(), "params": pc,
+           "tokens": steps * tok_per_step, "train_tok_s": (steps - 2) * tok_per_step / max(t_train, 1e-9),
+           "train_loss_last10": sum(curve[-10:]) / len(curve[-10:]), "curve": curve, "metrics": metrics,
+           "eval_s": time.time() - t0,
+           "args": {k: v for k, v in vars(args).items() if k not in ("func",)}}
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, f"{args.name}_s{args.seed}.json"), "w") as f:
+        json.dump(out, f, indent=1)
+    print(json.dumps({"name": args.name, "seed": args.seed, **{k: round(v, 4) for k, v in metrics.items()},
+                      "train_tok_s": round(out["train_tok_s"])}), flush=True)
+
+
+# --------------------------------------------------------------------------------------------------------- bench
+def bench(args):
+    import statistics
+    import torch
+    from v7.config import make_config, param_counts, decode_matmul_params
+    from v7.model import build
+    torch.set_num_threads(args.threads)
+    opts = json.loads(args.opts)
+    models = {}
+    for name, o in opts.items():
+        c = make_config("C", sequence_len=4096, **o)
+        m = build(c, "cpu").eval()
+        if c.mtp_depth:
+            m.drop_mtp()
+        models[name] = (m, c)
+    P = args.ctx
+    times = {n: [] for n in models}
+    with torch.inference_mode():
+        for rnd in range(args.rounds + 1):
+            for name, (m, c) in models.items():
+                K = torch.randn(c.n_layer, 1, P + args.steps + 2, c.n_kv_head, c.head_dim)
+                V = torch.randn_like(K)
+                prev = torch.zeros(1, 1, c.n_embd)
+                best = 1e9
+                for rep in range(3):
+                    t0 = time.time()
+                    for s in range(args.steps):
+                        _, prev = m.decode_step(torch.randint(0, 16000, (1, 1)), K, V, torch.tensor([P + s]), prev)
+                    best = min(best, (time.time() - t0) / args.steps)
+                if rnd:
+                    times[name].append(best)
+    out = {}
+    for name, (m, c) in models.items():
+        med = statistics.median(times[name])
+        out[name] = {"ms_per_tok": round(1000 * med, 2), "tok_s": round(1 / med, 1),
+                     "spread_ms": [round(1000 * min(times[name]), 2), round(1000 * max(times[name]), 2)],
+                     "serving_params": param_counts(c)["serving_total"], "decode_matmul": decode_matmul_params(c)}
+        print(name, json.dumps(out[name]), flush=True)
+    if args.out:
+        with open(args.out, "w") as f:
+            json.dump(out, f, indent=1)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(required=True)
+    a = sub.add_parser("prep")
+    a.add_argument("--rows", nargs="+", required=True)
+    a.add_argument("--text", nargs="+", required=True)
+    a.add_argument("--tokenizer", required=True)
+    a.add_argument("--registry", required=True)
+    a.add_argument("--out", required=True)
+    a.add_argument("--seq", type=int, default=2048)
+    a.add_argument("--n-eval", type=int, default=160)
+    a.add_argument("--n-text", type=int, default=3000)
+    a.set_defaults(func=prep)
+    a = sub.add_parser("train")
+    a.add_argument("--data", required=True)
+    a.add_argument("--tokenizer", required=True)
+    a.add_argument("--name", required=True)
+    a.add_argument("--opts", default="{}")
+    a.add_argument("--seed", type=int, default=0)
+    a.add_argument("--out", required=True)
+    a.add_argument("--tokens", type=int, default=1_500_000)
+    a.add_argument("--batch", type=int, default=8)
+    a.add_argument("--micro", type=int, default=4)
+    a.add_argument("--matrix-lr", type=float, default=0.02)
+    a.add_argument("--embedding-lr", type=float, default=0.3)
+    a.add_argument("--wd", type=float, default=0.0)
+    a.add_argument("--warmup", type=int, default=8)
+    a.add_argument("--warmdown", type=float, default=0.4)
+    a.add_argument("--n-gen", type=int, default=48)
+    a.add_argument("--max-new", type=int, default=420)
+    a.add_argument("--threads", type=int, default=4)
+    a.set_defaults(func=train)
+    a = sub.add_parser("bench")
+    a.add_argument("--opts", required=True)
+    a.add_argument("--rounds", type=int, default=5)
+    a.add_argument("--ctx", type=int, default=900)
+    a.add_argument("--steps", type=int, default=32)
+    a.add_argument("--threads", type=int, default=4)
+    a.add_argument("--out")
+    a.set_defaults(func=bench)
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
