@@ -398,6 +398,19 @@ def test_critic_never_duplicates_the_flow_or_moves_a_step_out_of_its_loop():
     assert "email the file to the boss" in F.uncovered_clauses(req, LOOP_WHOLE, rt.index)
     out = rt._critic(req, {"flow": LOOP_WHOLE, "plan": [], "notes": []}, [], [], lambda: False, None)
     assert m.prompts and "critic_added" not in out and "email the file to the boss" in out["critic_missing"], out
+    # the loop's item written ${ file }, the loop inside an if: dropped too; a part with its own loop over that item
+    # name uses its own item and may be added
+    assert S._critic_part_problem(item_mail, "email it", ["ooa.csv/read"], {"file"}, False)
+    braced = json.loads(json.dumps(item_mail).replace("$file$", "Report ${ file }"))
+    assert S._critic_part_problem(braced, "email it", ["ooa.csv/read"], {"file"}, False)
+    nested = {"steps": [{"action": "core/if", "args": {}, "children": [], "else": [
+        {"action": "core/loop", "args": {"over": "$rows", "as": "row"}, "children": [{"action": "ooa.csv/read"}]}]}]}
+    assert S._loop_items(nested) == {"row"}
+    own = {"kind": "TaskBot", "id": "o", "name": "o", "variables": [],
+           "steps": [{"id": "s1", "action": "core/loop", "args": {"over": "$files", "as": "file"}, "children": [
+               {"id": "s2", "action": "ooa.email/send", "args": {"to": "boss@example.com", "subject": "$file$"}}]}]}
+    assert S._critic_part_problem(own, "email each file", ["ooa.csv/read"], {"file"}, False) is None
+    assert S._critic_part_problem(item_mail, "email it", ["ooa.csv/read"], {"filename"}, False) is None
     # the model fails: the notes say so
     class Broken(BatchAware):
         def generate(self, *a, **k):

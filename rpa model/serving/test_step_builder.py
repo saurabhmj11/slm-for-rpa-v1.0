@@ -355,6 +355,31 @@ def test_a_verified_step_built_flow_leaves_the_single_answer_one_batch():
     assert len([p for p in m.prompts if F.request_of(p).strip() == LOOP_REQ]) == 3
 
 
+def test_the_cut_down_single_answer_never_changes_a_shared_router():
+    """Fix: the one-batch single answer after a step-built flow set the router's own policy and _plan_only for the
+    call; a router shared between threads (the standalone server) could run another request with them. The cut-down
+    policy now lives on a copy of the router."""
+    bad = "Plan:\n1. x (ooa.nothing/here)\nFlow:\n{\"steps\":[{\"action\":\"ooa.nothing/here\"}]}"
+    m = step_model({"list the csv files": LIST, "read the csv": READ_CSV, "drop the empty": DROP}, single=bad)
+    rt = TL.router(m, allow_escalation=False)
+    rt.policy = rt.policy.for_mode("smart")
+    full = rt.policy
+    seen = []
+    real_team, real_cov = S.Router._team_answer, SB.coverage
+
+    def spy(self, *a, **k):
+        seen.append((self is rt, self.policy.local_retries, self._plan_only, rt.policy is full, rt._plan_only))
+        return real_team(self, *a, **k)
+    S.Router._team_answer, SB.coverage = spy, (lambda router, request, flow: 1)
+    try:
+        out = rt._steps_then_single(LOOP_REQ, [], [], lambda: False, False, None)
+    finally:
+        S.Router._team_answer, SB.coverage = real_team, real_cov
+    assert out["step_builder"]["kept"] and full.local_retries > 0
+    assert seen == [(False, 0, True, True, False)], seen
+    assert rt.policy is full and rt._plan_only is False
+
+
 def test_freer_step_samples_get_fewer_tokens():
     """Fix: the 0.6 / 0.9 samples of a step ran away to the 450-token cap and the whole batch waited for them; they
     now stop at STEP_HOT_MAX_TOKENS in the first wave; the first sample (and the guided one) keep STEP_MAX_TOKENS,

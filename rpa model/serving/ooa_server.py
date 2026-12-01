@@ -273,18 +273,15 @@ def _plain_actions(flow):
 
 
 def _loop_items(flow):
-    """The item variables of the flow's loops (core/loop "as")."""
-    out, todo = set(), list((flow or {}).get("steps") or [])
-    while todo:
-        st = todo.pop()
-        if not isinstance(st, dict):
-            continue
-        if st.get("action") == "core/loop" and isinstance((st.get("args") or {}).get("as"), str):
-            out.add(st["args"]["as"])
-        for key in ("children", "else", "steps", "catch", "finally"):
-            if isinstance(st.get(key), list):
-                todo.extend(st[key])
-    return out
+    """The item variables of the flow's loops (core/loop "as"), in every kind of body (ooa_format.walk: if / else-if
+    / else, try / catch, switch cases, states)."""
+    return {s["args"]["as"] for s, _ in F.walk((flow or {}).get("steps"))
+            if s.get("action") == "core/loop" and isinstance((s.get("args") or {}).get("as"), str)}
+
+
+def _uses_variable(text, name):
+    """Whether flow JSON text refers to the variable: $name, $name$, $name.x or ${name} / ${ name }."""
+    return re.search(r"\$(?:\{\s*)?" + re.escape(name) + r"\b", text) is not None
 
 
 def _is_subsequence(small, big):
@@ -306,7 +303,7 @@ def _critic_part_problem(part, clause, have, loop_items, boxed):
     if have and (_is_subsequence(have, acts) or (len(shared) >= 2 and 2 * len(shared) >= len(acts))):
         return "it repeats the flow"
     text = json.dumps(part)
-    if any(re.search(r"\$" + re.escape(v) + r"\b", text) for v in loop_items):
+    if any(_uses_variable(text, v) for v in loop_items - _loop_items(part)):   # its own loop's item is in scope
         return "it uses a loop's item outside the loop"
     if boxed and (F._LOOP_WORDS.search(clause) or F._COND_WORDS.search(clause)):
         return "it belongs inside a loop or if"
@@ -1119,13 +1116,10 @@ class Router:
         # the mode's time limit and were thrown away on most long requests
         # A long plan still stops after the plan (parts_first) and is not built in parts (_plan_only): writing the
         # whole long flow instead took longer than the parts it replaced
-        full = self.policy
-        self.policy = replace(full, local_retries=0, fixer_rounds=0)
-        self._plan_only = True
-        try:
-            out = self._team_answer(request, existing, tried, late, can_escalate, hard)
-        finally:
-            self.policy, self._plan_only = full, False
+        # (on a copy of the router, so a router shared between threads never sees the cut-down policy)
+        single = copy.copy(self)
+        single.policy, single._plan_only = replace(self.policy, local_retries=0, fixer_rounds=0), True
+        out = single._team_answer(request, existing, tried, late, can_escalate, hard)
         summary["single"] = "one batch: a step-built flow had verified"
         if out.get("question") or SB.prefer(self, request, flow, out.get("flow"), steps, stepped_coverage=cov):
             summary["kept"] = True
