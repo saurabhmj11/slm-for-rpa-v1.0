@@ -411,10 +411,12 @@ def split_steps(request):
 # -- building ------------------------------------------------------------------------------------------------------
 STEP_MAX_TOKENS = 450          # one step's answer: a short plan and a 1-4 step flow (about 250 tokens; more is a
                                # runaway answer that would hold the whole batch up)
-STEP_HOT_MAX_TOKENS = 300      # the same for the freer samples (STEP_TEMPERATURES after the first): they run away
-                               # most (measured on 7 plain_requests_3 rows with the v4 model: 9 of 12 answers cut at
-                               # 450 tokens were 0.6 / 0.9 samples, and 91 of 93 checked answers had 300 tokens or
-                               # fewer), and the batch lasts as long as its longest answer
+STEP_HOT_MAX_TOKENS = 300      # the same for the freer samples (STEP_TEMPERATURES after the first) of the first
+                               # wave: they run away most (measured on 7 plain_requests_3 rows with the v4 model: 9 of
+                               # 12 answers cut at 450 tokens were 0.6 / 0.9 samples, and 91 of 93 checked answers had
+                               # 300 tokens or fewer), and that big batch lasts as long as its longest answer. A step
+                               # asked again (a later wave: few rows, and any checked sample counts) keeps
+                               # STEP_MAX_TOKENS for every sample
 LOOP_TEXT = "plain"            # how a step inside a loop is asked: "plain" (a sentence naming the item) or
                                # "with_current" ("With the current invoice: ...", the parts' wording)
 STEP_TEMPERATURES = (0.2, 0.6, 0.9)   # the samples of one step (one batch): the usual answer and two freer ones
@@ -1031,7 +1033,7 @@ class _StepRun:
             temps = self.temps if r.can_batch() else self.temps[:1]
             for k, t in enumerate(temps):
                 it = {"prompt": prompt if k == 0 else free, "attempt": rnd,
-                      "max_tokens": STEP_MAX_TOKENS if k == 0 else STEP_HOT_MAX_TOKENS}
+                      "max_tokens": STEP_MAX_TOKENS if k == 0 or rnd > 0 else STEP_HOT_MAX_TOKENS}
                 if r.can_batch():
                     it.update(temperature=t, seed=4000 + 97 * i + 13 * rnd + k)
                 items.append(it)

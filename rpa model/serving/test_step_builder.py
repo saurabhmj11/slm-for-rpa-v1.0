@@ -347,7 +347,8 @@ def test_a_verified_step_built_flow_leaves_the_single_answer_one_batch():
 
 def test_freer_step_samples_get_fewer_tokens():
     """Fix: the 0.6 / 0.9 samples of a step ran away to the 450-token cap and the whole batch waited for them; they
-    now stop at STEP_HOT_MAX_TOKENS, the first sample (and the guided one) keep STEP_MAX_TOKENS."""
+    now stop at STEP_HOT_MAX_TOKENS in the first wave; the first sample (and the guided one) keep STEP_MAX_TOKENS,
+    and so does every sample of a step asked again (a small batch where any checked sample counts)."""
     m = step_model({"list the csv files": LIST, "read the csv": READ_CSV, "drop the empty": DROP, "email the team": MAIL})
     seen = []
     real = m.generate_batch
