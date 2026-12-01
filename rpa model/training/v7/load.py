@@ -75,7 +75,7 @@ def registry_problem(meta, registry, tokenizer_dir=None):
 
 
 def load_v7(checkpoint_dir, step, device, phase="eval", tokenizer_dir=None, meta=None):
-    """(GPTv7, V7Tokenizer, meta) of a v7 checkpoint."""
+    """(GPTv7, V7Tokenizer, meta) of a v7 checkpoint. phase "eval" drops the training-only MTP module."""
     device = torch.device(device)
     meta = meta or read_meta(checkpoint_dir, step)
     assert is_v7(meta), "not a v7 checkpoint"
@@ -95,7 +95,13 @@ def load_v7(checkpoint_dir, step, device, phase="eval", tokenizer_dir=None, meta
     data = {k.removeprefix("_orig_mod."): v for k, v in data.items()}
     model = build(config, device, init=False)
     model.load_state_dict(data, strict=True, assign=True)
-    model.eval() if phase == "eval" else model.train()
+    if phase == "eval":
+        # serving / eval: the training-only MTP module (meta "mtp") is dropped; its weights stay in the file, so a
+        # training load (phase "train": SFT chunks, resumed pretraining) continues it
+        model.drop_mtp()
+        model.eval()
+    else:
+        model.train()
     tok = V7Tokenizer.from_directory(tokenizer_dir, registry)
     if tok.get_vocab_size() != config.vocab_size:
         raise RuntimeError("tokenizer and model vocabulary sizes differ")

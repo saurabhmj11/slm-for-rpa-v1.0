@@ -296,6 +296,20 @@ def window_check(meta, base_seq=None):
     return None, None
 
 
+def arch_info(meta):
+    """What /health shows about the model's architecture (from its checkpoint meta): {"arch": "ooa-v6"} for every
+    checkpoint before v7; a v7 one adds its shape, options and action-token registry."""
+    if not (isinstance(meta, dict) and meta.get("arch") == "ooa-v7"):
+        return {"arch": "ooa-v6"}
+    c = meta.get("v7_config") or {}
+    reg = meta.get("registry") or {}
+    return {"arch": "ooa-v7", "shape": c.get("shape"),
+            "options": {k: c.get(k) for k in ("mlp", "nope_every", "mtp_depth", "attn_gate", "rope_frac", "rope_base",
+                                              "short_window", "doc_mask", "ve_mode", "tie", "n_kv_head")},
+            "registry_version": reg.get("version"), "registry_sha256": reg.get("sha256"),
+            "catalog_sha256": reg.get("catalog_sha256")}
+
+
 def _calculator_without_alarm():
     """Windows has no signal.SIGALRM: nanochat's calculator tool (engine.eval_with_timeout, used when the model writes
     <|python_start|>) would raise AttributeError there and end the answer. Use it without the time limit (the
@@ -329,11 +343,14 @@ class NanochatLocal:
         if nd not in sys.path:
             sys.path.insert(0, nd)
         import torch
-        from nanochat.checkpoint_manager import load_model
         from nanochat.engine import Engine
         _calculator_without_alarm()
         torch.set_grad_enabled(False)
         self.device = torch.device(dev_type)
+        # training/v7/load.load_model_any: a checkpoint whose meta says "arch": "ooa-v7" loads as GPTv7 + V7Tokenizer
+        # (registry checked against the pack's tokenizer folder, training-only MTP dropped); every other checkpoint is
+        # handed to nanochat's load_model exactly as before
+        load_model = _training_module("v7.load").load.load_model_any
         self.model, self.tok, meta = load_model(source, self.device, phase="eval")
         bad = tokenizer_problem(meta, Path(model_dir) / "tokenizer")
         if bad:
@@ -349,6 +366,7 @@ class NanochatLocal:
         self.sequence_len = seq if isinstance(seq, int) and seq > 0 else None
         self.info = {"device": dev_type, "params_M": round(params / 1e6, 1), "step": meta.get("step"), "source": source,
                      "catalog_lock": False, "version": pack_version(model_dir), "sequence_len": self.sequence_len}
+        self.info.update(arch_info(meta))
         # the window the model trained with vs the one it is served with (see window_check)
         trained, warning = window_check(meta, base_window(model_dir))
         self.info["trained_window"] = trained
@@ -364,10 +382,18 @@ class NanochatLocal:
             self._tok_text = C.token_strings(self.tok, self.model.config.vocab_size)
             # attempt 0 locks action ids AND input/output names; the retry locks only action ids and leaves names to
             # the repair step. Each fixes cases the other misses (measured on eval/plain_requests.jsonl).
-            self.constraints = [C.NameConstraint(entries, self._tok_text, lock_keys=True),
-                                C.NameConstraint(entries, self._tok_text, lock_keys=False)]
+            # v7 (a tokenizer with an action-token registry): action ids are locked by token mask (C.TokenLock)
+            self.constraints = [C.name_lock(entries, self._tok_text, self.tok, lock_keys=True),
+                                C.name_lock(entries, self._tok_text, self.tok, lock_keys=False)]
             self.constraint = self.constraints[0]
             self.info["catalog_lock"] = True
+            if isinstance(self.constraint, C.TokenLock):
+                self.info["catalog_lock"] = "token mask"
+                if self.constraint.without_token:
+                    self.info["actions_without_token"] = len(self.constraint.without_token)
+                    print(f"note (model): {len(self.constraint.without_token)} catalog actions have no action token in "
+                          "this model's registry and are not offered to it (training/v7/extend_model.py assigns "
+                          "them): " + ", ".join(self.constraint.without_token[:5]), file=sys.stderr)
 
     def _prompt(self, text):
         return [self.bos, self.user_start] + self.tok.encode(text) + [self.user_end, self.assistant_start]

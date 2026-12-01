@@ -487,14 +487,18 @@ def opt_fix(opt):
     return opt
 
 
-def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, fixes=()):
+def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, fixes=(), arch=None):
     """chat_sft.py text (pinned nanochat) -> the patched text. Raises AssertionError when an anchor is missing
     (nanochat changed upstream): the notebook must stop rather than train without the window fix.
     window_fix=False leaves the window as nanochat has it (only for the comparison test).
-    fixes: the FIXES a NEW run trains with (its state["fixes"]); () gives exactly the patch of the runs before them."""
+    fixes: the FIXES a NEW run trains with (its state["fixes"]); () gives exactly the patch of the runs before them.
+    arch: the start checkpoint's arch (base_arch(meta)); ARCH_V7 adds training/v7/patch_nanochat.patch_chat_sft_v7
+    (GPTv7 + V7Tokenizer, slot dropout, v7 meta). Anything else (v6) gets exactly the patch it got before."""
     fixes = set(fixes or ())
     unknown = fixes - set(FIXES)
     assert not unknown, f"unknown fixes {sorted(unknown)}"
+    if arch == ARCH_V7:
+        assert window_fix and set(FIXES) <= fixes, "a v7 SFT run is a new run: window fix and all FIXES (clipping)"
     for a in (WINDOW_ANCHOR, META_ANCHOR, TASKS_START, TASKS_END, IMPORT_ANCHOR, LOADER_OLD, STEP_ANCHOR, END_ANCHOR,
               LOSS_LOG_ANCHOR, VAL_ANCHOR):
         assert s.count(a) >= 1, "chat_sft.py changed upstream, cannot patch: " + a[:60]
@@ -528,7 +532,39 @@ def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, 
         s = s.replace(SCALER_OLD, SCALER_NEW, 1)
         if window_fix:
             s = s.replace(META_FIX, META_FIX + META_SCALER, 1)
+    if arch == ARCH_V7:
+        s = _v7_patch().patch_chat_sft_v7(s, catalog=f"{sft_dir}/catalog.jsonl", seed=seed)
     return s
+
+
+# ---------------------------------------------------------------------------------------------- v7 base checkpoints
+# DESIGN_V7 section 8: an SFT run follows its start checkpoint's arch (meta "arch"); v7 is chosen only there. The v7
+# code (training/v7) is imported only for a v7 checkpoint, so Colab / v6 runs never need it.
+ARCH_V7 = "ooa-v7"
+
+
+def _v7_patch():
+    import sys
+    d = os.path.dirname(os.path.abspath(__file__))
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    from v7 import patch_nanochat
+    return patch_nanochat
+
+
+def base_arch(meta):
+    """"ooa-v7" for a v7 checkpoint's meta, else "ooa-v6" (every checkpoint before v7 has no "arch")."""
+    return ARCH_V7 if isinstance(meta, dict) and meta.get("arch") == ARCH_V7 else "ooa-v6"
+
+
+def v7_problem(meta, tokenizer_dir, checkpoint_dir=None):
+    """Why a v7 start checkpoint must not train with this tokenizer folder (its registry sha differs, or the folder is
+    a v6 one), or None; always None for a v6 checkpoint."""
+    if base_arch(meta) != ARCH_V7:
+        return None
+    if not tokenizer_dir:
+        return "no tokenizer folder for the v7 checkpoint"
+    return _v7_patch().registry_problem(meta, tokenizer_dir, checkpoint_dir)
 
 
 # ---------------------------------------------------------------------------------------------- broken weights

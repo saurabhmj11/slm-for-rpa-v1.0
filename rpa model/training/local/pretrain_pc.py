@@ -23,6 +23,18 @@ Stages (each skipped when done; state in RPA/local_run/pretrain/):
   4. pack       the finished model as RPA/train_data/base_v6 (tokenizer + card, base_checkpoints/d8, VERSION,
                 DATA_CARD.md). The current base (train_data/base) and the installed model (nanochat_base) are never
                 touched. Then MODE "full" with BASE = "v6" trains the OOA SFT on it.
+
+--arch v7 (DESIGN_V7.md; the default stays v6, whose path above is unchanged):
+    python pretrain_pc.py --rpa DIR --arch v7 [--v7-shape C] [--v7-opts '{"mtp_depth": 0}'] [--check | --measure 20]
+  The v7 model (training/v7: GPTv7, one token per catalog action) at --v7-shape (A-D of DESIGN_V7 section 2, default
+  C) with the round-1 recipe on (config.RECIPE: SwiGLU, NoPE every 4th layer, training-only MTP; --v7-opts switches
+  options off or sets others). Stages 1-2 are the v6 ones (the same shards and tokenizer, in local_run/pretrain); then
+  2b. the v7 tokenizer folder (the v6 files + data/catalog/action_tokens.json) and the v7 shards (the v6 text with
+  one catalog card per action, 4 times across the run) in local_run/pretrain_v7, 3. nanochat's base_train.py patched
+  by base_setup AND training/v7/patch_nanochat.py (GPTv7, the V7Tokenizer, gradient clipping 1.0, z-loss, MTP loss,
+  v7 meta), horizon 20 tokens per serving parameter (--ratio, --iterations override), 4. the pack
+  RPA/train_data/base_v7 (MODE "full" with --base v7 in train_pc.py trains its SFT). Its own state, never mixed
+  with a v6 run.
 """
 import argparse
 import hashlib
@@ -354,7 +366,15 @@ def main(argv=None):
     ap.add_argument("--stop-after", type=int, default=0, help="stop once this step is saved (tests: stop + resume)")
     ap.add_argument("--restart", action="store_true", help="throw the run in progress away (data, tokenizer stay)")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--arch", choices=["v6", "v7"], default="v6", help="v6 (default, unchanged) or v7 (DESIGN_V7.md)")
+    ap.add_argument("--v7-shape", default="C", help="v7: model shape A | B | C | D (DESIGN_V7 section 2; default C)")
+    ap.add_argument("--v7-opts", default="", help="v7: JSON of option overrides on top of the recipe (SwiGLU, NoPE "
+                                                  "every 4, MTP), e.g. '{\"mtp_depth\": 0}' switches MTP off")
+    ap.add_argument("--v7-registry", default=None, help="v7: the action-token registry (default "
+                                                        "data/catalog/action_tokens.json)")
     a = ap.parse_args(argv)
+    if a.arch == "v7":
+        return main_v7(a)
 
     os.environ.setdefault("PYTHONUTF8", "1")
     rpa = Path(a.rpa).expanduser().resolve()
@@ -525,6 +545,244 @@ def main(argv=None):
     print(f"\nPRETRAINED: {pack} (step {final}, {tokens / 1e9:.2f}B tokens). The current base and the installed "
           "model are unchanged. Next: MODE = \"full\" with BASE = \"v6\" in cell 1 trains the OOA model on it. The "
           f"shards ({P['data']}) can be deleted to free disk; they are only needed to pretrain again.")
+    return 0
+
+
+# ------------------------------------------------------------------------------------------- --arch v7
+PACK_NAME_V7 = "base_v7"
+VERSION_PREFIX_V7 = "ooa-base-v7"
+
+
+def paths_v7(rpa):
+    """The v7 run's own folders (stages 2b-4); its shards and tokenizer come from the v6 ones (paths(rpa))."""
+    run = Path(rpa) / "local_run" / "pretrain_v7"
+    work = run / "base"
+    return {"run": run, "work": work, "data": work / "base_data_climbmix", "tok": work / "tokenizer",
+            "ckpt": work / "base_checkpoints" / B.MODEL_TAG, "state": run / "state.json", "log": run / "pretrain.log",
+            "pack": Path(rpa) / "train_data" / PACK_NAME_V7}
+
+
+def write_script_v7(nano, compile_ok, config):
+    """scripts/base_train_ooa_v7.py: base_setup's patch + training/v7/patch_nanochat (base_train.py stays untouched)."""
+    from v7 import patch_nanochat as PN
+    s = PN.patch_base_train_v7(B.patch_base_train(pinned_script(nano, "scripts/base_train.py"), compile_ok=compile_ok),
+                               config, HERE.parent)
+    out = Path(nano) / "scripts" / "base_train_ooa_v7.py"
+    out.write_text(s, encoding="utf-8")
+    return out
+
+
+def main_v7(a):
+    """pretrain_pc.py --arch v7 (see the module docstring)."""
+    from v7 import pretrain_v7 as PV
+    from v7 import patch_nanochat as PN
+    from v7 import registry as RG
+    from v7.config import V7Config, SHAPES
+    try:
+        sys.stdout.reconfigure(errors="replace", line_buffering=True)
+    except Exception:                                           # noqa: BLE001
+        pass
+    os.environ.setdefault("PYTHONUTF8", "1")
+    rpa = Path(a.rpa).expanduser().resolve()
+    a.rpa = str(rpa)
+    nano = rpa / "nanochat"
+    P6, P = paths(rpa), paths_v7(rpa)
+    if a.v7_shape not in SHAPES:
+        raise SystemExit(f"--v7-shape {a.v7_shape}: one of {', '.join(SHAPES)}")
+    opts = PN.parse_opts(a.v7_opts)
+    reg_path = Path(a.v7_registry) if a.v7_registry else rpa / "data" / "catalog" / RG.FILE_NAME
+    if not reg_path.exists():
+        raise SystemExit(f"no action-token registry at {reg_path} (training/v7/registry.py build)")
+    registry = RG.load(reg_path)
+    dev, dev_name, mem, cap = device_info()
+    gpu = dev == "cuda"
+    state = read_state(P["state"])
+    if a.restart and not a.check:
+        shutil.rmtree(P["ckpt"], ignore_errors=True)
+        state = {}
+        P["state"].unlink(missing_ok=True)
+    profile = resolve_profile(a, mem, gpu)
+    profile["vocab"] = B.VOCAB                               # v7 runs on the v6 tokenizer (16,384) + the registry
+    config = PN.run_config(a.v7_shape, registry, profile["seq"], opts)
+    if a.iterations:
+        profile["iterations"] = a.iterations
+    else:
+        profile["iterations"], _ = PV.horizon(config, profile["total_batch"], a.ratio or PV.TOKENS_PER_PARAM)
+    profile.pop("ratio", None)
+    if state.get("v7_config") and B.checkpoint_steps(P["ckpt"]) and not a.measure:
+        keep = V7Config.from_meta(state["v7_config"])
+        if keep.to_meta() != config.to_meta() or any(state["profile"].get(k) != profile.get(k)
+                                                     for k in ("seq", "total_batch", "iterations")):
+            print("note: continuing the v7 run in progress with its own model and settings (shape "
+                  f"{keep.shape}, options {PN.options_of(keep)}); --restart starts a new one with the new settings")
+        config = keep
+        profile = dict(state["profile"], dbs=profile["dbs"] if not a.device_batch else a.device_batch)
+        while profile["total_batch"] % (profile["dbs"] * profile["seq"]):
+            profile["dbs"] = max(1, profile["dbs"] // 2)
+    _, it, tokens = B.horizon(profile)
+    inputs = domain_inputs(rpa, a)
+    if a.tokenizer and not Path(a.tokenizer).exists():
+        a.tokenizer = None
+    print("device           :", dev_name, f"({mem:.0f} GB)" if gpu else "", "| torch.compile",
+          "off" if a.no_compile else "on")
+    print("\n".join(PV.plan_lines(config, profile, tokens)))
+    print(f"registry         : {reg_path} (version {registry['version']}, {len(registry['actions'])} actions, sha256 "
+          f"{registry['sha256'][:12]})")
+    print("domain text      :", ", ".join(f"{k} {v or 'MISSING'}" for k, v in inputs.items()))
+    done = B.checkpoint_steps(P["ckpt"])
+    print("progress         :", f"checkpoint step {done[-1]} of {it}" if done else "not started",
+          "| v6 data", "in place" if data_ready(P6["data"], 1)[0] else "to build",
+          "| v6 tokenizer", "in place" if B.read_card(P6["tok"]) else ("from " + a.tokenizer if a.tokenizer else
+                                                                       "to train"))
+    if state.get("finished"):
+        print("finished         :", state["finished"])
+
+    problems = []
+    if not gpu and not a.allow_cpu:
+        problems.append("pretraining needs an NVIDIA GPU (about a day for C on an RTX 4060; months on a CPU)")
+    if not (nano / "scripts" / "base_train.py").exists() or not (nano / "scripts" / "tok_train.py").exists():
+        problems.append(f"nanochat is missing in {nano}: run notebook cell 2 again")
+    else:
+        miss = B.missing_anchors(pinned_script(nano, "scripts/base_train.py"))
+        if miss:
+            problems.append(f"{nano / 'scripts' / 'base_train.py'} is not the pinned version "
+                            f"({NANOCHAT_COMMIT[:7]}); missing: {miss}")
+    if inputs["render"] is None and inputs["platform"] is None and a.data_from == "build":
+        problems.append("no domain text: neither train_data/sft_render (run cell 3) nor the platform files are here")
+    if inputs["catalog"] is None:
+        problems.append("no catalog.jsonl for the catalog cards (data/catalog/catalog.jsonl)")
+    problems += [f"{reg_path}: {p_}" for p_ in RG.verify(registry)]
+    try:
+        import pyarrow  # noqa: F401
+        import requests  # noqa: F401
+        import tiktoken  # noqa: F401
+        import rustbpe  # noqa: F401
+    except ImportError as ex:
+        problems.append(f"a package is missing ({ex.name}): run notebook cell 2 again")
+    for p_ in problems:
+        print("  !", p_)
+    if problems:
+        raise SystemExit("\nNot ready: fix the lines marked ! above.")
+    if a.check:
+        print("\nREADY.")
+        return 0
+
+    P["run"].mkdir(parents=True, exist_ok=True)
+    P["work"].mkdir(parents=True, exist_ok=True)
+    P6["work"].mkdir(parents=True, exist_ok=True)
+    kill_leftover(P["run"])
+    if os.name != "nt":
+        import signal
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    threads = os.cpu_count() or 4
+    env6 = dict(os.environ, NANOCHAT_BASE_DIR=str(P6["work"]), PYTHONUTF8="1", PYTHONIOENCODING="utf-8",
+                OMP_NUM_THREADS=str(1 if gpu else threads))
+    env = dict(env6, NANOCHAT_BASE_DIR=str(P["work"]), OOA_KEEP_CHECKPOINTS=str(B.KEEP_CHECKPOINTS),
+               NANOCHAT_DTYPE=("bfloat16" if cap and cap >= (8, 0) else "float16") if gpu else "float32")
+
+    # 1-2: the v6 shards and tokenizer (shared with a v6 run: the same deterministic build)
+    print("\n== 1. data (v6 shards)", flush=True)
+    cpt = B.CHARS_PER_TOKEN_MIX
+    if B.read_card(P6["tok"]) and (P6["data"] / "shard_00000.parquet").exists():
+        cpt = min(cpt, measured_cpt(P6["tok"], P6["data"]))
+    built = build_data(P6, profile, inputs, a, cpt)
+    print("\n== 2. tokenizer (v6)", flush=True)
+    make_tokenizer(P6, nano, a, inputs, built, env6, vocab=B.VOCAB)
+    real_cpt = measured_cpt(P6["tok"], P6["data"])
+    print(f"   {real_cpt:.2f} characters per token on the training mix (v6 tokenizer, before action tokens)")
+    if real_cpt < cpt * 0.98:
+        build_data(P6, profile, inputs, a, real_cpt)
+    print("\n== 2b. v7 tokenizer and shards (+ catalog cards)", flush=True)
+    for s_ in B.checkpoint_steps(P["ckpt"]):
+        m = json.loads((P["ckpt"] / f"meta_{s_:06d}.json").read_text(encoding="utf-8"))
+        if (m.get("registry") or {}).get("sha256") not in (None, registry["sha256"]):
+            raise SystemExit(f"the v7 run in progress was trained with another action-token registry "
+                             f"({m['registry']['sha256'][:12]}) than {reg_path} ({registry['sha256'][:12]}): "
+                             "--restart starts it again")
+    PV.install_tokenizer(P6["tok"], P["tok"], reg_path)
+    cards = PV.build_card_data(P6["data"], P["data"], inputs["catalog"], registry)
+    sha = B.tokenizer_sha1(P["tok"])
+    for s_ in B.checkpoint_steps(P["ckpt"]):
+        m = json.loads((P["ckpt"] / f"meta_{s_:06d}.json").read_text(encoding="utf-8"))
+        if m.get("tokenizer_sha1") not in (None, sha):
+            raise SystemExit(f"the v7 run in progress was trained with another tokenizer (sha1 "
+                             f"{m['tokenizer_sha1'][:12]}) than {P['tok']} ({sha[:12]}): --restart starts it again")
+
+    write_script_v7(nano, not a.no_compile, config)
+    if state.get("finished") and (P["pack"] / "base_checkpoints").exists() and not a.measure:
+        print(f"\nalready pretrained on {state['finished']}: {P['pack']}. --restart pretrains again (the pack is "
+              f"then kept as {PACK_NAME_V7}_before_<date>).")
+        return 0
+    if a.measure:
+        print(f"\n== measuring {a.measure} steps", flush=True)
+        mdir = P["work"] / "base_checkpoints" / "measure"
+        shutil.rmtree(mdir, ignore_errors=True)
+        mp = dict(profile, iterations=a.measure, save_every=-1, eval_every=-1, sample_every=-1)
+        cmd = [sys.executable, "-m", "scripts.base_train_ooa_v7"] + B.base_train_args(
+            mp, device_type=None if gpu else "cpu", model_tag="measure")
+        watch = {}
+        rc, tps = run_train(cmd, str(nano), env, P["log"], a.measure, watch)
+        shutil.rmtree(mdir, ignore_errors=True)
+        if rc != 0 or len(tps) < 2:
+            raise SystemExit(f"the measuring run stopped (exit {rc}); see {P['log']}")
+        steady = tps[2:] or tps[1:]
+        tp = sum(steady) / len(steady)
+        print(f"\nMEASURED: {tp:,.0f} tokens/s for v7 {config.shape} at {profile['seq']} x {profile['dbs']} rows; peak "
+              f"memory {watch.get('peak_mib', 0) / 1024:.1f} GB -> the full run ({tokens / 1e9:.2f}B tokens) takes "
+              f"about {tokens / tp / 3600:.1f} h")
+        return 0
+
+    # 3: pretrain (resumable)
+    print("\n== 3. pretrain (v7)", flush=True)
+    if not state.get("profile"):
+        state = {"arch": "v7", "profile": profile, "v7_config": config.to_meta(),
+                 "started": time.strftime("%Y-%m-%d %H:%M"), "tokenizer_sha1": sha, "nanochat": NANOCHAT_COMMIT,
+                 "registry": {k: registry[k] for k in ("version", "sha256", "catalog_sha256")}, "cards": cards}
+    state["profile"]["dbs"] = profile["dbs"]
+    write_state(P["state"], state)
+    while True:
+        resume = healthy_resume_step(P["ckpt"])
+        if resume is not None and resume >= it:
+            break
+        print(("   resuming from step %d of %d" % (resume, it)) if resume else f"   starting: {it} steps", flush=True)
+        cmd = [sys.executable, "-m", "scripts.base_train_ooa_v7"] + B.base_train_args(
+            profile, resume_step=resume, device_type=None if gpu else "cpu")
+        watch = {}
+        rc, _ = run_train(cmd, str(nano), env, P["log"], it, watch, a.stop_after)
+        if watch.get("stopped"):
+            break
+        if watch.get("nan") or rc == B.NAN_EXIT:
+            state.setdefault("nan_stops", []).append({"after_step": resume, "why": watch.get("nan"),
+                                                      "time": time.strftime("%Y-%m-%d %H:%M")})
+            write_state(P["state"], state)
+            raise SystemExit(f"\nSTOPPED: the v7 pretraining went unstable ({watch.get('nan') or 'nan'}). Nothing "
+                             f"broken was saved; the newest good checkpoint is step {healthy_resume_step(P['ckpt'])}. "
+                             f"Send the 'step ... | loss' lines above and the end of {P['log']}.")
+        if rc != 0:
+            raise SystemExit(f"v7 pretraining stopped with an error (exit {rc}; see the end of {P['log']}). Run again: "
+                             f"it resumes from the newest checkpoint (step {healthy_resume_step(P['ckpt'])}).")
+    final = healthy_resume_step(P["ckpt"])
+    if final is None or final < it:
+        print(f"stopped after step {final} (--stop-after): run again to resume")
+        return 0
+
+    # 4: pack
+    print("\n== 4. pack (v7)", flush=True)
+    info = {"arch": "ooa-v7", "profile": profile, "v7_config": config.to_meta(), "tokens": tokens, "steps": it,
+            "nanochat": NANOCHAT_COMMIT, "cards": cards,
+            "data_manifest_sha1": hashlib.sha1((P["data"] / "manifest.json").read_bytes()).hexdigest(),
+            "tokenizer": B.read_card(P["tok"])}
+    pack = B.write_pack(P["work"], final, P["pack"], info=info, data_card=P6["data"])
+    shutil.copy2(P["ckpt"] / RG.FILE_NAME, pack / "base_checkpoints" / B.MODEL_TAG / RG.FILE_NAME)
+    ver = f"{VERSION_PREFIX_V7}-{config.shape}-{time.strftime('%Y%m%d')}-step{final}"
+    (pack / "VERSION").write_text(ver + "\nv7 base model (training/v7, DESIGN_V7.md): FineWeb-Edu (ODC-By 1.0) + the "
+                                  "owner's domain text + catalog cards; see DATA_CARD.md\n", encoding="utf-8")
+    state["finished"] = time.strftime("%Y-%m-%d %H:%M")
+    state["pack"] = str(pack)
+    write_state(P["state"], state)
+    shutil.rmtree(P["ckpt"], ignore_errors=True)
+    print(f"\nPRETRAINED (v7): {pack} ({ver}, {PV.tokens_text(tokens)} tokens). Next: train_pc.py --mode full --base v7 "
+          "trains its OOA SFT.")
     return 0
 
 

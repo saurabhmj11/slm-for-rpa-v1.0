@@ -89,19 +89,21 @@ REFINE_LR = 0.35                 # the Colab run peaked at 0.8 and ended at 0 (w
 START_FROM = ("auto", "drive", "pc")     # notebook cell 1 REFINE_FROM (topup / refine)
 
 
-BASES = ("current", "v6")      # MODE "full": the base model the SFT starts from (notebook cell 1 BASE)
+BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
+                                 # pretrain_pc.py --arch v7's pack, PC only)
 
 
 def base_root(rpa, base="current"):
     """The base model pack: "current" the Colab base (train_data/base, from Drive nanochat_base), "v6" the clean
-    base (train_data/base_v6: pretrain_pc.py's pack, or Drive nanochat_base_v6 downloaded by data_pc.py)."""
-    return Path(rpa) / "train_data" / ("base_v6" if base == "v6" else "base")
+    base (train_data/base_v6: pretrain_pc.py's pack, or Drive nanochat_base_v6 downloaded by data_pc.py), "v7" the
+    v7 base (train_data/base_v7: pretrain_pc.py --arch v7)."""
+    return Path(rpa) / "train_data" / {"v6": "base_v6", "v7": "base_v7"}.get(base, "base")
 
 
 def run_name(mode, base="current"):
     """The run's state folder under local_run: a full run on the v6 base has its own (local_run/full_v6), so
     switching BASE never throws a run in progress away."""
-    return "full_v6" if mode == "full" and base == "v6" else mode
+    return f"full_{base}" if mode == "full" and base in ("v6", "v7") else mode
 
 
 def pick_tokenizer(rpa, src_root, meta):
@@ -270,9 +272,10 @@ def colab_problems(st, data, tok, tps, seq, dbs):
     return out
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok, fixes=()):
-    """nanochat/scripts/chat_sft_ooa.py for one chunk (sft_chunks.write_script, the same as Colab cell 7)."""
-    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent, fixes)
+def write_script(nano, data, views, smoltalk, seed, compile_ok, fixes=(), arch=None):
+    """nanochat/scripts/chat_sft_ooa.py for one chunk (sft_chunks.write_script, the same as Colab cell 7). arch: the
+    start checkpoint's (sft_setup.base_arch); a v7 checkpoint gets the v7 patch on top (training/v7/patch_nanochat)."""
+    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent, fixes, arch=arch)
 
 
 def device_info():
@@ -364,8 +367,12 @@ def main(argv=None):
                                                             f"{FULL_STEPS}, topup {TOPUP_STEPS}, refine {REFINE_STEPS})")
     ap.add_argument("--chunks", type=int, default=0, help=f"saved pieces (0: refine steps/{REFINE_CHUNK}; else 1 on a "
                                                           "GPU, steps/50 on a CPU)")
-    ap.add_argument("--seq", type=int, default=0, choices=[0, 2048, 4096],
-                    help="window (0: 4096 as Colab; 2048 on a CPU PC with less than 10 GB RAM, as notebook cell 2)")
+    ap.add_argument("--seq", type=int, default=0, choices=[0, 512, 1024, 2048, 4096],
+                    help="window (0: 4096 as Colab; 2048 on a CPU PC with less than 10 GB RAM, as notebook cell 2; "
+                         "512 / 1024 only for CPU smoke tests)")
+    ap.add_argument("--tokens-per-step", type=int, default=TOKENS_PER_STEP,
+                    help=f"tokens per optimizer step (default {TOKENS_PER_STEP:,}, every mode; smaller only for CPU "
+                         "smoke tests)")
     ap.add_argument("--device-batch", type=int, default=0, help="rows per pass (0: from GPU memory; 1 on a CPU)")
     ap.add_argument("--lr", type=float, default=None, help=f"--init-lr-frac (full {FULL_LR}, topup {TOPUP_LR}, "
                                                            f"refine {REFINE_LR})")
@@ -393,7 +400,7 @@ def main(argv=None):
     seq_given = bool(a.seq)
     a.seq = a.seq or default_seq(gpu)
     a.steps = a.steps or (FULL_STEPS if full else REFINE_STEPS if refine else TOPUP_STEPS)
-    tps = TOKENS_PER_STEP
+    tps = a.tokens_per_step
     if colab:                                   # the Colab run's own plan; nothing of it is chosen here
         c_root, c_st, c_d8, c_step = colab_source(rpa, a.start)
         if c_st:
@@ -409,7 +416,7 @@ def main(argv=None):
     # SmolTalk (general chat rows) only on the current base: the clean base (v6) stays clean (SmolTalk is largely
     # another model's output, under that model licence's naming / notice terms; training/pretrain/DATA_CARD.md)
     a.smoltalk = a.smoltalk if a.smoltalk is not None else (
-        SMOLTALK_ROWS if full and not a.measure and a.base != "v6" else 0)
+        SMOLTALK_ROWS if full and not a.measure and a.base not in ("v6", "v7") else 0)
     dbs = a.device_batch or (gpu_batch(mem, a.seq) if gpu else 1)
     if tps % (a.seq * dbs):
         raise SystemExit(f"--device-batch {dbs} does not divide {tps} tokens per step at window {a.seq}")
@@ -477,8 +484,13 @@ def main(argv=None):
     except (OSError, ValueError):
         src_meta = {}
     tok, tok_why = pick_tokenizer(rpa, src_root, src_meta)
+    arch = T.base_arch(src_meta)               # v7 only through the start checkpoint's meta (DESIGN_V7 section 8)
 
     problems = []
+    if arch == T.ARCH_V7 and tok is not None:
+        why = T.v7_problem(src_meta, tok, src_d8)      # the tokenizer folder must hold the checkpoint's registry
+        if why:
+            problems.append("v7 start model: " + why)
     if colab:
         problems += colab_problems(c_st, data, tok, tps, a.seq, dbs)
     if src_step is None and not (colab and not c_st):
@@ -553,6 +565,12 @@ def main(argv=None):
     print("assistant folder :", rpa)
     print("device           :", dev_name, f"({mem:.0f} GB)" if gpu else "", "| torch.compile", "off" if a.no_compile else "on")
     print("mode             :", a.mode, "| from", src_d8, f"step {src_step}")
+    if arch == T.ARCH_V7:
+        _c = src_meta.get("v7_config") or {}
+        print("architecture     :", f"v7 (shape {_c.get('shape')}, d{_c.get('n_layer')} x {_c.get('n_embd')}, "
+              f"{_c.get('n_head')}/{_c.get('n_kv_head')} heads; mlp {_c.get('mlp')}, nope_every {_c.get('nope_every')}, "
+              f"mtp {_c.get('mtp_depth')}; registry v{(src_meta.get('registry') or {}).get('version')}); slot dropout "
+              "3% of the rows")
     if colab and c_st:
         print("Colab run        :", f"started {c_st.get('started')} on Colab, {c_st.get('done', 0)} of "
               f"{c_st.get('chunks')} chunks done there ({c_st.get('base', {}).get('tag')} base "
@@ -627,6 +645,8 @@ def main(argv=None):
                  "data_order": DATA_ORDER, "data_cursor": 0, "fixes": list(T.FIXES),
                  "install_step": a.steps if full else src_step + a.steps,
                  "drive_origin": drive_id(src_root) or (local_origin(rpa) if src_root == rpa / "nanochat_base" else None)}
+        if tps != TOKENS_PER_STEP:                    # --tokens-per-step (smoke tests): the run keeps its own
+            state["tokens_per_step"] = tps
     elif not colab:
         state["views"] = views                               # same plan unless the data changed
     state.setdefault("base_lrs", base_lrs(rpa, src_root if full else None))   # one set of rates for every chunk
@@ -665,7 +685,10 @@ def main(argv=None):
         print("   optimizer:", why_opt, flush=True)
         seed_k, data_start = chunk_data(state, k)
         fixes = state.get("fixes") or ()          # a run started before the fixes keeps the patch it started with
-        write_script(nano, data, views, a.smoltalk, seed_k, compile_ok=not a.no_compile, fixes=fixes)
+        if arch == T.ARCH_V7:
+            fixes = tuple(sorted(set(fixes) | set(T.FIXES)))     # v7 runs are new: clipping and every fix
+        write_script(nano, data, views, a.smoltalk, seed_k, compile_ok=not a.no_compile, fixes=fixes,
+                     **({"arch": arch} if arch == T.ARCH_V7 else {}))      # v6: the call as before
         data_out = work / "data_cursor.json"
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(HERE.parent), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", NANOCHAT_DTYPE=dtype, OMP_NUM_THREADS=str(1 if gpu else threads),

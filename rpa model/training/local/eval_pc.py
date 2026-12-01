@@ -189,7 +189,7 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
     if d8.exists() and any(d8.iterdir()):
         keep.mkdir(parents=True, exist_ok=True)
         for f in d8.iterdir():
-            if re.match(r"(model|meta|optim)_\d+", f.name):
+            if re.match(r"(model|meta|optim)_\d+", f.name) or f.name == "action_tokens.json":   # v7: its registry
                 shutil.move(str(f), keep / f.name)
         for f in ("catalog.jsonl", "examples.jsonl"):
             if (rpa / "sft" / f).exists():
@@ -197,6 +197,8 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
         log(f"  the previous model (step {old}) and its catalog / examples are kept in {keep}")
     d8.mkdir(parents=True, exist_ok=True)
     shutil.copy2(Path(new_dir) / f"model_{new_step:06d}.pt", d8 / f"model_{final_step:06d}.pt")
+    if (Path(new_dir) / "action_tokens.json").exists():          # v7: the registry the weights were saved with
+        shutil.copy2(Path(new_dir) / "action_tokens.json", d8 / "action_tokens.json")
     m = json.loads((Path(new_dir) / f"meta_{new_step:06d}.json").read_text(encoding="utf-8"))
     m["step"] = final_step
     m.setdefault("ooa_local", {}).update(info, installed=stamp)
@@ -206,7 +208,7 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
         shutil.copy2(data / f, rpa / "sft" / f)
     tok = info.get("tokenizer")
     if tok and Path(tok).exists():                 # the model's own tokenizer (v6: another one than the old model's)
-        for f in ("tokenizer.pkl", "token_bytes.pt", "tokenizer_card.json"):
+        for f in ("tokenizer.pkl", "token_bytes.pt", "tokenizer_card.json", "action_tokens.json"):   # v7: + registry
             dst = base / "tokenizer" / f
             if not (Path(tok) / f).exists():
                 if dst.exists():                   # a card of the tokenizer being replaced
@@ -296,6 +298,8 @@ def compare_main(a):
     (work / "new" / "chatsft_checkpoints" / "d8").mkdir(parents=True)
     for f in (f"model_{nstep:06d}.pt", f"meta_{nstep:06d}.json"):     # a model folder as NanochatLocal wants it
         shutil.copy2(new_dir / f, work / "new" / "chatsft_checkpoints" / "d8" / f)
+    if (new_dir / "action_tokens.json").exists():                    # v7: the registry it was saved with (load_any)
+        shutil.copy2(new_dir / "action_tokens.json", work / "new" / "chatsft_checkpoints" / "d8" / "action_tokens.json")
     if st.get("tokenizer") and not a.tokenizer:
         a.tokenizer = st["tokenizer"]
     nmeta = json.loads((new_dir / f"meta_{nstep:06d}.json").read_text(encoding="utf-8"))
@@ -307,6 +311,9 @@ def compare_main(a):
         raise SystemExit("no tokenizer found for the new model (its pack must carry the tokenizer it was trained with)")
     if tokenizer_problem(nmeta, tok):
         raise SystemExit("NOT TESTED, NOT INSTALLED: " + tokenizer_problem(nmeta, tok))
+    import sft_setup as _T
+    if _T.v7_problem(nmeta, tok, new_dir):         # a v7 model: its tokenizer folder must hold its registry
+        raise SystemExit("NOT TESTED, NOT INSTALLED: " + _T.v7_problem(nmeta, tok, new_dir))
     shutil.copytree(tok, work / "new" / "tokenizer")
     rows = sample_rows(rpa / "eval", a.per_set)
     ids = [r[0] for r in rows]

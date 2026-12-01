@@ -1661,7 +1661,8 @@ def make_handler(router, token=None):
 
         def do_GET(self):
             if self.path == "/health":
-                return self._send(200, {"ok": True, "policy": asdict(router.policy), "mode": router.default_mode})
+                return self._send(200, {"ok": True, "policy": asdict(router.policy), "mode": router.default_mode,
+                                        "model": model_health(router.local)})
             if not self._authorized():
                 return
             if self.path == "/v1/models":
@@ -1691,6 +1692,17 @@ def make_handler(router, token=None):
                 return self._send(400 if out.get("error") else 200, out)
             self._send(404, {"error": "not found"})
     return H
+
+
+HEALTH_MODEL_KEYS = ("arch", "shape", "options", "registry_version", "registry_sha256", "catalog_sha256", "version",
+                     "step", "catalog_lock")
+
+
+def model_health(local):
+    """The local model's architecture for /health: arch (ooa-v6 / ooa-v7), and for v7 its shape, options, action-token
+    registry version and catalog sha (model_backend.arch_info); {} without a local model or one that says nothing."""
+    info = getattr(local, "info", None) or {}
+    return {k: info[k] for k in HEALTH_MODEL_KEYS if k in info}
 
 
 def serve(router, port=8080, host="127.0.0.1", token=None):

@@ -59,6 +59,8 @@ def copy_model(src, step, dst, optimizer=True, new_step=None):
         if re.match(rf"(model|meta)_{step:06d}\.", f.name) or (optimizer and re.match(rf"optim_{step:06d}_", f.name)):
             name = f.name if new_step is None else f.name.replace(f"_{step:06d}", f"_{new_step:06d}", 1)
             shutil.copy2(f, dst / name)
+    if (Path(src) / "action_tokens.json").is_file():           # a v7 checkpoint: the registry it was saved with
+        shutil.copy2(Path(src) / "action_tokens.json", dst / "action_tokens.json")
 
 
 def model_health(d8, step):
@@ -264,10 +266,11 @@ def data_after_chunk(state, out_file, start):
     return rec
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fixes=()):
+def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fixes=(), arch=None):
     """nanochat/scripts/chat_sft_ooa.py: the pinned chat_sft.py patched by sft_setup.patch_chat_sft (window fix, the
-    mixture, NaN guard; fixes: the run's state["fixes"], sft_setup.FIXES for a new run) + the run-wide Muon momentum
-    ramp; tasks/ooa.py from training_dir (the original chat_sft.py stays untouched)."""
+    mixture, NaN guard; fixes: the run's state["fixes"], sft_setup.FIXES for a new run; arch: the start checkpoint's,
+    sft_setup.base_arch) + the run-wide Muon momentum ramp; tasks/ooa.py from training_dir (the original chat_sft.py
+    stays untouched)."""
     s = pinned_chat_sft(nano)
     missing = [k for k, a in {"window": T.WINDOW_ANCHOR, "meta": T.META_ANCHOR, "tasks start": T.TASKS_START,
                               "tasks end": T.TASKS_END, "import": T.IMPORT_ANCHOR, "loader": T.LOADER_OLD,
@@ -275,7 +278,8 @@ def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fi
                               "validation line": T.VAL_ANCHOR}.items() if a not in s]
     if missing:
         raise SystemExit(f"chat_sft.py does not match the pinned nanochat; missing: {missing}")
-    s = T.patch_chat_sft(s, Path(data).as_posix(), views, smoltalk_rows=smoltalk, seed=seed, fixes=fixes)
+    s = T.patch_chat_sft(s, Path(data).as_posix(), views, smoltalk_rows=smoltalk, seed=seed, fixes=fixes,
+                         **({"arch": arch} if arch == T.ARCH_V7 else {}))
     if s.count(MOMENTUM_OLD) != 1:
         raise SystemExit("chat_sft.py is not the expected version (Muon momentum line)")
     s = s.replace(MOMENTUM_OLD, MOMENTUM_NEW, 1)                # chunk k continues the momentum ramp of chunk k-1

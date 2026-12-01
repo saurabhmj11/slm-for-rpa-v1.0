@@ -345,3 +345,24 @@ looped core, Muon tuning, and ReLU² activation-sparsity CPU speed versus SwiGLU
 **Process note.** The planned independent code and experiment reviews were not run, to save wall-clock time. All 32
 `test_v7.py` checks pass: decode == full forward with NoPE and SwiGLU, MTP dropped at serving, and meta round trip.
 Treat the first GPU run as the confirming experiment.
+
+## 13. Integration (phase 2): v7 behind checkpoint meta
+
+v7 is chosen ONLY by checkpoint meta `"arch": "ooa-v7"` (or `pretrain_pc.py --arch v7` for a new base). A v6 checkpoint
+goes through every tool exactly as before: same scripts byte for byte, same loader call, same decode path.
+
+| part | what changed |
+|---|---|
+| `training/local/pretrain_pc.py` | `--arch v7` (default v6) `--v7-shape C` `--v7-opts JSON` `--v7-registry`; RECIPE on unless switched off (e.g. `'{"mtp_depth": 0}'`); stages 1-2 are the v6 shards / tokenizer, then `local_run/pretrain_v7`: the v7 tokenizer folder (v6 files + registry) and the shards with one catalog card per action x 4 spread through them (`training/v7/pretrain_v7.py`); horizon 20 tokens per serving parameter (C: 5,460 steps x 262,144 = 1.43B); pack `train_data/base_v7` |
+| `training/v7/patch_nanochat.py` | text patches of `base_train.py` (on top of `base_setup`) and `chat_sft.py` (on top of `sft_setup` / `sft_chunks`): GPTv7 + V7Tokenizer, extended token_bytes, clipping 1.0, z-loss and MTP loss (GPTv7's forward), meta `arch` / `v7_config` / `registry` / `mtp` + `action_tokens.json` next to every checkpoint, resume refuses another config, SFT slot dropout 3% |
+| `training/sft_setup.py`, `sft_chunks.py`, `training/local/train_pc.py` | SFT follows the start checkpoint's arch (`base_arch(meta)`); `--base v7`; a tokenizer folder whose registry sha differs from the checkpoint's is refused (`v7_problem`); v7 runs always get the clipping fix; `--tokens-per-step` and `--seq 512/1024` only for CPU smoke tests |
+| `v7/load.py` | `load_any(phase="eval")` drops the training-only MTP module (it stays in the file so SFT chunks / resumes continue it) |
+| `assistant/model_backend.py`, `training/local/eval_pc.py` | load through `load_model_any`; `info` carries arch / shape / options / registry; eval and install copy `action_tokens.json` and refuse a registry mismatch |
+| `assistant/constrained.py` | `TokenLock` (token-mask lock: at an action slot only the request's allowed, non-retired action tokens) when the tokenizer has a registry, `NameConstraint` (character trie) otherwise; `_decode_step` / `_prefill_from` dispatch to `GPTv7.decode_step` / `prefill_from` |
+| `serving/ooa_server.py` | `/health` has `model`: arch, shape, options, registry version / sha, catalog sha |
+
+The Colab notebooks stay on v6 (v7 there is not a one-line switch: the Colab cells copy the v6 modules and pack
+layout; the PC tools above are the v7 path).
+
+Tests: `training/v7/test_v7_integration.py` (patches against the pinned nanochat, v6 script unchanged, registry
+refusal, slot dropout, token lock, batched decode == full forward, cards, /health).

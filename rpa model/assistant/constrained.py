@@ -155,6 +155,37 @@ class NameConstraint:
         return [t for t in candidate_ids if self.tokens[t] and self.ok(names, prefix, self.tokens[t])]
 
 
+class TokenLock(NameConstraint):
+    """The v7 catalog lock (DESIGN_V7 section 4, "Decoding and the catalog lock"): a v7 tokenizer has one token per
+    action id, so right where an action id starts (after the '{"action":"' structure token, or the same text from
+    BPE) the next token must be one of the allowed action tokens: the catalog entries this request may use, minus
+    retired ones (an action without a token yet, added to the catalog after the model was trained, is not offered:
+    training/v7/extend_model.py gives it one). Once the action token is written the slot is complete and nothing more
+    is constrained there (the model closes it with its '","args":{' structure token). Input / output names keep the
+    character lock of NameConstraint (lock_keys). The v6 path never builds this class."""
+
+    def __init__(self, catalog_entries, token_strings, tokenizer, lock_core_args=False, lock_keys=False):
+        super().__init__(catalog_entries, token_strings, lock_core_args=lock_core_args, lock_keys=lock_keys)
+        self.action_ids = sorted(tokenizer.action_token_ids([e["id"] for e in catalog_entries]))
+        self._allowed = set(self.action_ids)
+        self.without_token = sorted({e["id"] for e in catalog_entries} - set(tokenizer.actions))
+
+    def allowed(self, slot, candidate_ids):
+        if slot[0] != "action":
+            return super().allowed(slot, candidate_ids)
+        if slot[3]:
+            return None                    # the action token was written: the slot is complete
+        return [t for t in candidate_ids if t in self._allowed]
+
+
+def name_lock(catalog_entries, token_strings, tokenizer, lock_keys=False):
+    """The catalog lock for a model's tokenizer: TokenLock when it has an action-token registry (v7), else the
+    character lock NameConstraint (v6, unchanged)."""
+    if getattr(tokenizer, "registry", None) is not None:
+        return TokenLock(catalog_entries, token_strings, tokenizer, lock_keys=lock_keys)
+    return NameConstraint(catalog_entries, token_strings, lock_keys=lock_keys)
+
+
 def token_strings(tok, vocab_size):
     """Decoded text of every token id (special tokens -> '' so they are never allowed inside a name)."""
     out = []
@@ -286,7 +317,10 @@ def _rotary(x, cos, sin):
 def _decode_step(model, idx, K, V, pos, prev):
     """One decode step for B rows. idx (B, 1) token ids; K, V (n_layer, B, T, H, D) caches; pos (B,) long tensor: the
     position each row's token takes; prev (B, 1, C) the previous token's normalized embedding (smear). Writes the new
-    keys / values into the caches and returns (logits (B, vocab), new prev)."""
+    keys / values into the caches and returns (logits (B, vocab), new prev). A v7 model (training/v7 GPTv7) runs its
+    own decode_step (same contract; its options, shared VE table and slot mask)."""
+    if hasattr(model, "decode_step"):
+        return model.decode_step(idx, K, V, pos, prev)
     import torch
     import torch.nn.functional as TF
     B = idx.size(0)
@@ -343,7 +377,10 @@ def _prefill_from(model, ids, start, K1, V1, prev):
     are run, at their own positions, and their keys / values written after the shared ones. prev (1, 1, C): the
     normalized embedding of token start - 1 (smear). The same computation as a whole-prompt prefill (GPT.forward), so a
     prompt that extends one prefilled before it (a guided answer start, the understander's "Clear request:" start)
-    costs only its own tokens. Returns (logits (1, vocab) of the last token, its normalized embedding (1, 1, C))."""
+    costs only its own tokens. Returns (logits (1, vocab) of the last token, its normalized embedding (1, 1, C)).
+    A v7 model runs its own prefill_from."""
+    if hasattr(model, "prefill_from"):
+        return model.prefill_from(ids, start, K1, V1, prev)
     import torch
     import torch.nn.functional as TF
     dev = K1.device

@@ -833,11 +833,13 @@ def test_mtp_is_training_only_and_saves_and_loads():
     assert torch.allclose(total, ce + m.config.z_loss * (lse * lse).mean() + m.config.mtp_lambda * mtp, atol=1e-5)
     with tempfile.TemporaryDirectory() as root:
         _, ck = _pack(root, m)
-        m2, _, meta = load_any(ck, "cpu")
+        m2, _, meta = load_any(ck, "cpu")                  # serving: the MTP module is dropped at load
         assert meta["v7_config"]["mtp_depth"] == 1 and meta["v7_config"]["mlp"] == "swiglu"
-        assert hasattr(m2, "mtp") and m2.config == m.config
+        assert not hasattr(m2, "mtp") and m2.config.mtp_depth == 0 and not m2.training
         with torch.no_grad():
             assert torch.equal(m2(x), lg)
+        m3, _, _ = load_any(ck, "cpu", phase="train")     # training (SFT, resume): kept
+        assert hasattr(m3, "mtp") and m3.config == m.config and m3.training
     n0 = m.num_scaling_params()
     m.drop_mtp()
     assert not hasattr(m, "mtp") and m.config.mtp_depth == 0
