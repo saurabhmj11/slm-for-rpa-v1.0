@@ -123,6 +123,11 @@ class V7Config:
         return [(0, self.base_vocab + self.n_struct), (self.action_start, self.action_start + self.n_actions)]
 
 
+# The v7 training recipe chosen by the round-1 CPU ablation (DESIGN_V7 section 12). Pass **RECIPE to make_config
+# for new v7 runs. V7Config defaults stay at the committed GPTv7 behaviour so old checkpoints load unchanged.
+RECIPE = {"mlp": "swiglu", "nope_every": 4, "mtp_depth": 1}
+
+
 def make_config(shape="C", registry=None, sequence_len=2048, **over):
     """A V7Config for a preset shape (or an explicit (n_layer, n_embd, n_head, n_kv_head) tuple), sized from the
     registry (vocab, base vocab, assigned slots, hashes) when one is given."""

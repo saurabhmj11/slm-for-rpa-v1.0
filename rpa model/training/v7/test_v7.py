@@ -859,6 +859,17 @@ def test_rope_frac_tables():
 
 
 # ------------------------------------------------------------------------------------------------- runner
+def test_recipe_round_trip_and_serving_params():
+    """The chosen recipe builds, keeps C's serving size (SwiGLU is param-matched, MTP is training only)."""
+    from v7.config import RECIPE
+    base = param_counts(make_config("C"))
+    rec = make_config("C", **RECIPE)
+    pc = param_counts(rec)
+    assert rec.mlp == "swiglu" and rec.nope_every == 4 and rec.mtp_depth == 1
+    assert pc["mtp"] > 0 and abs(pc["serving_total"] - base["serving_total"]) / base["serving_total"] < 0.01
+    assert sum(not rec.rope_layer(i) for i in range(rec.n_layer)) == rec.n_layer // 4
+
+
 if __name__ == "__main__":
     import time
     fails = 0

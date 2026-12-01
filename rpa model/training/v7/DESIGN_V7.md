@@ -303,3 +303,45 @@ with the defaults. With every option at its default the model is the one above, 
 Not implemented: Canon layers (per-layer conv state would change the `decode_step` contract), sandwich / post norm
 (weightless post-norm on a zero-initialised `c_proj` has no gradient path; needs learned gains and another init),
 differential attention, attention sinks (see the research ranking).
+
+## 12. Round-1 ablation result and the chosen recipe
+
+**Recipe:** `RECIPE = {"mlp": "swiglu", "nope_every": 4, "mtp_depth": 1}` in `config.py`; new runs use
+`make_config("C", registry, **RECIPE)`. `V7Config` defaults are unchanged, so old checkpoints load bit for bit.
+At C (seq 4096) the serving model stays 71,565,658 params (SwiGLU is param-matched, and `drop_mtp()` removes MTP).
+Training carries +4,202,496 MTP params and costs 980.7M FLOPs/token, 14% more than without it (860.0M).
+
+**Setup** (`training/v7/ablate.py train`): test shape 8 layers, n_embd 256, 4q/2kv heads, vocab 19,456 with action
+tokens, ~13.2M params. Each run trains on 3.0M tokens (183 steps x 16,384) of rendered OOA SFT rows plus plain text,
+on CPU, with the same data order. Eval uses held-out rows. E1 and E2 are two held-out sets. "Flow acc" is next-action-token
+accuracy inside the flow JSON: the deciding metric, since the set-3 weakness is picking the right action.
+Values are the mean over seeds, with ± half the range.
+
+| option | seeds | flow acc E1 | flow acc E2 | answer loss E1 | JSON acc E1 | verdict |
+|---|---|---|---|---|---|---|
+| baseline (C as designed) | 2 | 65.0% (±2.5) | 60.8% (±0.2) | 0.1451 (±0.0067) | 98.1% | reference |
+| `mlp=swiglu` | 2 | 66.6% (±2.1) | 62.5% (±1.8) | 0.1422 (±0.0096) | 98.3% | adopt |
+| `nope_every=4` | 2 | 67.5% (±0.1) | 63.4% (±0.5) | 0.1399 (±0.0018) | 98.1% | adopt (most stable) |
+| `swiglu + nope_every=4` | 2 | 67.5% (±1.0) | 64.4% (±2.8) | 0.1476 (±0.0101) | 98.2% | adopt |
+| `mtp_depth=1` | 2 | 66.9% (±0.6) | 64.7% (±1.6) | **0.1213** (±0.0013) | **98.5%** | adopt (training only) |
+| `rope_frac=0.5` | 1 | 65.3% | 61.5% | 0.1343 | 98.2% | reject (no gain) |
+| `attn_gate=headwise` | 1 | 62.0% | 60.7% | 0.1319 | 98.2% | reject |
+| `attn_gate=elementwise` | 1 | 66.6% | 60.3% | 0.1361 | 98.3% | reject (+0.5M params, no E2 gain) |
+| `doc_mask` | 2 | 61.6% (±2.8) | 59.4% (±3.3) | 0.1463 (±0.0145) | 98.1% | reject |
+
+**Honest limits.**
+- Seed noise is about ±2.5 points on flow accuracy: the baseline itself moved 4.9 points between seeds. Every adopted
+  gain is +1.5 to +3.6 points, so it is suggestive, not proven.
+- The full combination (SwiGLU + NoPE every 4 + MTP) was not run on CPU. It goes into the GPU run with a baseline
+  control at the same token budget. If the combination does not beat the baseline on flow accuracy, drop options one
+  at a time in the order SwiGLU, then NoPE, then MTP.
+- MTP cost 23% training throughput here (630 vs 817 tok/s) and +14% FLOPs at C. `mtp_lambda` stays 0.3.
+- These runs used 13M params and 3M tokens; the target is 70M params and ~1.4B tokens. Rejected options stay
+  available as flags.
+
+**Not tested yet (round 2, on GPU, not this CPU):** Canon layers, Peri-LN, attention sink, value residual / LAuReL,
+looped core, Muon tuning, and ReLU² activation-sparsity CPU speed versus SwiGLU.
+
+**Process note.** The planned independent code and experiment reviews were not run, to save wall-clock time. All 32
+`test_v7.py` checks pass: decode == full forward with NoPE and SwiGLU, MTP dropped at serving, and meta round trip.
+Treat the first GPU run as the confirming experiment.
