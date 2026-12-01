@@ -217,7 +217,8 @@ def test_token_lock_only_offers_allowed_action_tokens():
     slot = ("action", None, (), "")
     assert lock.allowed(slot, range(tok.get_vocab_size())) == want
     assert lock.allowed(slot, [5, 6, want[0]]) == [want[0]]
-    assert lock.allowed(("action", None, (), entries[0]["id"]), range(10)) is None, "the action token completes it"
+    done = lock.allowed(("action", None, (), entries[0]["id"]), range(tok.get_vocab_size()))
+    assert done and all(strings[t].startswith('"') for t in done), "after the action token only closers"
     retired = dict(tok.registry)
     retired, _ = R.retire(retired, [entries[0]["id"]])
     from v7.tokenizer import V7Tokenizer
@@ -231,7 +232,55 @@ def test_token_lock_only_offers_allowed_action_tokens():
     tr.feed('{"steps":[' + tok.decode([tok.struct['{"action":"']]))
     assert tr.name_slot() == ("action", None, (), "")
     tr.feed(entries[0]["id"])
-    assert lock.allowed(tr.name_slot(), [1, 2]) is None
+    assert tr.name_slot() == ("action", None, (), entries[0]["id"])
+    assert tok.struct['","args":{'] in lock.allowed(tr.name_slot(), range(tok.get_vocab_size()))
+
+
+def test_token_lock_closes_the_action_string_after_the_action_token():
+    """Regression: once the action token is written, the lock must not let a BPE piece lengthen the id into one
+    that is not in the catalog ('ooa.csv/read' + '_x'); only the '","args":{' structure token or a closing quote
+    followed by JSON punctuation may come next, as under the v6 character lock."""
+    import constrained as C
+    tok = T7.tokenizer()
+    entries = T7.catalog_entries()[:40]
+    strings = C.token_strings(tok, tok.get_vocab_size())
+    lock = C.name_lock(entries, strings, tok)
+    aid = next(e["id"] for e in entries if e["id"] in tok.actions)
+    tr = C.JsonTracker()
+    tr.feed('{"steps":[' + tok.decode([tok.struct['{"action":"']]) + tok.decode([tok.actions[aid]]))
+    slot = tr.name_slot()
+    assert slot == ("action", None, (), aid)
+    allowed = lock.allowed(slot, range(tok.get_vocab_size()))
+    assert allowed, "the slot stays constrained"
+    assert tok.struct['","args":{'] in allowed
+    assert tok.encode('"')[0] in allowed
+    for t in allowed:
+        s = strings[t]
+        assert s.startswith('"'), (t, s)
+    # no piece that continues the id is allowed, and none is even if it is the model's top choice
+    pieces = [t for t in range(tok.get_vocab_size()) if strings[t] and strings[t][0] not in '"\\' and
+              '"' not in strings[t]]
+    assert pieces and not set(pieces) & set(allowed)
+    x = tok.encode("_x")
+    assert lock.allowed(slot, x) == [], "'_x' after the action token is refused"
+    # every allowed next token closes the string with the id complete: the step's action value is the catalog id
+    for t in allowed:
+        written = '{"action":"' + aid + strings[t]
+        assert written.split('"action":"', 1)[1].split('"', 1)[0] == aid, (t, strings[t])
+    # other text in the slot (not a complete allowed id) falls back to the character lock over the allowed ids
+    head = aid[:3]
+    part = lock.allowed(("action", None, (), head), range(tok.get_vocab_size()))
+    assert part is not None
+    for t in part:
+        s = strings[t]
+        q = s.find('"')
+        cand = head + (s if q < 0 else s[:q])
+        assert any(n.startswith(cand) for n in lock._allowed_names), (t, s)
+    nothing = lock.allowed(("action", None, (), "The"), range(tok.get_vocab_size()))
+    assert nothing == [], "no allowed id starts with free text"
+    # the v6 character lock is unchanged: it refuses the same continuation
+    v6 = C.NameConstraint(entries, strings)
+    assert v6.allowed(("action", None, (), aid), x) == []
 
 
 class _V6Tok:

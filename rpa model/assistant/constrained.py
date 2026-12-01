@@ -160,22 +160,35 @@ class TokenLock(NameConstraint):
     action id, so right where an action id starts (after the '{"action":"' structure token, or the same text from
     BPE) the next token must be one of the allowed action tokens: the catalog entries this request may use, minus
     retired ones (an action without a token yet, added to the catalog after the model was trained, is not offered:
-    training/v7/extend_model.py gives it one). Once the action token is written the slot is complete and nothing more
-    is constrained there (the model closes it with its '","args":{' structure token). Input / output names keep the
-    character lock of NameConstraint (lock_keys). The v6 path never builds this class."""
+    training/v7/extend_model.py gives it one). Once the action token is written the slot is complete: the next token
+    must close the string, either the '","args":{' structure token or a closing quote followed only by JSON
+    punctuation, so the id cannot be lengthened into one that is not in the catalog (the v6 character lock gives the
+    same guarantee). Any other text already in the slot falls back to the character lock over the allowed ids. Input /
+    output names keep the character lock of NameConstraint (lock_keys). The v6 path never builds this class."""
 
     def __init__(self, catalog_entries, token_strings, tokenizer, lock_core_args=False, lock_keys=False):
         super().__init__(catalog_entries, token_strings, lock_core_args=lock_core_args, lock_keys=lock_keys)
         self.action_ids = sorted(tokenizer.action_token_ids([e["id"] for e in catalog_entries]))
         self._allowed = set(self.action_ids)
+        self._allowed_names = sorted(tokenizer.action_of_token[t] for t in self.action_ids)
+        self._allowed_name_set = set(self._allowed_names)
+        # structure tokens that close the action string and go on with the step ('","args":{')
+        self._closers = {int(t) for s, t in tokenizer.struct.items() if s.startswith('",')}
         self.without_token = sorted({e["id"] for e in catalog_entries} - set(tokenizer.actions))
 
     def allowed(self, slot, candidate_ids):
         if slot[0] != "action":
             return super().allowed(slot, candidate_ids)
-        if slot[3]:
-            return None                    # the action token was written: the slot is complete
-        return [t for t in candidate_ids if t in self._allowed]
+        prefix = slot[3]
+        if not prefix:
+            return [t for t in candidate_ids if t in self._allowed]
+        if prefix in self._allowed_name_set:      # the action token was written: only a token that closes the string
+            done = [prefix]
+            return [t for t in candidate_ids
+                    if t in self._closers or (self.tokens[t] and self.ok(done, prefix, self.tokens[t]))]
+        # text that is not a complete allowed id (e.g. from a slot the lock did not open): character lock over the
+        # allowed ids
+        return [t for t in candidate_ids if self.tokens[t] and self.ok(self._allowed_names, prefix, self.tokens[t])]
 
 
 def name_lock(catalog_entries, token_strings, tokenizer, lock_keys=False):
