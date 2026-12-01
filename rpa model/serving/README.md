@@ -139,8 +139,9 @@ The team is one model playing roles with different prompts (`Router._team`):
   this?"); auto leaves a story in fewer than 2 named apps to the single answer. The pieces are joined into their
   containers, their variables linked, then repaired and checked as a whole. It runs BEFORE the single answer: a
   step-built flow that leaves no clause of the request uncovered is kept at once; otherwise the single answer runs
-  in the time left (one batch, no retries, parts or fixer rounds, when a step-built flow verified) and the
-  step-built flow is kept unless the single answer covers more of the request's clauses (`step_builder.prefer`). The reply's `ooa` field has `step_builder` (steps, built, failed, verified, kept,
+  in the time left (one batch, no retries or fixer rounds, and a long plan not built in parts, when a step-built
+  flow verified) and the step-built flow is kept unless the single answer covers more of the request's clauses
+  (`step_builder.prefer`). The reply's `ooa` field has `step_builder` (steps, built, failed, verified, kept,
   seconds, model_calls). The step path has its own time budget (`Policy.step_time`, 60 s: its generations are cut
   then, and its second wave starts only in the first 60% of it), so the single answer always has the rest of the
   mode's time. Fast mode never runs it.

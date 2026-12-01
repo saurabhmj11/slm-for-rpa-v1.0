@@ -313,6 +313,9 @@ def _critic_part_problem(part, clause, have, loop_items, boxed):
     return None
 
 
+PLAN_ONLY = "the single answer's plan is long; a step-built flow had verified, so it was not built in parts"
+
+
 class Router:
     """Layers, in order: ask-first gate (a request that only points at something the user knows gets a question,
     ooa_format.ask_first; Policy.ask_first, off in fast mode) -> retrieval context (actions, similar examples, the
@@ -322,6 +325,8 @@ class Router:
     escalation (a bigger model through the Anthropic API or any OpenAI-compatible endpoint, when the policy allows)
     -> safety warnings on the verified flow. A model trained before context and plans (prompt_format "plain") gets
     the request only and answers with flow JSON; that path works as before."""
+
+    _plan_only = False                 # _team_answer: a plan that stops for parts is not built (_steps_then_single)
 
     def __init__(self, catalog, platform, policy, local=None, cloud=None, examples=None, prompt_format=None, mode=None):
         """mode: the mode a request runs in when it names none (auto | fast | smart | ultra; None: the policy's own
@@ -891,6 +896,8 @@ class Router:
                 plan = plan_stop
                 if can_escalate and len(plan) > p.escalate_plan_lines:
                     return {"errors": ["a long process: the plan has %d lines" % len(plan)], "plan": plan}
+                if self._plan_only:
+                    return {"errors": [PLAN_ONLY], "plan": plan}
                 decomposed = True
                 flow, info = self._build_parts(request, plan, existing, tried, late, hard)
                 if flow is not None:
@@ -912,7 +919,8 @@ class Router:
                 return {"errors": errors, "plan": plan}
             if p.use_parts and not decomposed and len(plan) > p.decompose_lines and len(self.parts_of(plan)) >= 2:
                 break
-        if p.use_parts and plan and not decomposed and len(self.parts_of(plan)) >= 2 and not late():
+        if p.use_parts and plan and not decomposed and len(self.parts_of(plan)) >= 2 and not late() \
+                and not self._plan_only:
             flow, info = self._build_parts(request, plan, existing, tried, late, hard)
             if flow is not None:
                 return {"flow": flow, "notes": info, "plan": plan, "parts": True, "clear": clear}
@@ -1109,12 +1117,15 @@ class Router:
         # a verified step-built flow is there: the single answer only replaces it when it verifies and covers more of
         # the request, so it gets one batch (best-of-N kept) and no retries, parts or fixer rounds; those ran until
         # the mode's time limit and were thrown away on most long requests
+        # A long plan still stops after the plan (parts_first) and is not built in parts (_plan_only): writing the
+        # whole long flow instead took longer than the parts it replaced
         full = self.policy
-        self.policy = replace(full, local_retries=0, use_parts=False, parts_first=False, fixer_rounds=0)
+        self.policy = replace(full, local_retries=0, fixer_rounds=0)
+        self._plan_only = True
         try:
             out = self._team_answer(request, existing, tried, late, can_escalate, hard)
         finally:
-            self.policy = full
+            self.policy, self._plan_only = full, False
         summary["single"] = "one batch: a step-built flow had verified"
         if out.get("question") or SB.prefer(self, request, flow, out.get("flow"), steps, stepped_coverage=cov):
             summary["kept"] = True

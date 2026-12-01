@@ -339,6 +339,16 @@ def test_a_verified_step_built_flow_leaves_the_single_answer_one_batch():
     whole = [p for p in m.prompts if F.request_of(p).strip() == LOOP_REQ]
     assert len(whole) == 1, len(whole)                      # before: 3 (the first answer and 2 retries)
     assert "understood" not in res
+    # a single answer whose plan stops for parts is not built in parts then (writing it whole took longer)
+    long_plan = "Plan:\n" + "".join(f"{k}. Step {k} (ooa.file/list)\n" for k in range(1, 9)) + "Flow:\n" + F.compact(LIST)
+    m = step_model({"list the csv files": LIST, "read the csv": READ_CSV, "drop the empty": DROP}, single=long_plan)
+    SB.coverage = lambda router, request, flow: 1
+    try:
+        res = TL.router(m, allow_escalation=False).run(LOOP_REQ, mode="smart")
+    finally:
+        SB.coverage = real
+    assert res["step_builder"]["kept"] and [o["on_plan"] for o in m.options][-1] is True, m.options[-3:]
+    assert not any(a.get("part") for a in res["attempts"]), res["attempts"]
     # without a verified step-built flow the single answer keeps all its retries
     m = step_model({}, single=bad)
     TL.router(m, allow_escalation=False).run(LOOP_REQ, mode="smart")
