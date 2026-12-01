@@ -350,7 +350,7 @@ class NanochatLocal:
         # training/v7/load.load_model_any: a checkpoint whose meta says "arch": "ooa-v7" loads as GPTv7 + V7Tokenizer
         # (registry checked against the pack's tokenizer folder, training-only MTP dropped); every other checkpoint is
         # handed to nanochat's load_model exactly as before
-        load_model = _training_module("v7.load").load.load_model_any
+        load_model = _model_loader()
         self.model, self.tok, meta = load_model(source, self.device, phase="eval")
         bad = tokenizer_problem(meta, Path(model_dir) / "tokenizer")
         if bad:
@@ -516,6 +516,17 @@ class NanochatLocal:
 
     def ask(self, question):
         return self._run(question, 300, 0.2, 1000).strip()
+
+
+def _model_loader():
+    """training/v7/load.load_model_any when training/v7 is next to this folder (the repository, the PC package);
+    without it (the Colab cells write this file on its own) nanochat's load_model, which is exactly what
+    load_model_any calls for every checkpoint that is not v7."""
+    try:
+        return _training_module("v7.load").load.load_model_any
+    except ImportError:
+        from nanochat.checkpoint_manager import load_model
+        return load_model
 
 
 def _training_module(name):

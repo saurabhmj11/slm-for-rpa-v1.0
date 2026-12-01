@@ -379,6 +379,98 @@ def test_card_data_and_tokenizer_install():
             open(os.path.join(T7.base_tokenizer_dir(), "tokenizer.pkl"), "rb").read()
 
 
+def test_model_backend_without_training_folder_uses_nanochat_loader():
+    """The Colab cells write model_backend.py on its own (no training/v7 next to it): it must still load v6 models with
+    nanochat's own load_model; in the repository it uses load_model_any."""
+    import importlib.util
+    import shutil
+    from nanochat.checkpoint_manager import load_model
+    from v7.load import load_model_any
+    src = os.path.join(REPO, "assistant", "model_backend.py")
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "ooa"))
+        shutil.copy(src, os.path.join(t, "ooa", "model_backend.py"))
+        saved = {k: sys.modules.pop(k) for k in [k for k in sys.modules if k == "v7" or k.startswith("v7.")]}
+        old_path = list(sys.path)
+        sys.path[:] = [p for p in sys.path if os.path.abspath(p) != TRAINING]
+        try:
+            spec = importlib.util.spec_from_file_location("mb_alone", os.path.join(t, "ooa", "model_backend.py"))
+            mb = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mb)
+            assert mb._model_loader() is load_model
+        finally:
+            sys.path[:] = old_path
+            sys.modules.update(saved)
+    import model_backend
+    assert model_backend._model_loader() is load_model_any
+
+# ------------------------------------------------------------------------------------------------- GPU confirm kit
+def _run(name, e1, e2, js=0.98):
+    return {"name": name, "metrics": {"E1_act_acc_flow": e1, "E2_act_acc_flow": e2, "E1_json_acc": js}}
+
+
+def test_gpu_confirm_verdict_follows_section_12():
+    from v7 import gpu_confirm as G
+    lines, final = G.verdict({"baseline": _run("b", .60, .58), "recipe": _run("r", .63, .61)})
+    assert lines[0].startswith("ADOPT RECIPE") and final == RECIPE, lines
+    lines, final = G.verdict({"baseline": _run("b", .60, .58), "recipe": _run("r", .605, .585)})
+    assert lines[0].startswith("DROP RECIPE") and final is None, lines
+    assert any("--arms baseline,recipe,no_swiglu" in x for x in lines), lines
+    # a JSON regression blocks adoption even with a flow gain
+    lines, _ = G.verdict({"baseline": _run("b", .60, .58), "recipe": _run("r", .63, .61, js=.97)})
+    assert lines[0].startswith("DROP RECIPE") and "JSON" in lines[0], lines
+    # drop-one arms: an option whose removal does not hurt is dropped
+    res = {"baseline": _run("b", .60, .58), "recipe": _run("r", .62, .60), "no_swiglu": _run("x", .63, .61),
+           "no_nope": _run("y", .60, .58), "no_mtp": _run("z", .61, .59)}
+    lines, final = G.verdict(res)
+    assert any(x.startswith("DROP SwiGLU") for x in lines) and any(x.startswith("KEEP NoPE") for x in lines), lines
+    assert final == {"nope_every": 4, "mtp_depth": 1}, final
+    assert G.verdict({"baseline": _run("b", .6, .6)})[1] is None
+    arms = G.arm_opts()
+    assert arms["baseline"] == {} and arms["recipe"] == RECIPE and "mlp" not in arms["no_swiglu"]
+
+
+def test_gpu_confirm_runs_both_arms_end_to_end_on_cpu():
+    """The whole kit at a tiny shape on the CPU: prep, both arms, the report, and a rerun that keeps the arms."""
+    import contextlib
+    import io
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from v7 import gpu_confirm as G
+    ents = T7.catalog_entries()
+    with tempfile.TemporaryDirectory() as t:
+        rows = os.path.join(t, "rows_train.jsonl")
+        with open(rows, "w", encoding="utf-8") as f:
+            for i in range(24):
+                a = f"Plan:\n1. use {ents[i]['id']}\nFlow:\n" + T7.sample_flow(ents, i)
+                f.write(json.dumps({"messages": [{"role": "user", "content": f"do task {i}"},
+                                                 {"role": "assistant", "content": a}]}) + "\n")
+            f.write(json.dumps({"messages": [{"role": "user", "content": "hi"},
+                                             {"role": "assistant", "content": "Which file?"}]}) + "\n")
+        text = os.path.join(t, "shard_00000.parquet")
+        pq.write_table(pa.table({"text": ["Plain words and numbers 123. " * 20] * 30}), text)
+        reg = os.path.join(t, "action_tokens.json")
+        R.save(T7.registry(), reg)
+        args = ["run", "--shape", "tiny", "--seq", "128", "--tokens", "512", "--batch", "2", "--micro", "1",
+                "--n-eval", "4", "--n-gen", "2", "--gen-batch", "1", "--max-new", "8", "--n-text", "20",
+                "--device", "cpu", "--threads", "2", "--work", os.path.join(t, "w"), "--rows", rows, "--text", text,
+                "--tokenizer", T7.base_tokenizer_dir(), "--registry", reg, "--nanochat", NANO]
+        with contextlib.redirect_stdout(io.StringIO()):
+            G.main(args)
+        rep = json.load(open(os.path.join(t, "w", "report.json")))
+        assert set(rep["arms"]) == {"baseline", "recipe"}, rep["arms"].keys()
+        assert rep["arms"]["recipe"]["opts"] == {"shape": "tiny", **RECIPE}
+        assert rep["verdict"][0].split()[0] in ("ADOPT", "DROP"), rep["verdict"]
+        for k in ("E1_act_acc_flow", "E2_act_acc_flow", "E1_asst_loss", "E1_json_acc", "E2_gen_json"):
+            assert k in rep["arms"]["baseline"]["metrics"], k
+        d = torch.load(os.path.join(t, "w", "data.pt"), weights_only=False)
+        assert d["stats"]["eval_convs"] == 4 and all("Flow:" not in it["flow"] for it in d["eval"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            G.main(args)
+        assert out.getvalue().count("done before (same budget), kept") == 2, out.getvalue()
+
+
 if __name__ == "__main__":
     import time
     fails = 0

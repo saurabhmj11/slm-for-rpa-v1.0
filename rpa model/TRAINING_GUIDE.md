@@ -91,6 +91,69 @@ Cell 1: `MODE = "full"`, `BASE = "v6"`. Run **1 → 6**. SmolTalk is off (licenc
 | RL (the platform checker scores answers) | `MODE = "rl"` | about 6 h |
 | Finish a Colab SFT run on the laptop | `MODE = "colab"` | about 20 min per 1000 steps |
 
+## 7. v7 (new architecture): laptop first, Colab optional
+
+**What it is.** A new, bigger model shape (C: 16 layers, 71.6M parameters, trained from zero on the same clean data
+as v6) where every catalog action is **one token**, so the model cannot misspell an action id and the assistant
+locks action choices with a token mask. Round-1 tests on this CPU picked a recipe: SwiGLU, no rotary on every 4th
+layer, and a training-only next-next-token head (dropped for serving). Details: `training/v7/DESIGN_V7.md`.
+The assistant picks v7 **only** when a model's meta says `"arch": "ooa-v7"`; v6 models keep working exactly as
+before. The notebooks stay on v6: v7 runs from commands (in the notebook folder: a new cell with
+`!{sys.executable} training/...`, or a terminal opened in the "rpa model" folder).
+
+What is proven on the CPU: every part loads, trains, saves, serves and locks (tiny 4.5M-parameter smoke model; it
+is far too small to write valid flows). **Not proven yet:** that v7 beats v6 on quality. That needs the GPU nights
+below; stop at the first gate that fails and send its output.
+
+Needs: the v6 pretraining data and tokenizer on the laptop (`local_run/pretrain/base/`, made by section 4 or
+downloaded by MODE `"pretrain"`), `train_data/sft_render` (cell 3), and the new package unzipped (section 3).
+
+| Night | Command (from the "rpa model" folder) | Hours (RTX 4060 Laptop) | Gate to pass |
+|---|---|---|---|
+| 1 | `python training/v7/gpu_confirm.py check` then `... measure` | 5 min | |
+| 1 | `python training/v7/gpu_confirm.py run` (baseline vs recipe, 100M tokens each) | 3.7-4.8 h | **recipe**: an `ADOPT` or `DROP` line |
+| 2 | `python training/local/pretrain_pc.py --arch v7 --check`, then `--measure 20` | 10 min | **G2**: no out-of-memory, at least about 11,000 tokens/s |
+| 2-3 | `python training/local/pretrain_pc.py --arch v7` (resumes after any stop) | 24.7-32.8 h | **G3** at step 500 |
+| 4 | `python training/local/train_pc.py --mode full --base v7 --data train_data/sft_render` | 8-10.5 h | |
+| 4 | `python training/local/eval_pc.py --run-state local_run/full_v7/state.json` (then again with `--install`) | 1-2 h | **G4** |
+
+- **Recipe (night 1).** `gpu_confirm.py` trains the same shape twice from zero on your own rows and text, at the same
+  budget: the old defaults and the recipe, then prints a table (flow action accuracy E1/E2, answer loss, JSON
+  accuracy, generated flows) and one line: `ADOPT RECIPE` → go on with the default commands below; `DROP RECIPE` →
+  it prints the next run (one option dropped at a time; the finished arms are reused), and the final
+  `RECIPE TO USE` goes into `--v7-opts`. Out of memory: add `--micro 1`. Less time: `--hours 4` sizes the budget to
+  fit (it measures first). Saved per arm in `local_run/v7_confirm/`: a stop loses at most the arm in progress.
+- **G2** (fit and speed): `--measure 20` prints the real tokens/s and hours. Below about 11,000 tokens/s (70% of
+  the predicted 16,100 for the recipe) or out of memory: add `--device-batch 1`; still failing: send the output
+  (plan B is the smaller shape B, `--v7-shape B`, about 18-23 h).
+- **G3** (the shared table works): at step 500, `Validation bpb` in `local_run/pretrain_v7/pretrain.log` must be at
+  most the v6 value at step 500 in `local_run/pretrain/pretrain.log` (both runs use 262,144 tokens per step). If it is
+  higher, stop and send both lines.
+- **G4** (quality): `eval_pc.py` scores the v7 model and the installed one on the same requests: v7 must be at least
+  as good on flows right, verified flows and the beginner set, at most about 3 s per flow on your PC. It installs
+  only with `--install` and only if better; the old model is kept.
+- **G5** (new actions): not automated yet; it is measured after G4 (actions held out of training must still be
+  chosen at least 60% of the time).
+
+**Colab instead of the laptop (recipe night only).** Prefer an L4 or A100 runtime (bfloat16); a T4 works in float16
+but is slower, so run one arm per session (`--arms baseline`, later `--arms recipe`; the second session reuses the
+first arm from Drive). Upload `ooa_rpa_model_pc.zip` to Drive's `ooa-nanochat/`, then in a new Colab notebook:
+
+```
+from google.colab import drive; drive.mount("/content/drive")
+D = "/content/drive/MyDrive/ooa-nanochat"
+!pip -q install rustbpe tiktoken filelock
+!unzip -q -o {D}/ooa_rpa_model_pc.zip -d /content/pc
+!git clone -q https://github.com/karpathy/nanochat /content/nanochat && cd /content/nanochat && git checkout -q 92d63d4e8bb4df75c3b71618f31ddde2378b2bcd
+!python "/content/pc/rpa model/training/v7/gpu_confirm.py" run --rpa "/content/pc/rpa model" --nanochat /content/nanochat \
+   --rows {D}/sft_render/*_train.jsonl {D}/sft_render/train_flows.jsonl \
+   --text {D}/nanochat_base_v6/base_data_climbmix/shard_0000[0-1].parquet \
+   --tokenizer {D}/nanochat_base_v6/tokenizer --work {D}/v7_confirm
+```
+
+**What to send back:** `local_run/v7_confirm/report.txt` and `report.json` (on Colab: Drive `ooa-nanochat/v7_confirm/`),
+the `--measure 20` output (G2), the two `Validation bpb` lines at step 500 (G3), and the `eval_pc.py` result lines (G4).
+
 ## Troubleshooting
 
 | You see | Do |

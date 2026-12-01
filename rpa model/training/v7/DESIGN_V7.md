@@ -366,3 +366,16 @@ layout; the PC tools above are the v7 path).
 
 Tests: `training/v7/test_v7_integration.py` (patches against the pinned nanochat, v6 script unchanged, registry
 refusal, slot dropout, token lock, batched decode == full forward, cards, /health).
+
+**GPU confirm kit** (`training/v7/gpu_confirm.py`; steps and hours in `TRAINING_GUIDE.md` section 7): shape C trained
+twice from zero at the same token budget on the owner's rows and text (default 100M tokens per arm, 3.7-4.8 h on the
+RTX 4060 for both), baseline (`V7Config` defaults) and `RECIPE`, through `ablate.py train` (now device-aware: bf16 on
+Ampere and newer, float16 + GradScaler on a T4, greedy decode in batches of `--gen-batch`). It prints flow action
+accuracy E1 / E2, answer loss, JSON accuracy and generated-flow scores, and the section 12 decision: `ADOPT RECIPE`
+when the recipe gains at least 1.0 point of flow action accuracy (mean of E1 and E2) without losing more than 0.5
+points of JSON accuracy; otherwise `DROP RECIPE` and the drop-one arms (`no_swiglu`, `no_nope`, `no_mtp`, in that
+order) each get a KEEP / DROP line. Round-2 options (Canon, Peri-LN, attention sink, value residual / LAuReL, looped
+core, Muon tuning) are not implemented; each would be a `V7Config` option, off by default, and one more `--arm`.
+
+`assistant/model_backend.py` falls back to nanochat's own `load_model` when `training/v7` is not next to it (the Colab
+cells write that file on its own), which is what `load_model_any` does for every v6 checkpoint.
