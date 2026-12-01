@@ -134,6 +134,7 @@ MODES = {
 # generate_batch(deadline=) (NanochatLocal); other backends (generate() only, models without plans) are only stopped
 # from starting new attempts at the deadline.
 HARD_GRACE = 30.0
+BASE_TEMP_CAP = 0.5                  # best-of-N: the first sample's temperature on a retry (Router._samples)
 STEP_WAVE_SHARE = 0.6                # the step builder's second wave starts only in this share of Policy.step_time
 MODE_NAMES = ("auto", "fast", "smart", "ultra")
 MODE_LABELS = {"auto": "Auto", "fast": "Fast", "smart": "Smart", "ultra": "Ultra"}
@@ -141,8 +142,10 @@ AUTO_LONG_CLAUSES, AUTO_LONG_WORDS = 5, 60        # a long process
 AUTO_FAST_CLAUSES, AUTO_FAST_WORDS = 2, 25        # short and simple
 
 
-def choose_mode(request, rewrite=False):
+def choose_mode(request, rewrite=False, has_variables=False):
     """Auto's choice for one request -> (mode, reason in plain words). From ooa_format.request_features:
+      0. smart  the ask-first gate would ask (ooa_format.ask_first: the request points at a folder, files, app or
+                person only the user knows): smart runs the gate and asks, where fast (no gate) would guess
       1. ultra  a long process: 5+ clauses or more than 60 words
       2. vague  no file, folder, app or data named at all: ultra when the model can restate a request
                 (rewrite rows in its training: the understander then runs), else smart
@@ -151,6 +154,8 @@ def choose_mode(request, rewrite=False):
                 (step_builder.wants: 2+ steps in 2+ named apps)
       4. smart  everything else (a loop, a condition, 3-4 clauses, a longer sentence, steps in several apps)
     Smart and ultra build a long or multi-app request step by step too (Policy.step_builder)."""
+    if F.ask_first(request, has_variables=has_variables):
+        return "smart", "it points at something only you know, so it asks first"
     f = F.request_features(request)
     if f["clauses"] >= AUTO_LONG_CLAUSES or f["words"] > AUTO_LONG_WORDS:
         return "ultra", f"a long process of {f['clauses']} parts"
@@ -225,6 +230,24 @@ def call_generate(model, prompt, attempt=0, **options):
     return fn(prompt, attempt, **{k: v for k, v in options.items() if v is not None})
 
 
+class Gen(tuple):
+    """One generation's (text, stop), unpacked as before, with the backend's stats for that answer (tokens, stop,
+    seconds) in .stats: the Router copies them onto the attempt entry the answer makes (gen_stats), so a client never
+    has to pair attempts with stats rows by position (batched modes make one stats row per sampled answer)."""
+
+    def __new__(cls, text, stop, stats=None):
+        g = super().__new__(cls, (text, stop))
+        g.stats = {k: stats[k] for k in ("tokens", "stop", "seconds") if k in stats} if isinstance(stats, dict) else {}
+        return g
+
+
+def gen_stats(entry, out):
+    """Copy a generation's stats (Gen.stats: tokens, stop, seconds) onto an attempt entry; returns the entry."""
+    for k, v in (getattr(out, "stats", None) or {}).items():
+        entry.setdefault(k, v)
+    return entry
+
+
 NOT_A_TASK = ("The model did not read this as a task to automate, so it answered with text instead of a flow. "
               "Describe what the bot should do, step by step, for example: 'Read a CSV file and write it to an "
               "Excel sheet'. Questions about actions go in the Learn tab.")
@@ -239,6 +262,55 @@ UNDERSTOOD = "I understood: "     # + the model's restatement of a beginner's re
 ASKED = "the model asked a question instead of guessing: the request does not say enough to automate"
 ASKED_FIRST = ("the assistant asked a question before building: the request points at something only you know "
                "(which files, folder, app or person)")
+
+
+ALREADY_IN_FLOW = "its actions are in the flow already"
+
+
+def _plain_actions(flow):
+    """The flow's actions in order, core/ (loop, if, set ...) left out."""
+    return [a for a in F.actions_of(flow) if not str(a).startswith("core/")]
+
+
+def _loop_items(flow):
+    """The item variables of the flow's loops (core/loop "as")."""
+    out, todo = set(), list((flow or {}).get("steps") or [])
+    while todo:
+        st = todo.pop()
+        if not isinstance(st, dict):
+            continue
+        if st.get("action") == "core/loop" and isinstance((st.get("args") or {}).get("as"), str):
+            out.add(st["args"]["as"])
+        for key in ("children", "else", "steps", "catch", "finally"):
+            if isinstance(st.get(key), list):
+                todo.extend(st[key])
+    return out
+
+
+def _is_subsequence(small, big):
+    it = iter(big)
+    return all(a in it for a in small)
+
+
+def _critic_part_problem(part, clause, have, loop_items, boxed):
+    """Why a part the critic built must not be added after the flow's steps (None: it may):
+      - every action of it is in the flow already (a duplicate of what the flow does);
+      - it repeats the flow: all of the flow's actions in order, or 2+ of them making half its actions or more (the
+        model rebuilt the request around the missing piece);
+      - it uses a loop's item, or its clause has loop / condition words while the flow has a loop or if: added at
+        the end it would run once, outside the loop or if it belongs to (the checker does not see scope)."""
+    acts = _plain_actions(part)
+    if not acts or set(acts) <= set(have):
+        return ALREADY_IN_FLOW
+    shared = [a for a in acts if a in set(have)]
+    if have and (_is_subsequence(have, acts) or (len(shared) >= 2 and 2 * len(shared) >= len(acts))):
+        return "it repeats the flow"
+    text = json.dumps(part)
+    if any(re.search(r"\$" + re.escape(v) + r"\b", text) for v in loop_items):
+        return "it uses a loop's item outside the loop"
+    if boxed and (F._LOOP_WORDS.search(clause) or F._COND_WORDS.search(clause)):
+        return "it belongs inside a loop or if"
+    return None
 
 
 class Router:
@@ -510,7 +582,7 @@ class Router:
         raw = call_generate(self.local, prompt, attempt, **options)
         st = getattr(self.local, "last_stats", None)
         stop = st.get("stop") if isinstance(st, dict) else None
-        return raw, stop if isinstance(stop, str) else None
+        return Gen(raw, stop if isinstance(stop, str) else None, st)
 
     def parts_rule(self, request, can_escalate=False):
         """on_plan for the first answer: True (stop after the plan) when the plan is long enough to build in parts
@@ -539,18 +611,18 @@ class Router:
                 return {"errors": list(errors) + [OUT_OF_TIME], "plan": plan}
             prompt = self.prompt(request, existing, prev, probs) if fmt == "context" else request
             try:
-                raw, stop = self.generate(prompt, attempt, max_tokens=p.max_tokens,
-                                          on_plan=rule if not decomposed else None)
+                g = self.generate(prompt, attempt, max_tokens=p.max_tokens, on_plan=rule if not decomposed else None)
+                raw, stop = g
             except Exception as ex:
                 return {"errors": [f"local model error: {ex}"], "plan": plan}
             ans = F.parse_answer(raw)
             clear = ans.get("clear") or clear
             if ans["kind"] == "question":
-                tried.append({"source": "local", "ok": True, "kind": "question"})
+                tried.append(gen_stats({"source": "local", "ok": True, "kind": "question"}, g))
                 return {"question": ans["question"], "plan": []}
             if stop and stop.startswith("plan") and ans["plan"]:
                 plan = ans["plan"]
-                tried.append({"source": "local", "ok": True, "plan_lines": len(plan), "plan_only": True})
+                tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(plan), "plan_only": True}, g))
                 if can_escalate and len(plan) > p.escalate_plan_lines:
                     return {"errors": ["a long process: the plan has %d lines" % len(plan)], "plan": plan}
                 decomposed = True
@@ -561,7 +633,7 @@ class Router:
                 continue                                     # whole answers next
             flow, info = self.verify(ans["flow_text"] if ans["kind"] == "flow" else raw, existing, ans["plan"], request,
                                      ans.get("facts"))
-            tried.append({"source": "local", "ok": flow is not None})
+            tried.append(gen_stats({"source": "local", "ok": flow is not None}, g))
             if flow is None and ans.get("missing") and attempt == 0:
                 # a thinking answer that says a detail is missing and whose flow does not verify: ask for it
                 tried[-1]["kind"] = "question"
@@ -643,14 +715,15 @@ class Router:
                 prompt = self.prompt(creq, known, prev, probs, required=need) if fmt == "context" else creq
                 try:
                     # the part's plan is known: give it as the answer's start, so the model writes only the flow
-                    raw, stop = self.generate(prompt, attempt, max_tokens=self.policy.part_max_tokens,
-                                              prefix=prefix if fmt == "context" else None)
+                    g = self.generate(prompt, attempt, max_tokens=self.policy.part_max_tokens,
+                                      prefix=prefix if fmt == "context" else None)
+                    raw, stop = g
                 except Exception as ex:
                     return None, [f"local model error: {ex}"]
                 ans = F.parse_answer(raw)
                 text = ans["flow_text"] if ans["kind"] == "flow" else raw
                 part, info = self.verify(text, known, ans["plan"], creq)
-                tried.append({"source": "local", "part": n, "of": len(chunks), "ok": part is not None})
+                tried.append(gen_stats({"source": "local", "part": n, "of": len(chunks), "ok": part is not None}, g))
                 if ch["inside"]:
                     tried[-1]["inside"] = int(ch["inside"])
                 if stop and stop != "end":
@@ -707,16 +780,20 @@ class Router:
             texts = fn(items, deadline=hard) if takes else fn(items)
             stats = getattr(self.local, "last_batch_stats", None)
             stats = stats if isinstance(stats, list) and len(stats) == len(texts) else [{}] * len(texts)
-            return [(t, st.get("stop") if isinstance(st, dict) and isinstance(st.get("stop"), str) else None)
+            return [Gen(t, st.get("stop") if isinstance(st, dict) and isinstance(st.get("stop"), str) else None, st)
                     for t, st in zip(texts, stats)]
         return [self.generate(it["prompt"], it.get("attempt", 0), max_tokens=it.get("max_tokens"),
                               on_plan=it.get("on_plan"), prefix=it.get("prefix")) for it in items]
 
     def _samples(self, base, n, attempt):
         """n copies of a generation item: the first as given, the others at the policy's sample temperature with
-        their own seeds (best-of-N). A backend without generate_batch gets one."""
+        their own seeds (best-of-N). A backend without generate_batch gets one. With 2+ samples the first one's
+        temperature is capped at BASE_TEMP_CAP on a retry (the backend's own 0.2 + 0.3 * attempt reaches 1.1 on a
+        third retry; the other samples already give the variety)."""
         n = max(1, n) if self.can_batch() else 1
         out = [dict(base)]
+        if n > 1 and base.get("temperature") is None and int(base.get("attempt", 0) or 0) > 0:
+            out[0]["temperature"] = round(min(0.2 + 0.1 * int(base["attempt"]), BASE_TEMP_CAP), 2)
         for k in range(1, n):
             out.append({**base, "temperature": self.policy.sample_temperature, "seed": 7000 + 101 * attempt + k})
         return out
@@ -751,9 +828,11 @@ class Router:
                     "on_plan": rule if not decomposed else None}
             items = self._samples(base, p.best_of, attempt)
             if rewrite and prev is None and clear is None and len(items) > 1:
-                # the understander: every sample but the last starts with "Clear request: "; the last is free, so the
-                # model can still ask a question (a restatement start never turns into one)
-                for it in items[:-1]:
+                # the understander: the samples between the first and the last start with "Clear request: ". The
+                # first is the plain answer (the same as fast mode's), so a restatement that drops a clause never
+                # replaces it; the last is free too, so the model can still ask a question (a restatement start
+                # never turns into one)
+                for it in (items[1:-1] if len(items) > 2 else items[1:]):
                     it["prefix"] = F.CLEAR_HEAD      # no trailing space: in training the space belongs to the next
                     #                                  word's token (" Read"); a lone " " token garbled the restatement
             t = time.time()
@@ -765,11 +844,12 @@ class Router:
             understander = any(it.get("prefix") for it in items)
             self._agent(("understander + planner" if understander else "planner") if first else "fixer", t,
                         samples=len(items), attempt=attempt)
-            plan_stop, fail, asked = None, None, None
+            plan_stop, plan_clear, fail, asked, good = None, None, None, None, []
             t = time.time()
-            for (raw, stop), it in zip(outs, items):
+            for k, (g, it) in enumerate(zip(outs, items)):
+                raw, stop = g
                 ans = F.parse_answer(raw)
-                clear = ans.get("clear") or clear
+                clear = clear or ans.get("clear")
                 if ans["kind"] == "question":
                     # a question counts only from a sample without a restatement start (the free one), and only when
                     # no sample of the batch verifies and none stops after a plan (decided below): best-of-N never
@@ -778,23 +858,30 @@ class Router:
                         asked = ans
                     continue
                 if stop and stop.startswith("plan") and ans["plan"]:
-                    tried.append({"source": "local", "ok": True, "plan_lines": len(ans["plan"]), "plan_only": True})
-                    plan_stop = plan_stop or ans["plan"]
+                    tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(ans["plan"]),
+                                            "plan_only": True}, g))
+                    if plan_stop is None:
+                        plan_stop, plan_clear = ans["plan"], ans.get("clear")
                     continue
                 flow, info = self.verify(ans["flow_text"] if ans["kind"] == "flow" else raw, existing, ans["plan"],
                                          request, ans.get("facts"))
                 tried.append({"source": "local", "ok": flow is not None})
                 if stop:
                     tried[-1]["stop"] = stop
+                gen_stats(tried[-1], g)
                 if flow is not None:
-                    self._agent("checker", t, ok=True)
-                    return {"flow": flow, "notes": info, "plan": ans["plan"], "clear": clear}
+                    good.append({"k": k, "flow": flow, "notes": info, "plan": ans["plan"], "clear": ans.get("clear")})
+                    continue
                 tried[-1]["preview"] = (raw or "")[:300]
                 if ans.get("missing") and asked is None and not it.get("prefix") and not (attempt and plan):
                     # a thinking answer that says a detail is missing and whose flow does not verify: ask for it
                     asked = {"question": F.missing_question(ans["missing"]), "clear": ans.get("clear")}
                 if fail is None:
                     fail = (raw, stop, ans, info)
+            if good:
+                self._agent("checker", t, ok=True, verified=len(good))
+                best = self._best_sample(request, good)
+                return {"flow": best["flow"], "notes": best["notes"], "plan": best["plan"], "clear": best["clear"]}
             self._agent("checker", t, ok=False)
             if asked is not None and plan_stop is None:
                 tried.append({"source": "local", "ok": True, "kind": "question"})
@@ -807,7 +894,7 @@ class Router:
                 decomposed = True
                 flow, info = self._build_parts(request, plan, existing, tried, late, hard)
                 if flow is not None:
-                    return {"flow": flow, "notes": info, "plan": plan, "parts": True, "clear": clear}
+                    return {"flow": flow, "notes": info, "plan": plan, "parts": True, "clear": plan_clear}
                 errors = info
                 continue
             if fail is None:
@@ -833,6 +920,23 @@ class Router:
         elif plan and late():
             errors = list(errors) + [OUT_OF_TIME]
         return {"errors": errors, "plan": plan}
+
+    def _best_sample(self, request, good):
+        """The verified sample to keep among one batch's (best-of-N): the one that leaves the fewest request clauses
+        uncovered (step_builder.coverage), then the one whose actions most other verified samples also chose
+        (self-consistency), then the earliest (sample 0 is the plain answer, the same as fast mode's). Its "clear" is
+        its own restatement, else that of a verified sample with the same actions (a restatement read the request
+        the way the kept flow does), else None: never one of a sample whose flow differs."""
+        if len(good) == 1:
+            return good[0]
+        sigs = [tuple(F.actions_of(c["flow"])) for c in good]
+        cov = [SB.coverage(self, request, c["flow"]) for c in good]
+        j = min(range(len(good)), key=lambda j: (cov[j], -sigs.count(sigs[j]), good[j]["k"]))
+        best = good[j]
+        if not best.get("clear"):
+            same = next((c["clear"] for c, sg in zip(good, sigs) if sg == sigs[j] and c.get("clear")), None)
+            best = {**best, "clear": same}
+        return best
 
     def _part_spec(self, i, chunks, built, base, deps):
         """(request, known variables, required actions) for part i, or None when the container it goes into is not
@@ -915,14 +1019,16 @@ class Router:
                     return None, [f"local model error: {ex}"]
                 self._agent("builders" if rnd == 0 else "fixer", t, parts=len(set(owner)), batch=len(items), round=rnd)
                 t = time.time()
-                for i, (raw, stop) in zip(owner, outs):
+                for i, g in zip(owner, outs):
+                    raw, stop = g
                     if built[i] is not None:
                         continue
                     creq, known = reqs[i]
                     ans = F.parse_answer(raw)
                     text = ans["flow_text"] if ans["kind"] == "flow" else raw
                     part, info = self.verify(text, known, ans["plan"], creq)
-                    tried.append({"source": "local", "part": i + 1, "of": n, "ok": part is not None, "round": rnd})
+                    tried.append(gen_stats({"source": "local", "part": i + 1, "of": n, "ok": part is not None,
+                                            "round": rnd}, g))
                     if chunks[i]["inside"]:
                         tried[-1]["inside"] = int(chunks[i]["inside"])
                     if stop and stop != "end":
@@ -982,11 +1088,12 @@ class Router:
                    "verified": flow is not None, "kept": False, "seconds": info.get("seconds"),
                    "model_calls": info.get("model_calls", 0)}
         self._agent("step builder", t, steps=len(summary["steps"]), built=summary["built"], ok=flow is not None)
-        stepped = None
+        stepped, cov = None, None
         if flow is not None:
             stepped = {"flow": flow, "notes": notes, "plan": F.plan_from_flow(flow, self.cat), "clear": None,
                        "step_builder": summary}
-            if SB.coverage(self, request, flow) == 0:
+            cov = SB.coverage(self, request, flow)
+            if cov == 0:
                 summary.update(kept=True, single="skipped: the steps cover the whole request")
                 return stepped
         if late():
@@ -994,12 +1101,24 @@ class Router:
                 summary["kept"] = True
                 return stepped
             return {"errors": list(notes) + [OUT_OF_TIME], "plan": [], "step_builder": summary}
-        out = self._team_answer(request, existing, tried, late, can_escalate, hard)
         if stepped is None:
+            out = self._team_answer(request, existing, tried, late, can_escalate, hard)
+            if out.get("flow") is None and "errors" in out and notes:
+                out = {**out, "errors": list(out.get("errors") or []) + [f"step by step: {n}" for n in notes[:2]]}
             return {**out, "step_builder": summary}
-        if out.get("question") or SB.prefer(self, request, flow, out.get("flow"), steps):
+        # a verified step-built flow is there: the single answer only replaces it when it verifies and covers more of
+        # the request, so it gets one batch (best-of-N kept) and no retries, parts or fixer rounds; those ran until
+        # the mode's time limit and were thrown away on most long requests
+        full = self.policy
+        self.policy = replace(full, local_retries=0, use_parts=False, parts_first=False, fixer_rounds=0)
+        try:
+            out = self._team_answer(request, existing, tried, late, can_escalate, hard)
+        finally:
+            self.policy = full
+        summary["single"] = "one batch: a step-built flow had verified"
+        if out.get("question") or SB.prefer(self, request, flow, out.get("flow"), steps, stepped_coverage=cov):
             summary["kept"] = True
-            return {**stepped, "clear": out.get("clear")}
+            return stepped                 # its own reading: the reporter describes the flow that was kept
         return {**out, "step_builder": summary}
 
     def _critic(self, request, out, existing, tried, late, hard):
@@ -1010,6 +1129,9 @@ class Router:
         t = time.time()
         flow = out["flow"]
         missing = F.uncovered_clauses(request, flow, self.index, plan=out.get("plan"))
+        if missing and len(F.request_clauses(request)) == 1 and _plain_actions(flow):
+            missing = []        # the whole request is one clause and the flow is the answer to it: a rebuilt part
+            #                     would only repeat the flow ("new folder ... called X" -> two folder/create)
         self._agent("critic", t, missing=len(missing))
         if not missing:
             return out
@@ -1017,29 +1139,42 @@ class Router:
         items = [{"prompt": self.prompt(c, known), "attempt": 0, "max_tokens": self.policy.part_max_tokens}
                  for c in missing[:3]]
         t = time.time()
+        notes = list(out.get("notes") or [])
         try:
             outs = self.generate_many(items, hard)
-        except Exception:
+        except Exception as ex:
             outs = []
+            notes.append(f"critic: local model error: {ex}")
         self._agent("builders (critic)", t, parts=len(items))
-        added, names = [], []
-        for c, (raw, _stop) in zip(missing, outs):
+        added, names, dropped = [], [], []
+        have = _plain_actions(flow)
+        items_of = _loop_items(flow)
+        boxed = any(a in ("core/loop", "core/if") for a in F.actions_of(flow))
+        for c, g in zip(missing, outs):
+            raw, _stop = g
             ans = F.parse_answer(raw)
             if ans["kind"] != "flow":
                 continue
             part, _ = self.verify(ans["flow_text"], known, ans["plan"], c)
-            tried.append({"source": "local", "critic": True, "ok": part is not None})
-            if part is not None:
-                added.append(part)
-                names.append(c)
-        notes = list(out.get("notes") or [])
+            tried.append(gen_stats({"source": "local", "critic": True, "ok": part is not None}, g))
+            if part is None:
+                continue
+            why = _critic_part_problem(part, c, have, items_of, boxed)
+            if why:
+                tried[-1]["dropped"] = why
+                if why == ALREADY_IN_FLOW:
+                    dropped.append(c)          # the flow does it already: nothing to check
+                continue
+            added.append(part)
+            names.append(c)
+        missing = [c for c in missing if c not in dropped]
         if added:
             parts, _links = F.link_part_variables([flow] + added, existing or ())
             merged, info = self.verify(F.compact(F.merge_flows(parts, flow.get("description"))), existing, out.get("plan"))
             if merged is not None:
                 return {**out, "flow": merged, "notes": notes + info + [
                     "the critic added steps for: " + "; ".join(names)], "critic_added": names}
-        return {**out, "notes": notes, "critic_missing": missing}
+        return {**out, "notes": notes, **({"critic_missing": missing} if missing else {})}
 
     def run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None, mode=None):
         """deadline: time.time() value after which no further attempt (retry or cloud call) starts.
@@ -1051,7 +1186,8 @@ class Router:
         if mode:
             if mode not in MODE_NAMES:
                 raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
-            chosen, why = choose_mode(request, self.supports_rewrite()) if mode == "auto" else (mode, "chosen")
+            chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
+                                       has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
             r = copy.copy(self)
             r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
             r._mode = {"mode": chosen, "asked": mode, "why": why}

@@ -83,13 +83,16 @@ A client picks how hard the assistant works on a request. The modes are `Policy`
 | `ultra` | understander, planner, best-of-4 answers, parallel builders (2 samples per part), checker, fixer, critic, reporter | 3 retries, 3 fixer rounds, parts from plans of 5+ lines; no new attempt after 120 s, a running generation cut at 150 s (Studio waits 180 s) |
 | `auto` (default) | picks one per request (`choose_mode`) | |
 
-Best-of-N keeps the first verified sample; a sample's question ends the request only when no sample of its batch
+Best-of-N checks every sample of the batch and keeps the verified one that leaves the fewest request clauses
+uncovered, then the one most other samples agree with, then the earliest (sample 0 is the plain answer fast mode
+gives); on a retry the first sample's temperature is capped at 0.5. A sample's question ends the request only when no sample of its batch
 verified (and never on a fixer retry once a plan exists), so `ultra` never answers with a question where `fast` would
 have built the flow. The caller's deadline (the PC app sets it when the request arrives, so queue time counts) also
 caps the cut of a running generation: never more than `HARD_GRACE` (30 s) after it. That cut needs a backend with
 `generate_batch(deadline=)` (`NanochatLocal`); other backends only stop starting new attempts.
 
-Auto's rule (`choose_mode`, from `ooa_format.request_features`): **ultra** for a long process (5+ clauses or more
+Auto's rule (`choose_mode`, from `ooa_format.request_features`): **smart** when the ask-first gate would ask (fast
+has no gate and would guess); **ultra** for a long process (5+ clauses or more
 than 60 words); for a vague request that names no file, folder, app or data, **ultra** when the model was trained to
 restate requests (rewrite rows), else **smart**; **fast** for 2 clauses or fewer, 25 words or fewer, no loop words
 (each, every, repeat ...) and no condition words (if, when, otherwise, only ...); **smart** otherwise.
@@ -102,8 +105,9 @@ seconds) and `report`; Studio's notes end with the report ("Mode: Smart (picked 
 does: ... Assumed: you give folder when it runs ... Agents: ...").
 
 The team is one model playing roles with different prompts (`Router._team`):
-- **understander**: the samples but one start with "Clear request: " (only for a model trained with rewrite rows);
-  the free sample may ask a question instead, which ends the request.
+- **understander**: the samples between the first and the last start with "Clear request: " (only for a model
+  trained with rewrite rows); the first is the plain answer, and the free samples may ask a question instead, which
+  ends the request. "I understood" shows the restatement of a sample with the kept flow's actions only.
 - **planner**: writes the plan; a plan long enough to build in parts stops at "Flow:", else it writes the flow
   itself (the single builder).
 - **builders**: every part of the plan (`plan_parts`) in ONE batched generation (`NanochatLocal.generate_batch` ->
@@ -135,13 +139,15 @@ The team is one model playing roles with different prompts (`Router._team`):
   this?"); auto leaves a story in fewer than 2 named apps to the single answer. The pieces are joined into their
   containers, their variables linked, then repaired and checked as a whole. It runs BEFORE the single answer: a
   step-built flow that leaves no clause of the request uncovered is kept at once; otherwise the single answer runs
-  in the time left and the step-built flow is kept unless the single answer covers more of the request's clauses
-  (`step_builder.prefer`). The reply's `ooa` field has `step_builder` (steps, built, failed, verified, kept,
+  in the time left (one batch, no retries, parts or fixer rounds, when a step-built flow verified) and the
+  step-built flow is kept unless the single answer covers more of the request's clauses (`step_builder.prefer`). The reply's `ooa` field has `step_builder` (steps, built, failed, verified, kept,
   seconds, model_calls). The step path has its own time budget (`Policy.step_time`, 60 s: its generations are cut
   then, and its second wave starts only in the first 60% of it), so the single answer always has the rest of the
   mode's time. Fast mode never runs it.
 - **critic** (ultra): a request clause that names something to do and that no step covers (`uncovered_clauses`) is
   built once as a new part and added; if that fails the check, the flow stays and the report says what to check.
+  A one-clause request is not rebuilt, and a part is dropped when its actions are in the flow already, when it
+  repeats the flow, or when it would run outside the loop or if it belongs to.
 - **reporter**: the summary above. With `store_logs`, requests.jsonl rows carry the mode and the agents' times.
 
 ## Client policy (policy.json), default = local-only, stores nothing

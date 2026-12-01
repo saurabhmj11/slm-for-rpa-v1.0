@@ -321,6 +321,50 @@ def test_whole_coverage_of_a_long_request_skips_the_single_answer():
     assert not any(LONG_REQ in p for p in m.prompts)        # the whole request was never asked of the model
 
 
+def test_a_verified_step_built_flow_leaves_the_single_answer_one_batch():
+    """Fix: after the step builder verified a flow, the single answer still ran with the mode's whole policy (smart:
+    2 retries, parts, 2 fixer rounds; ultra: 3 retries, best-of-4 ...) until the time limit, though it can only
+    replace the step-built flow by covering more of the request. It now gets one batch and no retries, parts or
+    fixer rounds; the kept step-built flow gets no restatement of the single answer (the reporter describes it)."""
+    bad = "Plan:\n1. x (ooa.nothing/here)\nFlow:\n{\"steps\":[{\"action\":\"ooa.nothing/here\"}]}"
+    m = step_model({"list the csv files": LIST, "read the csv": READ_CSV, "drop the empty": DROP}, single=bad)
+    real = SB.coverage
+    SB.coverage = lambda router, request, flow: 1           # the step-built flow leaves one clause uncovered
+    try:
+        res = TL.router(m, allow_escalation=False).run(LOOP_REQ, mode="smart")
+    finally:
+        SB.coverage = real
+    sb = res["step_builder"]
+    assert res["verified"] and sb["kept"] and sb["single"].startswith("one batch"), sb
+    whole = [p for p in m.prompts if F.request_of(p).strip() == LOOP_REQ]
+    assert len(whole) == 1, len(whole)                      # before: 3 (the first answer and 2 retries)
+    assert "understood" not in res
+    # without a verified step-built flow the single answer keeps all its retries
+    m = step_model({}, single=bad)
+    TL.router(m, allow_escalation=False).run(LOOP_REQ, mode="smart")
+    assert len([p for p in m.prompts if F.request_of(p).strip() == LOOP_REQ]) == 3
+
+
+def test_freer_step_samples_get_fewer_tokens():
+    """Fix: the 0.6 / 0.9 samples of a step ran away to the 450-token cap and the whole batch waited for them; they
+    now stop at STEP_HOT_MAX_TOKENS, the first sample (and the guided one) keep STEP_MAX_TOKENS."""
+    m = step_model({"list the csv files": LIST, "read the csv": READ_CSV, "drop the empty": DROP, "email the team": MAIL})
+    seen = []
+    real = m.generate_batch
+
+    def gb(items, deadline=None):
+        seen.extend((it.get("temperature"), it.get("max_tokens"), bool(it.get("prefix"))) for it in items)
+        return real(items, deadline)
+    m.generate_batch = gb
+    flow, notes, info = SB.build(TL.router(m), LOOP_REQ, [], [], lambda: False, None)
+    assert flow is not None and seen
+    assert SB.STEP_HOT_MAX_TOKENS < SB.STEP_MAX_TOKENS
+    for temp, mt, guided in seen:
+        want = SB.STEP_MAX_TOKENS if guided or temp == SB.STEP_TEMPERATURES[0] else SB.STEP_HOT_MAX_TOKENS
+        assert mt == want, (temp, mt, guided)
+    assert {mt for _, mt, _ in seen} == {SB.STEP_MAX_TOKENS, SB.STEP_HOT_MAX_TOKENS}
+
+
 def test_prefer_goes_by_coverage_and_a_tie_keeps_the_steps():
     st = SB.split_steps(APPS_REQ)
     assert not SB.long_request(APPS_REQ, st) and SB.long_request(LONG_REQ)

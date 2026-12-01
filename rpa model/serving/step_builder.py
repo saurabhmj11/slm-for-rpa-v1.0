@@ -411,6 +411,10 @@ def split_steps(request):
 # -- building ------------------------------------------------------------------------------------------------------
 STEP_MAX_TOKENS = 450          # one step's answer: a short plan and a 1-4 step flow (about 250 tokens; more is a
                                # runaway answer that would hold the whole batch up)
+STEP_HOT_MAX_TOKENS = 300      # the same for the freer samples (STEP_TEMPERATURES after the first): they run away
+                               # most (measured on 7 plain_requests_3 rows with the v4 model: 9 of 12 answers cut at
+                               # 450 tokens were 0.6 / 0.9 samples, and 91 of 93 checked answers had 300 tokens or
+                               # fewer), and the batch lasts as long as its longest answer
 LOOP_TEXT = "plain"            # how a step inside a loop is asked: "plain" (a sentence naming the item) or
                                # "with_current" ("With the current invoice: ...", the parts' wording)
 STEP_TEMPERATURES = (0.2, 0.6, 0.9)   # the samples of one step (one batch): the usual answer and two freer ones
@@ -1026,7 +1030,8 @@ class _StepRun:
             meta[i] = (text, kind, known, relevant, verbs, named, self.feeds_loop(i), swap)
             temps = self.temps if r.can_batch() else self.temps[:1]
             for k, t in enumerate(temps):
-                it = {"prompt": prompt if k == 0 else free, "attempt": rnd, "max_tokens": STEP_MAX_TOKENS}
+                it = {"prompt": prompt if k == 0 else free, "attempt": rnd,
+                      "max_tokens": STEP_MAX_TOKENS if k == 0 else STEP_HOT_MAX_TOKENS}
                 if r.can_batch():
                     it.update(temperature=t, seed=4000 + 97 * i + 13 * rnd + k)
                 items.append(it)
@@ -1046,7 +1051,15 @@ class _StepRun:
         outs = r.generate_many(items, self.hard)
         self.info["model_calls"] += len(items)
         self.info["batches"] = self.info.get("batches", 0) + 1
-        best, fail, ok = {}, {}, {}
+        best, fail, ok, gen = {}, {}, {}, {}
+        for i, g in zip(owner, outs):
+            st = getattr(g, "stats", None) or {}
+            agg = gen.setdefault(i, {"samples": 0})
+            agg["samples"] += 1
+            if "tokens" in st:
+                agg["tokens"] = agg.get("tokens", 0) + st["tokens"]
+            if "seconds" in st:
+                agg["seconds"] = st["seconds"]
         for n, (i, (raw, _stop)) in enumerate(zip(owner, outs)):
             text, kind, known, relevant, verbs, named, feeds, hints = meta[i]
             ans = F.parse_answer(raw)
@@ -1079,7 +1092,7 @@ class _StepRun:
         for i in asks:
             text, kind, known = meta[i][:3]
             self.tried.append({"source": "local", "step": i + 1, "of": len(self.steps), "round": rnd,
-                               "ok": i in best})
+                               "ok": i in best, **gen.get(i, {})})
             if i in best and self.scores[i] is not None and self.built[i] is not None and best[i][0] <= self.scores[i]:
                 out[i] = self.built[i]               # asked again (a weak piece): the earlier one was better
                 continue
@@ -1227,15 +1240,17 @@ def coverage(router, request, flow):
 PREFER_TIE_STEPS = 4            # a request of this many steps or more (loops aside) is a long one
 
 
-def prefer(router, request, stepped, single, steps=None):
+def prefer(router, request, stepped, single, steps=None, stepped_coverage=None):
     """Keep the step-built flow over the single answer's? Yes when the single answer did not verify, or the step-built
-    one leaves no more request clauses uncovered (coverage). A tie goes to the step-built flow: it was built from the
-    request's own steps, while the single answer of a long request tends to follow a similar example (measured on
-    plain_requests_3 with the v4 model: ties to the step-built flow 93 gold actions of 160, ties to the single
-    answer for requests of fewer than 4 steps 89, the single answer alone 78)."""
+    one leaves no more request clauses uncovered (coverage). Every tie goes to the step-built flow, whatever the
+    number of steps: it was built from the request's own steps, while the single answer of a long request tends to
+    follow a similar example (measured on plain_requests_3 with the v4 model, in gold actions of 160: every tie to the
+    step-built flow 93; ties to the single answer for requests of fewer than PREFER_TIE_STEPS steps, the rule not
+    taken, 89; the single answer alone 78). stepped_coverage: coverage(stepped) when the caller has it already."""
     if single is None:
         return True
-    return coverage(router, request, stepped) <= coverage(router, request, single)
+    mine = coverage(router, request, stepped) if stepped_coverage is None else stepped_coverage
+    return mine <= coverage(router, request, single)
 
 
 def long_request(request, steps=None):

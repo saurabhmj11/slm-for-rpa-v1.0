@@ -10,6 +10,8 @@ sys.path.insert(0, str(HERE))
 import test_layers as TL                                    # noqa: E402  (shared scripted models and flows)
 from test_layers import S, F, CAT, plan_answer, PlanAware, LOOP_WHOLE, LOOP_REQ, _loop_parts  # noqa: E402
 
+import step_builder as SB                                  # noqa: E402
+
 CSV_TO_EXCEL, CSV_REQ = TL.CSV_TO_EXCEL, TL.CSV_REQ
 
 
@@ -224,13 +226,14 @@ class ClearAware(BatchAware):
 
 
 def test_understander():
-    """ultra on a model trained with rewrite rows: the samples but the last are started with "Clear request: " and the
-    restatement reaches Studio's notes; an older model gets no such start; a question (from the free sample) ends
+    """ultra on a model trained with rewrite rows: the samples between the first and the last are started with "Clear
+    request: " and the restatement of a sample with the kept flow's actions reaches Studio's notes; an older model gets no such start; a question (from the free sample) ends
     the request."""
     answer = lambda req, prompt, attempt: plan_answer(CSV_TO_EXCEL)
     m = ClearAware(answer, info={"rewrite": True})
     res = router(m, mode="ultra").run(CSV_REQ, assistant=True)
-    assert m.asked_prefix[:4] == [F.CLEAR_HEAD] * 3 + [None], m.asked_prefix      # the last sample is free
+    # the first sample is the plain answer (fast mode's), the last is free; the two between restate
+    assert m.asked_prefix[:4] == [None, F.CLEAR_HEAD, F.CLEAR_HEAD, None], m.asked_prefix
     assert res["understood"] == ClearAware.clear, res.get("understood")
     notes = json.loads(res["flow"])["notes"]
     assert notes.startswith(S.UNDERSTOOD + "Read the CSV file") and "Mode: Ultra" in notes, notes
@@ -303,6 +306,121 @@ def test_critic_adds_a_missing_piece_once():
     rt = router(BatchAware(lambda r, p, a: "garbage {" if r == missing else plan_answer(CSV_TO_EXCEL)), mode="ultra")
     res = rt.run(req)
     assert res["verified"] and res["critic_missing"] == [missing] and "Check that it also does" in res["report"]
+
+
+class StatsAware(BatchAware):
+    """BatchAware whose stats say how many tokens each answer had (its length)."""
+    def generate_batch(self, items, deadline=None):
+        texts = super().generate_batch(items, deadline)
+        self.last_batch_stats = [{**st, "tokens": len(t), "seconds": 0.5} for t, st in zip(texts, self.last_batch_stats)]
+        return texts
+
+
+FULL = F.merge_flows([CSV_TO_EXCEL, EMAIL], "Read a CSV file and email the sheet")
+FULL["steps"] = [st for st in FULL["steps"] if st["action"] != "ooa.excel/close"]     # 4 plan lines: no parts
+MAIL_REQ = CSV_REQ + ", then email the sheet to the manager"
+
+
+def test_best_of_n_keeps_the_sample_that_covers_the_request():
+    """Fix: ultra kept the first sample that verified, in batch order. Now every verified sample of the batch is
+    ranked: fewest request clauses left uncovered, then most other samples with the same actions, then the earliest
+    (sample 0, the plain answer fast mode gives). Each attempt carries its own answer's stats."""
+    n = {"k": 0}
+
+    def answer(req, prompt, attempt):
+        n["k"] += 1
+        return plan_answer(FULL if n["k"] == 3 else CSV_TO_EXCEL)       # only the third sample sends the email
+    m = StatsAware(answer)
+    res = router(m, mode="ultra").run(MAIL_REQ)
+    assert res["verified"] and m.batches[0] == 4, (res, m.batches)
+    assert "ooa.email/send" in F.actions_of(json.loads(res["flow"])), res["flow"]
+    assert "critic_added" not in res                                     # nothing was missing any more
+    local = [a for a in res["attempts"] if a.get("source") == "local"]
+    assert [a["ok"] for a in local[:4]] == [True] * 4                     # every sample was checked
+    assert all(a.get("tokens") and a.get("seconds") == 0.5 for a in local[:4]), local
+    assert local[2]["tokens"] == len(plan_answer(FULL)) != local[0]["tokens"]
+    # equal coverage: the actions most samples agree on, then the earliest sample
+    rt = router(BatchAware(lambda *a: ""))
+    other = F.merge_flows([CSV_TO_EXCEL], "x")
+    other["steps"] = other["steps"][:1] + other["steps"][2:]                 # without excel/open: other actions
+    pick = lambda flows: rt._best_sample(CSV_REQ, [{"k": k, "flow": f, "notes": [], "plan": [], "clear": None}
+                                                    for k, f in enumerate(flows)])["k"]
+    assert SB.coverage(rt, CSV_REQ, other) == SB.coverage(rt, CSV_REQ, CSV_TO_EXCEL)
+    assert pick([CSV_TO_EXCEL, other, other, CSV_TO_EXCEL]) == 0
+    assert pick([CSV_TO_EXCEL, other, other, other]) == 1
+    assert pick([other, CSV_TO_EXCEL]) == 0
+
+
+def test_retry_temperature_of_the_first_sample_is_capped():
+    """Fix: with best-of-N the first sample of a retry ran at the backend's 0.2 + 0.3 * attempt (1.1 on the third
+    retry) while it has first pick; now min(0.2 + 0.1 * attempt, 0.5). One sample per attempt (smart) is unchanged."""
+    bad = "Plan:\n1. Do it (ooa.nothing/here)\nFlow:\n{\"steps\":[{\"action\":\"ooa.nothing/here\"}]}"
+    m = BatchAware(lambda req, prompt, attempt: bad if attempt < 3 else plan_answer(CSV_TO_EXCEL))
+    res = router(m, mode="ultra").run(CSV_REQ)
+    firsts = [m.samples[sum(m.batches[:i])][0] for i in range(len(m.batches))]
+    assert firsts[:4] == [None, 0.3, 0.4, 0.5], (firsts, m.batches)
+    assert res["verified"]
+    m = BatchAware(lambda req, prompt, attempt: bad)
+    router(m, mode="smart").run(CSV_REQ)
+    assert all(t is None for t, _ in m.samples), m.samples
+
+
+def test_critic_never_duplicates_the_flow_or_moves_a_step_out_of_its_loop():
+    """Fix: the critic rebuilt clauses the flow already covers (often the whole request as one clause) and appended
+    the result: [folder/create] became [folder/create, folder/create], a whole list/loop/move flow was added twice
+    more. Now a one-clause request is not rebuilt, and a built part is dropped when its actions are all in the flow,
+    when it repeats the flow, or when it would run outside the loop it belongs to (it uses the loop's item). A model
+    error is said in the notes."""
+    def critic(model, request, flow):
+        return router(model)._critic(request, {"flow": flow, "plan": [], "notes": []}, [], [], lambda: False, None)
+    one = "print invoice.pdf for me"
+    m = BatchAware(lambda *a: plan_answer(CSV_TO_EXCEL))
+    assert len(F.request_clauses(one)) == 1 and F.uncovered_clauses(one, CSV_TO_EXCEL, router(m).index)
+    out = critic(m, one, CSV_TO_EXCEL)
+    assert out["flow"] is CSV_TO_EXCEL and not m.prompts and "critic_missing" not in out, out
+    # a part that rebuilds the whole flow (and more): dropped, the clause stays to check
+    m = BatchAware(lambda *a: plan_answer(FULL))
+    out = critic(m, MAIL_REQ, CSV_TO_EXCEL)
+    assert m.prompts and out["flow"] is CSV_TO_EXCEL and "critic_added" not in out, out
+    assert out["critic_missing"] == ["email the sheet to the manager"]
+    # a part whose actions are all in the flow: dropped and nothing left to report
+    m = BatchAware(lambda *a: plan_answer(CSV_TO_EXCEL))
+    out = critic(m, MAIL_REQ, CSV_TO_EXCEL)
+    assert "critic_added" not in out and "critic_missing" not in out, out
+    # a part that uses the loop's item, added after the loop: dropped
+    item_mail = {"kind": "TaskBot", "id": "m", "name": "m",
+                 "variables": [{"name": "file", "type": "String", "direction": "local"}],
+                 "steps": [{"id": "s1", "action": "ooa.email/send", "description": "Email the file",
+                            "args": {"to": "boss@example.com", "subject": "$file$"}}]}
+    req = LOOP_REQ + ", then email the file to the boss"
+    m = BatchAware(lambda *a: plan_answer(item_mail))
+    rt = router(m)
+    assert "email the file to the boss" in F.uncovered_clauses(req, LOOP_WHOLE, rt.index)
+    out = rt._critic(req, {"flow": LOOP_WHOLE, "plan": [], "notes": []}, [], [], lambda: False, None)
+    assert m.prompts and "critic_added" not in out and "email the file to the boss" in out["critic_missing"], out
+    # the model fails: the notes say so
+    class Broken(BatchAware):
+        def generate(self, *a, **k):
+            raise RuntimeError("out of memory")
+    out = critic(Broken(lambda *a: ""), MAIL_REQ, CSV_TO_EXCEL)
+    assert any("critic: local model error: out of memory" in n for n in out["notes"]), out
+
+
+def test_auto_asks_first_where_fast_would_guess():
+    """Fix: auto sent short vague requests to fast, which has no ask-first gate, so it guessed ("copy the important
+    ones over to the other folder" -> file/copy). Auto now picks smart for a request the gate would ask about; fast
+    mode itself is unchanged."""
+    vague = "copy the important ones over to the other folder"
+    assert S.choose_mode(vague)[0] == "smart" and "asks first" in S.choose_mode(vague)[1]
+    copy_flow = {"kind": "TaskBot", "id": "c", "name": "c", "variables": [],
+                 "steps": [{"id": "s1", "action": "ooa.file/copy", "description": "Copy",
+                            "args": {"source": "a", "target": "b"}}]}
+    m = BatchAware(lambda *a: plan_answer(copy_flow))
+    res = router(m, mode="auto").run(vague)
+    assert res["mode"] == "smart" and res.get("question") and not m.prompts, res
+    m = BatchAware(lambda *a: plan_answer(copy_flow))
+    res = router(m, mode="fast").run(vague)
+    assert res["mode"] == "fast" and not res.get("question") and m.prompts
 
 
 def test_reporter_and_studio_contract():
