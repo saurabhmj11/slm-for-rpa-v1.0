@@ -611,6 +611,253 @@ def test_v6_checkpoint_goes_through_nanochat_unchanged():
         assert outs[0] == outs[1] == outs[2]
 
 
+# ------------------------------------------------------------------------------------------------- architecture options
+# each entry: a name and V7Config overrides; every one must keep decode_step / prefill_from == the full forward
+OPTIONS = [
+    ("swiglu", {"mlp": "swiglu"}),
+    ("gate_head", {"attn_gate": "headwise"}),
+    ("gate_elem", {"attn_gate": "elementwise"}),
+    ("rope_frac", {"rope_frac": 0.5, "rope_base": 10000.0}),
+    ("nope", {"nope_every": 2}),
+    ("local_global", {"window_pattern": "SL", "short_window": 8}),
+    ("doc_mask", {"doc_mask": True}),
+    ("mtp", {"mtp_depth": 1}),
+    ("all", {"mlp": "swiglu", "attn_gate": "headwise", "rope_frac": 0.75, "nope_every": 4, "window_pattern": "SSL",
+             "short_window": 6, "doc_mask": True, "mtp_depth": 1}),
+]
+
+
+def test_options_default_to_the_committed_model():
+    c = V7Config()
+    assert (c.mlp, c.mlp_hidden, c.attn_gate, c.rope_base, c.rope_frac, c.nope_every, c.short_window, c.doc_mask,
+            c.mtp_depth) == ("relu2", 0, "none", 100000.0, 1.0, 0, 0, False, 0)
+    assert c.hidden == 4 * c.n_embd and all(c.rope_layer(i) for i in range(c.n_layer))
+    from v7.model import plain_config
+    assert plain_config(make_config("C"))
+    # a meta written before the options existed loads with the defaults
+    old = {k: v for k, v in make_config("C", registry()).to_meta().items() if k in
+           ("sequence_len", "vocab_size", "n_layer", "n_head", "n_kv_head", "n_embd", "window_pattern", "arch",
+            "shape", "tie", "ve_mode", "z_loss", "tied_lr", "init_std", "base_vocab", "n_struct", "action_start",
+            "n_actions", "registry_version", "registry_sha256", "catalog_sha256")}
+    assert V7Config.from_meta(old) == make_config("C", registry())
+    for name, over in OPTIONS:
+        c = make_config("C", registry(), **over)
+        assert V7Config.from_meta(json.loads(json.dumps(c.to_meta()))) == c, name
+    for bad in ({"mlp": "gelu"}, {"attn_gate": "x"}, {"rope_frac": 1.5}, {"mtp_depth": 2}):
+        try:
+            make_config("tiny", **bad)
+            raise AssertionError(bad)
+        except AssertionError as e:
+            assert e.args != (bad,), bad
+
+
+def test_option_param_and_flop_counts():
+    from v7.config import decode_matmul_params, attn_flops
+    base = param_counts(make_config("C"))
+    for name, over in OPTIONS + [("relu2_3072", {"mlp_hidden": 3072}), ("swiglu_2048", {"mlp": "swiglu", "mlp_hidden": 2048})]:
+        for s in ("C", "tiny4"):
+            c = make_config(s, **over)
+            with torch.device("meta"):
+                m = GPTv7(c)
+            n, pc = m.num_scaling_params(), param_counts(c)
+            assert n["total"] == pc["total"] and n["mtp"] == pc["mtp"] and n["serving_total"] == pc["serving_total"], \
+                (name, s, n, pc)
+            assert n["transformer_matrices"] == pc["transformer_matrices"], (name, s)
+            assert m.num_matmul_params() == decode_matmul_params(c), (name, s)
+            assert m.estimate_flops() == flops_per_token(c), (name, s, m.estimate_flops(), flops_per_token(c))
+    C = lambda **o: param_counts(make_config("C", **o))                                     # noqa: E731
+    assert C(mlp="swiglu")["total"] == base["total"], "swiglu at d576 is param-matched (hidden 1536)"
+    assert C(attn_gate="headwise")["total"] - base["total"] == 16 * 576 * 9
+    assert C(attn_gate="elementwise")["total"] - base["total"] == 16 * 576 * 576
+    m1 = C(mtp_depth=1)
+    assert m1["serving_total"] == base["total"] and m1["mtp"] == 2 * 576 * 576 + 2 * 576 * 576 + 2 * 576 * 192 + 8 * 576 * 576
+    for o in ({"rope_frac": 0.5}, {"nope_every": 4}, {"doc_mask": True}, {"rope_base": 1e6}):
+        assert C(**o) == base
+    # local / global: S layers count their window only
+    c = make_config("C", sequence_len=4096, window_pattern="SSSL", short_window=1024)
+    assert attn_flops(c, 4096) == 12 * 9 * 64 * (4 * 4096 + 12 * 1024)
+    assert flops_per_token(make_config("C"), 4096) == 6 * (base["transformer_matrices"] + base["lm_head"] + 24) + \
+        12 * 9 * 64 * 4096 * 16, "a full-attention config counts seq at any length"
+
+
+def test_options_forward_backward_and_slot_mask():
+    for name, over in OPTIONS:
+        m = tiny("tiny4", seed=11, **over)
+        m.train()
+        g = torch.Generator().manual_seed(12)
+        x = valid_ids(m, 2 * 40, g).view(2, 40)
+        y = valid_ids(m, 2 * 40, g).view(2, 40)
+        x[1, 17] = m.config.bos                      # a second document in row 1
+        y[0, :3] = -1
+        loss = m(x, y)
+        assert torch.isfinite(loss), name
+        loss.backward()
+        for n, p in m.named_parameters():
+            assert p.grad is not None and torch.isfinite(p.grad).all(), (name, n)
+        masked = ~m.slot_mask
+        assert m.transformer.wte.weight.grad[masked].abs().sum() == 0, name
+        opt = m.setup_optimizer()          # asserts every parameter (gates, MTP) is in exactly one group
+        if name == "all" and not os.environ.get("V7_SKIP_OPT_STEP"):
+            torch._dynamo.reset()          # the fused Muon step compiles once per matrix shape (limit 8)
+            opt.step()
+        m.eval()
+        with torch.no_grad():
+            lg = m(x)
+        assert torch.isinf(lg[..., masked]).all() and torch.isfinite(lg[..., m.slot_mask]).all(), name
+
+
+def _check_decode(m, tag):
+    m.eval()
+    c = m.config
+    g = torch.Generator().manual_seed(6)
+    prompts = [valid_ids(m, n, g).tolist() for n in (9, 23, 15)]
+    steps = 6
+    B, hd = len(prompts), c.n_embd // c.n_head
+    T = max(map(len, prompts)) + steps + 2
+    K = torch.zeros(c.n_layer, B, T, c.n_kv_head, hd)
+    V = torch.zeros_like(K)
+    prev = torch.zeros(B, 1, c.n_embd)
+    seqs = [list(p) for p in prompts]
+    with torch.no_grad():
+        for b, p in enumerate(prompts):
+            kv, lg = _prefill(m, p)
+            K[:, b, :len(p)] = kv.k_cache[:, 0, :len(p)]
+            V[:, b, :len(p)] = kv.v_cache[:, 0, :len(p)]
+            prev[b] = kv.prev_embedding[0]
+            full = m(torch.tensor([p]))[:, -1, :]
+            assert torch.allclose(lg, full, atol=1e-4), (tag, "KV-cache prefill != full forward")
+        for _ in range(steps):
+            nxt = valid_ids(m, B, g)
+            for b in range(B):
+                seqs[b].append(int(nxt[b]))
+            pos = torch.tensor([len(s) - 1 for s in seqs])
+            lg, prev = m.decode_step(nxt.view(B, 1), K, V, pos, prev)
+            for b in range(B):
+                full = m(torch.tensor([seqs[b]]))[0, -1, :]
+                ok = m.slot_mask
+                assert torch.allclose(lg[b, ok], full[ok], atol=1e-4), (tag, b)
+                assert torch.isinf(lg[b, ~ok]).all()
+        ids = seqs[1]
+        start = 12
+        kv, _ = _prefill(m, ids[:start])
+        K1 = torch.zeros(c.n_layer, 1, len(ids) + 1, c.n_kv_head, hd)
+        V1 = torch.zeros_like(K1)
+        K1[:, :, :start] = kv.k_cache[:, :, :start]
+        V1[:, :, :start] = kv.v_cache[:, :, :start]
+        lg, _ = m.prefill_from(ids, start, K1, V1, kv.prev_embedding)
+        full = m(torch.tensor([ids]))[:, -1, :]
+        assert torch.allclose(lg[:, m.slot_mask], full[:, m.slot_mask], atol=1e-4), (tag, "prefill_from")
+
+
+def test_options_decode_step_and_prefill_from_equal_full_forward():
+    for name, over in OPTIONS:
+        _check_decode(tiny("tiny4", seed=4, **over), name)
+
+
+def test_local_window_really_limits_attention():
+    # all layers short (the last is always full): a token beyond every S window changes only through the last layer
+    m = tiny("tiny4", seed=13, window_pattern="S", short_window=4)
+    assert [w for w, _ in m.window_sizes] == [4, 4, 4, 128]
+    m.eval()
+    g = torch.Generator().manual_seed(14)
+    x = valid_ids(m, 30, g).view(1, 30)
+    x2 = x.clone()
+    x2[0, 2] = int(valid_ids(m, 1, g))
+    with torch.no_grad():
+        h = []
+        for ids in (x, x2):         # hidden after layer 3 (the S layers only) at the last position
+            m.transformer.h[3].register_forward_hook(lambda mod, i, o: h.append(i[0][0, -1].clone()))
+            m(ids)
+            m.transformer.h[3]._forward_hooks.clear()
+    assert torch.allclose(h[0], h[1]), "a token 27 back leaked through 3 layers of window 4"
+
+
+def test_doc_mask_gives_each_document_its_own_logits():
+    m = tiny("tiny4", seed=15, doc_mask=True, attn_gate="headwise", nope_every=2)
+    m.eval()
+    bos = m.config.bos
+    assert bos == tokenizer().get_bos_token_id()
+    g = torch.Generator().manual_seed(16)
+    d1 = [bos] + valid_ids(m, 20, g).tolist()
+    d2 = [bos] + valid_ids(m, 14, g).tolist()
+    d1 = [t if t != bos or i == 0 else 0 for i, t in enumerate(d1)]
+    d2 = [t if t != bos or i == 0 else 0 for i, t in enumerate(d2)]
+    with torch.no_grad():
+        packed = m(torch.tensor([d1 + d2]))[0, len(d1):]
+        alone = m(torch.tensor([d2]))[0]
+        first = m(torch.tensor([d1]))[0]
+        packed1 = m(torch.tensor([d1 + d2]))[0, :len(d1)]
+    ok = m.slot_mask
+    assert torch.allclose(packed[:, ok], alone[:, ok], atol=1e-4), "document 2 saw document 1"
+    assert torch.allclose(packed1[:, ok], first[:, ok], atol=1e-5)
+    m.config.doc_mask = False
+    with torch.no_grad():
+        leaky = m(torch.tensor([d1 + d2]))[0, len(d1):]
+    assert not torch.allclose(leaky[:, ok], alone[:, ok], atol=1e-4), "without doc_mask the documents mix"
+
+
+def test_attention_gate_starts_as_the_ungated_model():
+    torch.manual_seed(0)
+    base = build(make_config("tiny4", registry(), sequence_len=128), "cpu")
+    for mode in ("headwise", "elementwise"):
+        torch.manual_seed(0)
+        m = build(make_config("tiny4", registry(), sequence_len=128, attn_gate=mode), "cpu")
+        missing, unexpected = m.load_state_dict(base.state_dict(), strict=False)
+        assert all(".attn.c_gate." in k for k in missing) and not unexpected and len(missing) == 4
+        with torch.no_grad():
+            base.smear_lambda.fill_(0.3), m.smear_lambda.fill_(0.3)
+            for (n, p), (_, q) in zip(base.named_parameters(), [(n, q) for n, q in m.named_parameters()
+                                                                  if ".c_gate." not in n]):
+                if p.dim() == 2 and "wte" not in n and "ve_" not in n:
+                    q.copy_(p.add_(0.05 * torch.randn_like(p)))
+        x = valid_ids(m, 24, torch.Generator().manual_seed(1)).view(1, 24)
+        with torch.no_grad():
+            assert torch.allclose(base(x), m(x), atol=1e-5), mode
+
+
+def test_mtp_is_training_only_and_saves_and_loads():
+    from v7.load import load_any
+    m = tiny("tiny4", seed=17, mtp_depth=1, mlp="swiglu")
+    g = torch.Generator().manual_seed(18)
+    x = valid_ids(m, 64, g).view(2, 32)
+    y = valid_ids(m, 64, g).view(2, 32)
+    m.train()
+    with torch.no_grad():
+        total = m(x, y)
+        mtp = m.last_mtp_loss
+        m.eval()
+        ce = m(x, y)
+        lse = torch.logsumexp(m(x), -1)
+        lg = m(x)
+    assert torch.isfinite(mtp) and mtp > 0
+    assert torch.allclose(total, ce + m.config.z_loss * (lse * lse).mean() + m.config.mtp_lambda * mtp, atol=1e-5)
+    with tempfile.TemporaryDirectory() as root:
+        _, ck = _pack(root, m)
+        m2, _, meta = load_any(ck, "cpu")
+        assert meta["v7_config"]["mtp_depth"] == 1 and meta["v7_config"]["mlp"] == "swiglu"
+        assert hasattr(m2, "mtp") and m2.config == m.config
+        with torch.no_grad():
+            assert torch.equal(m2(x), lg)
+    n0 = m.num_scaling_params()
+    m.drop_mtp()
+    assert not hasattr(m, "mtp") and m.config.mtp_depth == 0
+    assert m.num_scaling_params()["total"] == n0["serving_total"]
+    with torch.no_grad():
+        assert torch.equal(m(x), lg), "dropping MTP does not change serving logits"
+
+
+def test_rope_frac_tables():
+    m = tiny("tiny", rope_frac=0.25)
+    hd = m.config.head_dim
+    n = int(round(0.25 * hd / 2))
+    assert torch.all(m.cos[..., n:] == 1) and torch.all(m.sin[..., n:] == 0)
+    assert not torch.all(m.cos[..., :n] == 1)
+    m0 = tiny("tiny")
+    assert torch.equal(m0.cos[..., :n], m.cos[..., :n])
+    m1 = tiny("tiny", rope_base=1e6)
+    assert not torch.equal(m1.cos, m0.cos)
+
+
 # ------------------------------------------------------------------------------------------------- runner
 if __name__ == "__main__":
     import time

@@ -283,3 +283,23 @@ python training/v7/measure_tokens.py --tokenizer <tok>/v16384/tokenizer \
 python training/v7/bench_shapes.py <nanochat> 19456 \
   '{"warm":[4,256,4,4],"A":[12,512,8,2],"B":[12,640,10,2],"C":[16,576,9,3],"D":[16,640,10,2]}'
 ```
+
+## 11. Architecture options (to ablate; all off by default)
+
+`V7Config` carries these options; each round-trips through checkpoint meta, and a meta written without them loads
+with the defaults. With every option at its default the model is the one above, bit for bit (nanochat's
+`Block.forward` runs unchanged). Counts are for C at 4096 (`param_counts`, `flops_per_token`).
+
+| option | values | what | params | train FLOPs/token |
+|---|---|---|---|---|
+| `mlp`, `mlp_hidden` | `relu2` / `swiglu` | SwiGLU at hidden ~8d/3 (1536 at d576) | +0 (param-matched) | +0 |
+| `attn_gate` | `none` / `headwise` / `elementwise` | `y *= 2 sigmoid(W norm(x))` on the SDPA output before `c_proj` (gated attention, arXiv 2505.06708); W starts at 0, so the gate starts at 1 | +83k / +5.31M | +0.1% / +3.7% |
+| `rope_base`, `rope_frac` | 100000, 1.0 | RoPE theta; only the highest-frequency share of pairs rotates (p-RoPE / partial RoPE) | 0 | 0 |
+| `nope_every` | 0 | layers with `(i + 1) % n == 0` use no rotary (NoPE layers, SmolLM3 uses 4) | 0 | 0 |
+| `short_window` | 0 | the window of `S` layers in `window_pattern` (local / global); 0 = nanochat's seq/4 | 0 | attention of S layers x window/seq |
+| `doc_mask`, `bos_id` | False, -1 | full-sequence forward: attention and smear stay inside each BOS-started document of a packed row | 0 | 0 (explicit-mask SDPA: slower kernel, measure at G2) |
+| `mtp_depth`, `mtp_lambda` | 0, 0.3 | training-only next-next-token module (DeepSeek-V3 style, shares table and head); `drop_mtp()` for serving | +4.20M training only | +14.0% |
+
+Not implemented: Canon layers (per-layer conv state would change the `decode_step` contract), sandwich / post norm
+(weightless post-norm on a zero-initialised `c_proj` has no gradient path; needs learned gains and another init),
+differential attention, attention sinks (see the research ranking).
