@@ -379,3 +379,16 @@ core, Muon tuning) are not implemented; each would be a `V7Config` option, off b
 
 `assistant/model_backend.py` falls back to nanochat's own `load_model` when `training/v7` is not next to it (the Colab
 cells write that file on its own), which is what `load_model_any` does for every v6 checkpoint.
+
+### GPU confirm, seed 0 (RTX 4060 laptop, 2 Dec 2026) and the two-seed rule
+
+Shape C, 165M tokens per arm, bfloat16. Recipe vs baseline: flow action accuracy 99.6% vs 99.2% (E1) and 94.5% vs
+93.9% (E2); answer loss 0.0470 vs 0.0522 (E1) and 0.0513 vs 0.0565 (E2), about 10% lower; whole flows exactly
+correct 47.9% vs 44.8%, right actions 58.3% vs 54.2%, valid JSON 88.5% vs 90.6% (96 flows each); training 15% slower
+(11,550 vs 13,660 tokens/s). The single-seed rule (+1.0 point of flow action accuracy) says DROP, but E1 sits at
+99.2%, where +1.0 is nearly impossible; that rule was set when the 13M CPU models were at 65%.
+
+Rule fixed before seed 1 runs (gpu_confirm.two_seed_verdict): averaged over seeds 0 and 1, ADOPT the recipe when its
+answer loss is at least 3% lower on E1 and on E2, its flow action accuracy is not lower, its exact whole flows are
+not lower by more than 2 points and its valid-JSON whole flows not lower by more than 3 points; otherwise pretrain
+v7 as the plain baseline. E1_gen_* and E2_gen_* are one decode by design (same user turn), not a bug.

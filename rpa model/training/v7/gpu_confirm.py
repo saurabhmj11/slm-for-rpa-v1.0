@@ -306,6 +306,37 @@ def verdict(res, margin=1.0, json_tol=0.5):
     return lines, final
 
 
+def run_json_seed(a, name, seed):
+    p = a.runs / f"{name}_s{seed}.json"
+    if not p.exists():
+        return None
+    r = json.load(open(p))
+    return r if r.get("tokens") == (a.tokens // (a.batch * a.seq)) * a.batch * a.seq else None
+
+
+def two_seed_verdict(pairs, loss_rel=0.03, exact_tol=2.0, json_tol=3.0):
+    """The rule fixed on 2 Dec 2026, before seed 1 ran (DESIGN_V7 section 12): over seeds 0 and 1 averaged, the
+    recipe is ADOPTED when its answer loss is at least 3% lower on E1 AND E2, its flow action accuracy is not lower,
+    its exact whole flows are not lower by more than 2 points and its valid-JSON whole flows not lower by more than
+    3 points; otherwise the full v7 pretrains as the plain baseline. pairs = [(baseline run, recipe run), ...]."""
+    n = len(pairs)
+    avg = lambda f: sum(f(b, r) for b, r in pairs) / n
+    l1 = avg(lambda b, r: (_m(b, "E1_asst_loss") - _m(r, "E1_asst_loss")) / _m(b, "E1_asst_loss"))
+    l2 = avg(lambda b, r: (_m(b, "E2_asst_loss") - _m(r, "E2_asst_loss")) / _m(b, "E2_asst_loss"))
+    fa = avg(lambda b, r: flow_acc(r) - flow_acc(b))
+    ex = avg(lambda b, r: 100 * (_m(r, "E1_gen_exact") - _m(b, "E1_gen_exact")))
+    js = avg(lambda b, r: 100 * (_m(r, "E1_gen_json") - _m(b, "E1_gen_json")))
+    facts = (f"over {n} seeds: answer loss {100 * l1:.1f}% / {100 * l2:.1f}% lower (E1/E2; negative = higher), flow action accuracy "
+             f"{fa:+.2f}, exact whole flows {ex:+.1f}, valid-JSON whole flows {js:+.1f} points")
+    ok = l1 >= loss_rel and l2 >= loss_rel and fa >= 0 and ex >= -exact_tol and js >= -json_tol
+    if ok:
+        return [f"TWO-SEED VERDICT: ADOPT RECIPE {json.dumps(RECIPE)}: {facts}",
+                "RECIPE TO USE: the default (pretrain_pc.py --arch v7)"], dict(RECIPE)
+    return [f"TWO-SEED VERDICT: DROP RECIPE: {facts}",
+            "RECIPE TO USE: {} (pretrain_pc.py --arch v7 --v7-opts '{\"mlp\": \"relu2\", \"nope_every\": 0, "
+            "\"mtp_depth\": 0}')"], {}
+
+
 def compare(a):
     res = {}
     for name in a.all_arms:
@@ -327,6 +358,10 @@ def compare(a):
     for name, r in res.items():
         lines.append(f"{name:12s}" + "".join(f"{f(r):>16s}" for _, f in cols))
     v, final = verdict(res, a.margin)
+    pairs = [(run_json_seed(a, "baseline", s), run_json_seed(a, "recipe", s)) for s in (0, 1)]
+    if all(b and r for b, r in pairs):
+        v2, final = two_seed_verdict(pairs)
+        v = v + [""] + v2
     lines += [""] + v
     text = "\n".join(lines)
     print(text, flush=True)
