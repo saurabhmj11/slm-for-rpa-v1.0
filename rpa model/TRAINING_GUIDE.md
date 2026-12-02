@@ -135,21 +135,28 @@ downloaded by MODE `"pretrain"`), `train_data/sft_render` (cell 3), and the new 
 - **G5** (new actions): not automated yet; it is measured after G4 (actions held out of training must still be
   chosen at least 60% of the time).
 
-**Colab instead of the laptop (recipe night only).** Prefer an L4 or A100 runtime (bfloat16); a T4 works in float16
-but is slower, so run one arm per session (`--arms baseline`, later `--arms recipe`; the second session reuses the
-first arm from Drive). Upload `ooa_rpa_model_pc.zip` to Drive's `ooa-nanochat/`, then in a new Colab notebook:
+**Colab instead of the laptop (recipe night only; also the way to run it on a PC with no NVIDIA GPU).** Prefer an L4
+or A100 runtime (bfloat16). A T4 works in float16 but is slower: run one arm per session, as below. Upload
+`ooa_rpa_model_pc.zip` to Drive's `ooa-nanochat/`. Plain text comes from one public nanochat text shard (the v6
+notebook builds its shards inside the Colab machine, not on Drive); the tokenizer is the one the current model
+uses (Drive `nanochat_base/tokenizer`, 16,384 tokens). Cell 1 (every session):
 
 ```
 from google.colab import drive; drive.mount("/content/drive")
 D = "/content/drive/MyDrive/ooa-nanochat"
-!pip -q install rustbpe tiktoken filelock
+!pip -q install rustbpe tiktoken filelock pyarrow
 !unzip -q -o {D}/ooa_rpa_model_pc.zip -d /content/pc
 !git clone -q https://github.com/karpathy/nanochat /content/nanochat && cd /content/nanochat && git checkout -q 92d63d4e8bb4df75c3b71618f31ddde2378b2bcd
-!python "/content/pc/rpa model/training/v7/gpu_confirm.py" run --rpa "/content/pc/rpa model" --nanochat /content/nanochat \
-   --rows {D}/sft_render/*_train.jsonl {D}/sft_render/train_flows.jsonl \
-   --text {D}/nanochat_base_v6/base_data_climbmix/shard_0000[0-1].parquet \
-   --tokenizer {D}/nanochat_base_v6/tokenizer --work {D}/v7_confirm
+!mkdir -p /content/text && wget -q -nc -P /content/text https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main/shard_00000.parquet
+G = f'"/content/pc/rpa model/training/v7/gpu_confirm.py" --rpa "/content/pc/rpa model" --nanochat /content/nanochat --rows {D}/sft_render/*_train.jsonl {D}/sft_render/train_flows.jsonl --text /content/text/shard_00000.parquet --tokenizer {D}/nanochat_base/tokenizer --work {D}/v7_confirm'
+!python {G} check
 ```
+
+Cell 2, L4 / A100 (both arms in one session): `!python {G} run --hours 6`
+
+Cell 2, T4: first session `!python {G} run --arms baseline --hours 4`. It prints `budget ... NNN M tokens per arm
+(pass --tokens N ...)`: write N down. Second session (cell 1 again, then) `!python {G} run --arms recipe --tokens N`,
+then `!python {G} compare --tokens N`.
 
 **What to send back:** `local_run/v7_confirm/report.txt` and `report.json` (on Colab: Drive `ooa-nanochat/v7_confirm/`),
 the `--measure 20` output (G2), the two `Validation bpb` lines at step 500 (G3), and the `eval_pc.py` result lines (G4).
