@@ -20,8 +20,8 @@ Read this first in a new Claude Code session on this repository. Work happens on
 | --- | --- |
 | v7 design | Shape C: 16 layers, width 576, 9 q / 3 kv heads, tied embeddings, 19,456 vocab (1,533 actions as single tokens), 71.6M serving params. See `rpa model/training/v7/DESIGN_V7.md` |
 | Recipe test | Seed 0 done on the laptop GPU (verdict DROP under the single-seed rule). Seed 1 not run. Plain v7 chosen for the full run. Two-seed rule in `training/v7/gpu_confirm.py` |
-| v7 pretraining | Running on the owner's laptop (RTX 4060-class), plain v7, 1.43B tokens, 5,460 steps. Val bpb: 3.648 (step 0), 0.945 (500), 0.884 (1,000), 0.780 (3,500), 0.75 (about step 4,600). About 4 h left on 4 Dec |
-| Fine-tuning | Next. Resumable chunks |
+| v7 pretraining | Done on the owner's laptop (RTX 4060-class), plain v7, 1.43B tokens, 5,460 steps. Val bpb: 3.648 (step 0), 0.945 (500), 0.884 (1,000), 0.780 (3,500), 0.75 (about step 4,600), **min 0.73** (final). Base in `train_data\base_v7` |
+| Fine-tuning | Running (started 4 Dec): 12,000 steps in 8 chunks, about 2.4 s/step on the laptop, so about 1 h per chunk, 8 h total. Start lr 0.8 |
 | Evaluation | After fine-tuning: 139 test requests vs the installed model |
 
 ## Commands (run from the `rpa model` folder on the laptop, Windows)
@@ -48,7 +48,6 @@ Linux GPU pod (RunPod): `runpod_v7.sh` stages setup / pretrain / finetune / eval
 
 ## Waiting on the owner
 
-- Final pretraining log lines and final bpb.
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.
 - Optional: 3 to 5 real UiPath projects for real converter coverage; decision on the one-line AA converter fix.
 - Startup GPU programs: RunPod Startup Program (apply before opening a RunPod account), NVIDIA Inception,
