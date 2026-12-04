@@ -20,7 +20,7 @@ Read this first in a new Claude Code session on this repository. Work happens on
 | --- | --- |
 | v7 design | Shape C: 16 layers, width 576, 9 q / 3 kv heads, tied embeddings, 19,456 vocab (1,533 actions as single tokens), 71.6M serving params. See `rpa model/training/v7/DESIGN_V7.md` |
 | Recipe test | Seed 0 done on the laptop GPU (verdict DROP under the single-seed rule). Seed 1 not run. Plain v7 chosen for the full run. Two-seed rule in `training/v7/gpu_confirm.py` |
-| v7 pretraining | Done on the owner's laptop (RTX 4060-class), plain v7, 1.43B tokens, 5,460 steps. Val bpb: 3.648 (step 0), 0.945 (500), 0.884 (1,000), 0.780 (3,500), 0.75 (about step 4,600), **min 0.73** (final). Base in `train_data\base_v7` |
+| v7 pretraining | Done 4 Dec 16:04 on the owner's laptop (RTX 4060 Laptop), plain v7, 1.43B tokens, 5,460 steps, 1,553 min of training, about 17 s/step, 4.1 GB peak memory. Val bpb every 500 steps: 3.648, 0.945, 0.883, 0.859, 0.842, 0.822, 0.803, 0.785, 0.769, 0.756, 0.745, final **0.737** (minimum). Falling steadily to the end, no nan. Resumed once from the step-4,000 checkpoint. Base in `train_data\base_v7` |
 | Fine-tuning | Running (started 4 Dec): 12,000 steps in 8 chunks, about 2.4 s/step on the laptop, so about 1 h per chunk, 8 h total. Start lr 0.8 |
 | Evaluation | After fine-tuning: 139 test requests vs the installed model |
 
