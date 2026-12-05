@@ -46,6 +46,11 @@ Linux GPU pod (RunPod): `runpod_v7.sh` stages setup / pretrain / finetune / eval
 `V7_OPTS='{"mlp": "relu2", "nope_every": 0, "mtp_depth": 0}'`. The kit zip must be rebuilt from this branch
 (the earlier build was lost with a container reset); its pip line needs `wandb`.
 
+## Installed and backed up (5 Dec)
+
+- v7 installed on the laptop with `eval_pc.py --install`: `nanochat_base\chatsft_checkpoints\d8\model_001500.pt` + `meta_001500.json`, catalog and examples in `sft\`. Training output in `local_run\full_v7\chunks\chunk_007\`.
+- The owner copied the code, the model and the run folders to Google Drive (folder id kept out of the repo).
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.
