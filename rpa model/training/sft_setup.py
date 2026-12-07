@@ -473,7 +473,10 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
               # round 2b (train_pc --recipe 2b, OOA_VAL_EXTRA=1): + the held-out data-flow rows (val_dataflow.jsonl,
               # prep_round2b.py), so the best chunk is the one that learned the new rows without forgetting the old
               f" + ([OOADialogues({sft_dir + '/val_dataflow.jsonl'!r})] if _os.environ.get('OOA_VAL_EXTRA') == '1'"
-              f" and _os.path.exists({sft_dir + '/val_dataflow.jsonl'!r}) else []))"]
+              f" and _os.path.exists({sft_dir + '/val_dataflow.jsonl'!r}) else [])"
+              # round 2d: + held-out composed processes (validation family pairs, make_compose_data.py)
+              f" + ([OOADialogues({sft_dir + '/val_compose.jsonl'!r})] if _os.environ.get('OOA_VAL_EXTRA') == '1'"
+              f" and _os.path.exists({sft_dir + '/val_compose.jsonl'!r}) else []))"]
     return "\n".join(lines)
 
 
@@ -696,6 +699,14 @@ REFINE2C_SHARES = {"dataflow_big_train.jsonl": 0.55, "decomposition_train.jsonl"
                    "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01,
                    "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
 REFINE2C_REPLAY = 0.21
+# 2d (train_pc --recipe 2d): composed long processes (compose_flows.py, make_compose_data.py) get the largest share; the
+# single processes of 2c stay in the mix so short requests are not forgotten
+REFINE2D_SHARES = {"compose_train.jsonl": 0.45, "dataflow_big_train.jsonl": 0.15, "decomposition_train.jsonl": 0.04,
+                   "long_train.jsonl": 0.04, "beginner_train.jsonl": 0.04, "v5_train.jsonl": 0.02,
+                   "business2_train.jsonl": 0.02, "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02,
+                   "clarify_train.jsonl": 0.01, "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01,
+                   "feedback_train.jsonl": 0.01}
+REFINE2D_REPLAY = 0.16
 
 
 def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
@@ -739,6 +750,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2B_SHARES, REFINE2B_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe in ("2c", "2c2"):
         views = plan_topup(stats, b, REFINE2C_SHARES, REFINE2C_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "2d":
+        views = plan_topup(stats, b, REFINE2D_SHARES, REFINE2D_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

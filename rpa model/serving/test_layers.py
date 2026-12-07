@@ -639,7 +639,12 @@ def test_context_version_follows_the_model():
     (d / "render_report.json").write_text(json.dumps({"settings": {"context_version": F.CONTEXT_V2}}))
     new = router(Scripted(lambda req, p, a: ""), examples=ex)
     assert new.context_version() == F.CONTEXT_V2
-    p2 = new.prompt(CSV_REQ)
+    graph = os.environ.get("OOA_GRAPH")
+    os.environ["OOA_GRAPH"] = "0"           # the graph layer adds serving-only neighbours; compare the training builder
+    try:
+        p2 = new.prompt(CSV_REQ)
+    finally:
+        os.environ.pop("OOA_GRAPH") if graph is None else os.environ.__setitem__("OOA_GRAPH", graph)
     ids = [l[2:].split(":")[0] for l in p2.split("\n") if l.startswith("- ")]
     assert ids == sorted(ids) and "ooa.csv/read" in ids and p1 != p2, p2
     acts, keep = F.context_actions(CSV_REQ, (), new.cat, new.index, new.policy.context_k,

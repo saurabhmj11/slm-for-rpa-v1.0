@@ -257,9 +257,9 @@ def test_topup_starts_from_the_newest_model():
 def test_eval_sample_is_spread_and_interleaved():
     rows = E.sample_rows(HERE.parent.parent / "eval", 3)
     labels = [r[1] for r in rows]
-    assert labels[:4] == ["set 1", "set 2", "set 3", "beginner"] and len(rows) == 12
+    assert labels[:5] == ["set 1", "set 2", "set 3", "beginner", "composed"] and len(rows) == 15
     assert rows == E.sample_rows(HERE.parent.parent / "eval", 3)          # the same requests for both models
-    assert len(E.sample_rows(HERE.parent.parent / "eval", 0)) == 20 + 15 + 24 + 80
+    assert len(E.sample_rows(HERE.parent.parent / "eval", 0)) == 20 + 15 + 24 + 80 + 150
     assert {r[0] for r in rows if r[1] == "beginner"} == {"beginner:0", "beginner:26", "beginner:53"}
 
 
@@ -1573,3 +1573,16 @@ def test_refine2c2_is_a_shorter_2c_with_the_same_mix():
     v = T.plan_topup(s, b, T.REFINE2C_SHARES, T.REFINE2C_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
     tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
     assert 0.5 < tok["dataflow_big_train.jsonl"] / sum(tok.values()) < 0.6
+
+
+def test_refine2d_gives_the_composed_processes_the_largest_share():
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160),
+                              "dataflow_big_train.jsonl": (149400, 1960), "compose_train.jsonl": (60000, 2600)})
+    s.pop("dataflow_train.jsonl")
+    r = P.RECIPES["2d"]
+    assert abs(sum(T.REFINE2D_SHARES.values()) + T.REFINE2D_REPLAY - 1.0) < 1e-9
+    assert r["steps"] % r["chunks"] == 0 and r["keep_best"]
+    b = T.budget(r["steps"], P.TOKENS_PER_STEP)
+    v = T.plan_topup(s, b, T.REFINE2D_SHARES, T.REFINE2D_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
+    tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
+    assert max(tok, key=tok.get) == "compose_train.jsonl" and max(v.values()) <= 2.0 + 1e-9

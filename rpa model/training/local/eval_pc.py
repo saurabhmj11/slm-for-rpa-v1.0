@@ -45,7 +45,24 @@ sys.path.insert(0, str(HERE))
 sys.path.append(str(HERE.parent.parent / "assistant"))
 from model_backend import tokenizer_problem                    # noqa: E402  (a model and the tokenizer it needs)
 SETS = [("plain_requests.jsonl", "set 1"), ("plain_requests_2.jsonl", "set 2"),
-        ("plain_requests_3.jsonl", "set 3"), ("beginner_requests.jsonl", "beginner")]
+        ("plain_requests_3.jsonl", "set 3"), ("beginner_requests.jsonl", "beginner"),
+        ("compose_requests.jsonl", "composed")]     # long processes from family pairs never composed in training
+
+
+def recall_in_order(need, got):
+    """Share of the needed actions the flow has in order (longest common subsequence / needed; a list entry accepts
+    any one of its ids): partial credit next to the all-or-nothing "right"."""
+    need = [n for n in need if isinstance(n, (str, list))]
+    if not need:
+        return 1.0
+    prev = [0] * (len(got) + 1)
+    for a in need:
+        cur = [0]
+        for j, g in enumerate(got):
+            hit = (g in a) if isinstance(a, list) else (a == g)
+            cur.append(prev[j] + 1 if hit else max(prev[j + 1], cur[j]))
+        prev = cur
+    return prev[-1] / len(need)
 
 
 def weights_problem(d8, step):
@@ -140,9 +157,10 @@ def score_main(a):
             got = actions(res["flow"]) if res.get("verified") else []
             right, outcome = bool(res.get("verified")) and B.in_order(row["must"], got), ""
         got = actions(res["flow"]) if res.get("verified") else []
+        rec = round(recall_in_order(row.get("must") or [], got), 3) if row.get("must") else None
         out[rid] = {"set": label, "right": right, "verified": bool(res.get("verified")), "outcome": outcome,
                     "seconds": round(time.time() - t0, 1), "actions": got,
-                    "calls": len(res.get("attempts") or []), "mode": res.get("mode"),
+                    "calls": len(res.get("attempts") or []), "mode": res.get("mode"), "recall": rec,
                     "question": (res.get("question") or "")[:120]}
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
@@ -170,16 +188,20 @@ def run_scoring(rpa, name, model_root, catalog, examples, fmt, rows, minutes, re
 
 
 def summarize(res, ids):
-    by = {}
+    by, rc = {}, {}
     for i in ids:
         r = res[i]
         s = by.setdefault(r["set"], [0, 0, 0])
         s[0] += r["right"]
         s[1] += r["verified"]
         s[2] += 1
+        if r.get("recall") is not None:
+            rc.setdefault(r["set"], []).append(r["recall"])
     right = sum(v[0] for v in by.values())
     ver = sum(v[1] for v in by.values())
-    text = " | ".join(f"{k}: {v[0]}/{v[2]} right ({v[1]} verified)" for k, v in by.items())
+    text = " | ".join(f"{k}: {v[0]}/{v[2]} right ({v[1]} verified"
+                      + (f", {100 * sum(rc[k]) / len(rc[k]):.0f}% of needed actions" if rc.get(k) else "") + ")"
+                      for k, v in by.items())
     return right, ver, text
 
 

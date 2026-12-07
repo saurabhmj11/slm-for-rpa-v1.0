@@ -100,7 +100,10 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            "2c": {"steps": 9000, "chunks": 18, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128},
            # 2c2: the 2c data made again with app swaps (Outlook / Gmail / Teams / Slack / Google Sheets), 12 chunks of
            # 500 steps: 2b's validation kept falling while its score stayed flat, so a shorter run costs little
-           "2c2": {"steps": 6000, "chunks": 12, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128}}
+           "2c2": {"steps": 6000, "chunks": 12, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128},
+           # 2d: composed long processes (make_compose_data.py) from the installed model; validation adds held-out
+           # composed processes, so the best chunk is the one that composes best
+           "2d": {"steps": 4000, "chunks": 8, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:

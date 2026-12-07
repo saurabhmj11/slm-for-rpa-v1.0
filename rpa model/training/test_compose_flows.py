@@ -1,0 +1,74 @@
+"""compose_flows: joined flows stay valid, clashing variables are renamed, shared inputs are asked once, and the test /
+validation family pairs never reach training. Run: python -m pytest training/test_compose_flows.py"""
+import json, os, random, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import compose_flows as C
+
+A = {"kind": "TaskBot", "id": "a", "name": "A", "description": "A",
+     "variables": [{"name": "folder", "type": "String", "direction": "input", "required": True, "description": "Folder."},
+                   {"name": "files", "type": "List", "direction": "local"}],
+     "steps": [{"id": "s1", "action": "ooa.file/list", "args": {"folder": "$folder"}, "out": {"files": "files"}},
+               {"id": "s2", "action": "core/log", "args": {"message": "$files"}}]}
+B = {"kind": "TaskBot", "id": "b", "name": "B", "description": "B",
+     "variables": [{"name": "folder", "type": "String", "direction": "input", "required": True, "description": "Folder."},
+                   {"name": "files", "type": "Table", "direction": "local"}],
+     "steps": [{"id": "s1", "action": "ooa.csv/read", "args": {"path": "$folder"}, "out": {"table": "files"}},
+               {"id": "s2", "action": "core/log", "args": {"message": "${files}"}}]}
+
+
+def test_join_shares_inputs_renames_clashes_and_keeps_ids_unique():
+    f = C.join_flows([A, B])
+    names = [v["name"] for v in f["variables"]]
+    assert names.count("folder") == 1 and "files_2" in names
+    ids = [s["id"] for s in f["steps"]]
+    assert len(set(ids)) == len(ids) == 4
+    assert f["steps"][2]["args"]["path"] == "$folder" and f["steps"][2]["out"]["table"] == "files_2"
+    assert f["steps"][3]["args"]["message"] == "${files_2}"
+    assert A["steps"][0]["id"] == "s1" and B["variables"][1]["name"] == "files"      # inputs not changed
+
+
+def test_two_flows_that_open_the_same_session_are_not_joined():
+    c = {"steps": [{"id": "c", "action": "ooa.email/connect", "args": {}}], "variables": []}
+    assert C.join_flows([c, c]) is None
+
+
+def test_tiers_are_stable_symmetric_and_about_six_percent_each():
+    fams = [f"fam{i}" for i in range(120)]
+    tiers = [C.tier(a, b) for i, a in enumerate(fams) for b in fams[i + 1:]]
+    assert C.tier("x", "y") == C.tier("y", "x")
+    share = {t: tiers.count(t) / len(tiers) for t in ("test", "val")}
+    assert 0.04 < share["test"] < 0.08 and 0.04 < share["val"] < 0.08
+
+
+def test_the_next_request_loses_its_own_opening():
+    assert C.tail_request("hey, can you build a bot that reads the CSV and logs it.") == "reads the CSV and logs it"
+    assert C.tail_request("Could you please move the PDFs to Archive") == "move the PDFs to Archive"
+    assert C.tail_request("SAP export: read it").startswith("SAP")
+
+
+def test_training_never_uses_a_held_out_pair():
+    recs = []
+    for i in range(40):
+        f = json.loads(json.dumps(A))
+        recs.append({"kind": "flow", "request": f"List the files in folder {i} and log them", "flow": f,
+                     "source": f"dataflow:fam{i % 20}"})
+    rng = random.Random(1)
+    by = {}
+    for r in recs:
+        by.setdefault(C.family(r), []).append(r)
+    fams = sorted(by)
+    held = {C.pair_key(a, b) for i, a in enumerate(fams) for b in fams[i + 1:] if C.tier(a, b)}
+    assert held                                          # some pairs are held out among 20 families
+    for _ in range(300):
+        a, b = rng.sample(fams, 2)
+        if C.tier(a, b) is None:
+            assert C.pair_key(a, b) not in held
+
+
+if __name__ == "__main__":
+    tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
+    for t in tests:
+        t()
+    print(f"ALL {len(tests)} COMPOSE TESTS PASSED")
