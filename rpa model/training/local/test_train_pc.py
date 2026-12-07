@@ -1561,3 +1561,15 @@ def test_refine2c_plan_on_the_big_file():
     tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
     assert abs(sum(tok.values()) - b) / b < 0.02 and max(v.values()) <= 2.0 + 1e-9
     assert 0.5 < tok["dataflow_big_train.jsonl"] / sum(tok.values()) < 0.6
+
+
+def test_refine2c2_is_a_shorter_2c_with_the_same_mix():
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160),
+                              "dataflow_big_train.jsonl": (149400, 1960)})
+    s.pop("dataflow_train.jsonl")
+    r = P.RECIPES["2c2"]
+    assert r["steps"] < P.RECIPES["2c"]["steps"] and r["steps"] % r["chunks"] == 0 and r["keep_best"]
+    b = T.budget(r["steps"], P.TOKENS_PER_STEP)
+    v = T.plan_topup(s, b, T.REFINE2C_SHARES, T.REFINE2C_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
+    tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
+    assert 0.5 < tok["dataflow_big_train.jsonl"] / sum(tok.values()) < 0.6

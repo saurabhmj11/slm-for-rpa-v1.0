@@ -737,7 +737,7 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         b -= int(smoltalk_rows * smoltalk_tokens)
     if mode == "refine" and recipe == "2b":
         views = plan_topup(stats, b, REFINE2B_SHARES, REFINE2B_REPLAY, max_views=REFINE2B_MAX_VIEWS)
-    elif mode == "refine" and recipe == "2c":
+    elif mode == "refine" and recipe in ("2c", "2c2"):
         views = plan_topup(stats, b, REFINE2C_SHARES, REFINE2C_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)

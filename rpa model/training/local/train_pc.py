@@ -97,7 +97,10 @@ START_FROM = ("auto", "drive", "pc")     # notebook cell 1 REFINE_FROM (topup / 
 RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "keep_best": True, "eval_rows": 128},
            # 2c: the same, longer, on the 1.5 lakh data-flow rows (make_big_dataflow.py): 18 chunks of 500 steps, the
            # first at half the lr
-           "2c": {"steps": 9000, "chunks": 18, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128}}
+           "2c": {"steps": 9000, "chunks": 18, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128},
+           # 2c2: the 2c data made again with app swaps (Outlook / Gmail / Teams / Slack / Google Sheets), 12 chunks of
+           # 500 steps: 2b's validation kept falling while its score stayed flat, so a shorter run costs little
+           "2c2": {"steps": 6000, "chunks": 12, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
