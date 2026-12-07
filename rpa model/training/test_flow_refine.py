@@ -76,3 +76,10 @@ def test_loop_inside_a_loop_over_the_same_list_is_collapsed():
          "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "g"}, "children": [inner]}]}
     FR.refine(f, CAT)
     assert acts(f["steps"]) == ["core/loop", "core/log"]
+
+
+if __name__ == "__main__":                  # runs without pytest too: python training/test_flow_refine.py
+    tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
+    for t in tests:
+        t()
+    print(f"ALL {len(tests)} REFINER TESTS PASSED")

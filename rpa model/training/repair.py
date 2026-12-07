@@ -4,7 +4,7 @@ never removes steps (except what flow_refine removes: empty loops and ifs, loops
 steps it may add are session steps the flow cannot run without (session_fix): the missing
 open step before Excel / Word / browser steps that work on an open session, and the missing save step after Excel / Word
 changes (nothing is saved automatically). Returns (flow, notes)."""
-import copy, difflib, re
+import copy, difflib, os, re
 
 import flow_refine
 
@@ -74,7 +74,8 @@ def repair(flow, cat):
     _fix_ids(flow, notes)
     _fix_variable_names(flow, notes)
     session_fix(flow, cat, notes)
-    flow_refine.refine(flow, cat, notes)     # missing connect / to_records steps, loops that do nothing
+    if os.environ.get("OOA_REFINE", "1") != "0":   # OOA_REFINE=0: off (to score the assistant without it)
+        flow_refine.refine(flow, cat, notes)     # missing connect / to_records steps, loops that do nothing
     _declare_used_inputs(flow, notes, walk)
     return flow, notes
 
