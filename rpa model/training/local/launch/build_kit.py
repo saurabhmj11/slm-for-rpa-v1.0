@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 RPA = HERE.parent.parent.parent
 CODE = [("serving", "*.py"), ("assistant", "*.py"),
         ("assistant/static", "*"), ("training", "*.py"), ("training/dataflow_families", "*.py"),
-        ("training/local", "*.py"), ("eval", "*.py")]
+        ("training/local", "*.py"), ("training/pretrain", "*.py"), ("eval", "*.py")]
 FILES = ["data/action_graph.json"]
 SKIP = ("__pycache__",)
 
