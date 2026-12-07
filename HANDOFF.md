@@ -63,8 +63,19 @@ session_train 5.4, clarify 2.2, decomposition 2.4). About 2.5 s/step, 1 h 44 min
 - Eval on the same 84 requests: installed v7 48/84 right, 76 verified (set 1 16/20, set 2 13/15, set 3 2/24,
   beginner 17/25); round-2 model 41/84 right, 62 verified (17/20, 12/15, 0/24, 12/25). Many fast FAILs (0.2-1.3 s)
   on short set-1/2 and beginner requests. Not installed; kept in `local_run\refine\chunks\chunk_009`.
-- Next refine, if any: lr 0.05-0.1, about 500 steps, cap views per row at about 2, keep the best-validation chunk;
-  look at the round-2 `*.rows.json` to see what the fast FAILs output.
+- The fast-FAIL cause is not confirmed: the owner could not find `local_run\eval\new.json` (the per-request answers).
+  Over-asking is a weak suspect: in `dataflow_train.jsonl`, 1,053 delete-type requests are answered with a flow and
+  147 with a question.
+
+## Round 2b (7 Dec): kit sent, waiting for the laptop run
+
+`train_pc.py --mode refine --recipe 2b --start-from pc` (run folder `local_run\refine2b`; round 2's run untouched):
+800 steps in 8 chunks of 100, lr 0.08 with the first two chunks at 1/3 and 2/3, validation on 128 rows (was 8)
+before and after every chunk, including ~200 held-out data-flow rows (`prep_round2b.py` -> `val_dataflow.jsonl`,
+read only when `OOA_VAL_EXTRA=1`). The lowest-validation chunk is copied to `best` and is the result; if none beats
+the start, exit 3 and no result. Mixture `sft_setup.REFINE2B_SHARES`: 30% replay, every file at most 2 views.
+Laptop script `RUN_ROUND2B.ps1` (kit `round2b_laptop.zip`, built from this branch plus the rendered
+`dataflow_train.jsonl`) packs `round2b_results.zip` with the logs, scores and `eval\new.json`. Next: read that zip.
 
 ## Waiting on the owner
 

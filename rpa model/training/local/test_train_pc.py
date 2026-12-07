@@ -1533,9 +1533,19 @@ def test_recipe_2b_gives_no_result_when_nothing_beats_the_start(monkeypatch, cap
         rc, cmds, _ = _run_2b(monkeypatch, rpa, data, [0.081, 0.085, 0.09, 0.095, 0.1, 0.1, 0.1, 0.1], start=0.08)
         assert rc == 3 and "NO RESULT" in capsys.readouterr().out
         st = json.loads((rpa / "local_run/refine2b/state.json").read_text(encoding="utf-8"))
-        assert st["result"] is None
+        assert st["result"] is None and st["no_result"] and st["finished"]
+        assert not (rpa / "local_run/refine2b/best").exists()
 
 
 def test_recipe_is_refine_only(capsys):
     with pytest.raises(SystemExit):
         P.main(["--rpa", "/nonexistent", "--mode", "full", "--data", "/nonexistent", "--recipe", "2b"])
+
+
+def test_eval_tokens_unchanged_for_runs_without_a_recipe():
+    span = (0.8, 1.0, 1.0)
+    for dbs in (1, 2, 4):
+        c = P.chunk_command("py", 4096, dbs, 32768, 100, span, 0, False, {}, 100)
+        assert f"--eval-tokens={4096 * dbs * 8}" in c
+        c = P.chunk_command("py", 4096, dbs, 32768, 100, span, 0, False, {}, 100, eval_rows=128)
+        assert "--eval-tokens=524288" in c

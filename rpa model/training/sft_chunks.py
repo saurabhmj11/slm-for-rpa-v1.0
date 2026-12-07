@@ -162,16 +162,17 @@ def lr_flags(lrs):
 
 
 def chunk_command(python, seq, device_batch, tokens_per_step, steps_k, span, from_step, load_optimizer, base_lrs,
-                  eval_every, device_type=None, model_tag="d8", exact=False, eval_rows=8):
+                  eval_every, device_type=None, model_tag="d8", exact=False, eval_rows=None):
     """The chat_sft_ooa command of one chunk (the PC and Colab run the same one). exact (a new run's "steps_exact"
     fix): steps_k x accum + 1 micro-batches, so nanochat (which counts the prefetched micro-batch) trains exactly
-    steps_k steps also with one micro-batch per step (it stopped one step short there). eval_rows: about how many
-    window-long rows the validation bpb reads (8 before: about 32k tokens on a laptop, too few to compare chunks)."""
+    steps_k steps also with one micro-batch per step (it stopped one step short there). eval_rows: how many
+    window-long rows the validation bpb reads (None: 8 passes of device_batch rows, as every run before round 2b;
+    on a laptop that is 8 rows, about 32k tokens, too few to compare chunks)."""
     lr0, wd, final = span
     accum = tokens_per_step // (seq * device_batch)
     cmd = [python, "-m", "scripts.chat_sft_ooa", f"--max-seq-len={seq}", f"--device-batch-size={device_batch}",
            f"--total-batch-size={tokens_per_step}", f"--num-iterations={steps_k * accum + (1 if exact else 0)}",
-           f"--eval-every={eval_every}", f"--eval-tokens={seq * device_batch * max(1, eval_rows // max(1, device_batch))}", "--chatcore-every=-1",
+           f"--eval-every={eval_every}", f"--eval-tokens={seq * (device_batch * 8 if eval_rows is None else max(eval_rows, device_batch))}", "--chatcore-every=-1",
            "--run=dummy", f"--init-lr-frac={lr0:.6f}", f"--warmdown-ratio={wd:.6f}", f"--final-lr-frac={final:.6f}",
            f"--model-tag={model_tag}", f"--model-step={from_step}", f"--load-optimizer={int(load_optimizer)}"] \
         + lr_flags(base_lrs)

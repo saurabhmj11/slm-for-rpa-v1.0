@@ -433,7 +433,7 @@ def main(argv=None):
     a.lr = a.lr if a.lr is not None else rcp.get("lr")
     a.warmup_chunks = a.warmup_chunks if a.warmup_chunks is not None else rcp.get("warmup_chunks", 0)
     a.keep_best = a.keep_best or rcp.get("keep_best", False)
-    eval_rows = rcp.get("eval_rows", 8)
+    eval_rows = rcp.get("eval_rows", 128)
     a.steps = a.steps or (FULL_STEPS if full else REFINE_STEPS if refine else TOPUP_STEPS)
     tps = a.tokens_per_step
     if colab:                                   # the Colab run's own plan; nothing of it is chosen here
@@ -742,7 +742,7 @@ def main(argv=None):
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
                             load_opt, state["base_lrs"], steps_k if keep_best else (100 if gpu else -1),
                             None if gpu else "cpu", exact="steps_exact" in fixes,
-                            eval_rows=eval_rows if keep_best else 8)
+                            eval_rows=eval_rows if keep_best else None)
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, a.steps, bounds[k], prio, watch)
@@ -807,7 +807,10 @@ def main(argv=None):
             raise SystemExit("no chunk had a validation bpb (see the 'Validation bpb' lines in " + str(log) + ")")
         if sv is not None and best["val"] >= sv:
             state["result"] = None
+            state["no_result"] = True
+            state["finished"] = time.strftime("%Y%m%d_%H%M%S")      # the next run starts fresh
             write_state(state_f, state)
+            shutil.rmtree(run_dir / "best", ignore_errors=True)      # worse than the start: never offered
             print(f"\nNO RESULT: no chunk beat the model it started from (best chunk {best['chunk'] + 1}: validation "
                   f"bpb {best['val']} vs {sv} at the start). The installed model stays; nothing to test.")
             return 3
