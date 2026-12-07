@@ -75,7 +75,9 @@ before and after every chunk, including ~200 held-out data-flow rows (`prep_roun
 read only when `OOA_VAL_EXTRA=1`). The lowest-validation chunk is copied to `best` and is the result; if none beats
 the start, exit 3 and no result. Mixture `sft_setup.REFINE2B_SHARES`: 30% replay, every file at most 2 views.
 Laptop script `RUN_ROUND2B.ps1` (kit `round2b_laptop.zip`, built from this branch plus the rendered
-`dataflow_train.jsonl`) packs `round2b_results.zip` with the logs, scores and `eval\new.json`. Next: read that zip.
+`dataflow_train.jsonl`; a copy is in `rpa model/training/local/round2b/`) scores the 2b model with the same
+examples file as the installed v7 (`sft\examples.jsonl`; round 2's bigger one is kept as `examples.dataflow.jsonl`
+for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `eval\new.json`. Next: read that zip.
 
 ## Waiting on the owner
 

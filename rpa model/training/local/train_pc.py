@@ -815,6 +815,8 @@ def main(argv=None):
                   f"bpb {best['val']} vs {sv} at the start). The installed model stays; nothing to test.")
             return 3
         last = Path(best["dir"])
+        if state.get("start_step") is not None:         # installed as the step it really is (start + its chunks)
+            state["install_step"] = int(state["start_step"]) + bounds[best["chunk"] + 1]
         print(f"\nbest chunk: {best['chunk'] + 1} of {a.chunks} (validation bpb {best['val']}; start {sv})")
     fstep = newest(last)
     if fstep is None:

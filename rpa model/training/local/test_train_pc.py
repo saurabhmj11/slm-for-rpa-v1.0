@@ -1522,7 +1522,7 @@ def test_recipe_2b_keeps_the_best_chunk(monkeypatch, capsys):
         assert st["best"]["chunk"] == 3 and st["best"]["val"] == 0.070 and st["start_val"] == 0.08
         assert st["result"] == str(rpa / "local_run/refine2b/best") and (rpa / "local_run/refine2b/best").is_dir()
         assert P.newest(rpa / "local_run/refine2b/best") == 12000 + 300 + 100
-        assert "best chunk: 4 of 8" in out
+        assert "best chunk: 4 of 8" in out and st["install_step"] == st["start_step"] + 400
         assert json.loads((rpa / "local_run/refine/state.json").read_text(encoding="utf-8"))["done"] == 10
 
 
