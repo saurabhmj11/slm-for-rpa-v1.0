@@ -7,6 +7,12 @@ Writes:
   OUT_DIR/examples_dataflow.jsonl     the new requests' example-index rows, to append to sft_render/examples.jsonl
 
 Usage: python render_dataflow.py NEUTRAL.jsonl SFT_RENDER_DIR OUT_DIR [--extra-index R/sft/examples.jsonl]
+       [--base-examples FILE] [--index-records RECORDS.jsonl]
+  --base-examples: the example index to start from (default SFT_RENDER_DIR/examples.jsonl)
+  --index-records: the requests that join the index are these records' (default: every record rendered); with it,
+                   examples_dataflow.jsonl holds these records' index rows. Round 2c renders shards of 150,000 records
+                   in parallel, each with the same index (the served examples file), so the "Similar:" lines a row is
+                   trained with are the ones the assistant will show.
 """
 import argparse
 import json
@@ -29,6 +35,8 @@ def main(argv=None):
     ap.add_argument("out_dir")
     ap.add_argument("--extra-index", nargs="*", default=[])
     ap.add_argument("--name", default="dataflow_train.jsonl")
+    ap.add_argument("--base-examples", default="")
+    ap.add_argument("--index-records", default="")
     a = ap.parse_args(argv)
     t0 = time.time()
     src = Path(a.sft_render)
@@ -37,11 +45,13 @@ def main(argv=None):
     cat = {e["id"]: e for e in entries}
     index = retrieval.ActionIndex(entries)
     recs = [json.loads(l) for l in open(a.records, encoding="utf-8") if l.strip()]
-    fixes = sum(1 for r in recs if RP.session_fix(r["flow"], cat))
-    base = [json.loads(l) for l in open(src / "examples.jsonl", encoding="utf-8") if l.strip()]
+    fixes = sum(1 for r in recs if r.get("flow") is not None and RP.session_fix(r["flow"], cat))   # clarify: no flow
+    base = [json.loads(l) for l in open(a.base_examples or src / "examples.jsonl", encoding="utf-8") if l.strip()]
     for p in a.extra_index:
         base += [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
-    new_index = F.ExampleIndex.from_flows([(r["request"], r["flow"]) for r in recs])
+    idx_recs = ([json.loads(l) for l in open(a.index_records, encoding="utf-8") if l.strip()] if a.index_records
+                else recs)
+    new_index = F.ExampleIndex.from_flows([(r["request"], r["flow"]) for r in idx_recs if r.get("flow") is not None])
     ex_index = F.ExampleIndex(base + new_index.rows)
     print(f"{len(recs)} records ({fixes} given a missing open/save), example index {len(ex_index)} rows "
           f"({len(new_index)} new) in {time.time() - t0:.0f}s")
@@ -58,7 +68,7 @@ def main(argv=None):
                 c["unusable"] += 1
                 continue
             rows = [(row, "flow")]
-            if not F.row_fits(row, mc, mt):
+            if not F.row_fits(row, mc, mt) and rec.get("flow") is not None:
                 rows = []
                 for req, part, carried in F.split_flow(rec["flow"], cat):
                     prow = F.render_chat({"kind": "flow", "request": req, "flow": part, "variables": carried},

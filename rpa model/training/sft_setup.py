@@ -687,6 +687,15 @@ REFINE2B_SHARES = {"dataflow_train.jsonl": 0.20, "decomposition_train.jsonl": 0.
                    "targeted_train.jsonl": 0.02, "fix_train.jsonl": 0.02, "feedback_train.jsonl": 0.02}
 REFINE2B_REPLAY = 0.30
 REFINE2B_MAX_VIEWS = 2.0
+# Round 2c (train_pc.py --recipe 2c): 1.5 lakh new data-flow rows (make_big_dataflow.py -> dataflow_big_train.jsonl)
+# and a 150,000-row examples file. Same gentle lr as 2b, longer (9,000 steps): the big file takes 55%, the weak areas
+# (long processes, beginner wording) a little, 21% replays everything else so v7's skills stay. Round 2's
+# dataflow_train.jsonl is moved aside by make_big_dataflow.py (the big file comes from the same generator).
+REFINE2C_SHARES = {"dataflow_big_train.jsonl": 0.55, "decomposition_train.jsonl": 0.04, "long_train.jsonl": 0.04,
+                   "beginner_train.jsonl": 0.04, "v5_train.jsonl": 0.02, "business2_train.jsonl": 0.02,
+                   "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01,
+                   "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
+REFINE2C_REPLAY = 0.21
 
 
 def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
@@ -728,6 +737,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         b -= int(smoltalk_rows * smoltalk_tokens)
     if mode == "refine" and recipe == "2b":
         views = plan_topup(stats, b, REFINE2B_SHARES, REFINE2B_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "2c":
+        views = plan_topup(stats, b, REFINE2C_SHARES, REFINE2C_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

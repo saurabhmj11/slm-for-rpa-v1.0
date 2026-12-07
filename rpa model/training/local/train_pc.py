@@ -94,7 +94,10 @@ START_FROM = ("auto", "drive", "pc")     # notebook cell 1 REFINE_FROM (topup / 
 # rows) at the end of every chunk, and the chunk with the lowest validation is kept as the result. A run whose best
 # chunk is not better than the model it started from gives no result (nothing to test). Its own run folder
 # (local_run/refine2b), so the round-2 run is never touched.
-RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "keep_best": True, "eval_rows": 128}}
+RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "keep_best": True, "eval_rows": 128},
+           # 2c: the same, longer, on the 1.5 lakh data-flow rows (make_big_dataflow.py): 18 chunks of 500 steps, the
+           # first at half the lr
+           "2c": {"steps": 9000, "chunks": 18, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
@@ -408,8 +411,9 @@ def main(argv=None):
                     help="full or refine on a CPU (days to weeks; only for testing)")
     ap.add_argument("--measure", type=int, default=0, help="train this many steps, print seconds per step, keep nothing")
     ap.add_argument("--recipe", choices=sorted(RECIPES), default=None,
-                    help="refine only: 2b = the round-2b settings (800 steps, lr 0.08 with a warm-up, at most 2 views "
-                         "per row, the best-validation chunk kept); its own run folder local_run/refine2b")
+                    help="refine only: 2b = 800 steps at lr 0.08 with a warm-up, at most 2 views per row, the best-validation "
+                         "chunk kept; 2c = the same for 9,000 steps on the 1.5 lakh data-flow rows (make_big_dataflow.py). "
+                         "Run folder local_run/refine<recipe>")
     ap.add_argument("--keep-best", action="store_true", help="keep the chunk with the lowest validation bpb as the result")
     ap.add_argument("--warmup-chunks", type=int, default=None, help="chunks with a rising lr at the start (default 0)")
     ap.add_argument("--restart", action="store_true")
