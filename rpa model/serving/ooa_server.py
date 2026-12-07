@@ -38,6 +38,7 @@ import repair as RP
 import safety
 import step_builder as SB
 import companion_hints as CH
+import action_graph as AG
 
 
 @dataclass
@@ -337,6 +338,10 @@ class Router:
         for e in entries:
             self.cat[e["id"]] = e
         self.index = retrieval.ActionIndex(entries)
+        # the action graph (training/action_graph.py): next to the catalog, else the repo's data/action_graph.json
+        self.graph = next((AG.load(g) for g in (Path(catalog).parent / "action_graph.json",
+                                                 Path(__file__).resolve().parent.parent / "data" / "action_graph.json")
+                           if Path(g).exists()), None)
         rules = Path(platform) / "docs/llms.txt"
         self.rules = rules.read_text(encoding="utf-8") if rules.exists() else "Write an OOA Flow v1 JSON document."
         self.policy, self.local, self.cloud = policy, local, cloud
@@ -377,6 +382,9 @@ class Router:
         have = {e["id"] for e in actions}
         if os.environ.get("OOA_HINTS", "1") != "0":     # glue steps people do not say (training/companion_hints.py)
             required = list(required) + CH.hints(request, list(have) + list(required), self.cat)
+        if self.graph and os.environ.get("OOA_GRAPH", "1") != "0":   # strong neighbours in correct flows (action_graph)
+            order = list(dict.fromkeys(list(required) + [e["id"] for e in actions]))
+            required = list(required) + AG.hints(order, self.graph, self.cat)
         actions = [self.cat[a] for a in required if a in self.cat and a not in have] + actions
         return F.build_user(request, actions, examples, variables, previous, problems,
                             required=list(dict.fromkeys(list(required) + keep)), context_limit=self.context_limit(),
