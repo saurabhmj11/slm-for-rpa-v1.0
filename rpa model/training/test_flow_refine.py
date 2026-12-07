@@ -49,13 +49,34 @@ def test_connect_already_there_is_not_added_twice():
     assert FR.refine(f, CAT) == []
 
 
-def test_loop_that_never_uses_its_item_is_unwrapped_and_empty_if_removed():
+def test_loop_that_never_uses_its_item_is_kept_and_empty_if_removed():
+    # removing the loop would drop a loop the request asked for (the plan check then rejects the flow)
     f = {"variables": [{"name": "files", "type": "List", "direction": "input"}],
          "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
                     "children": [{"id": "s2", "action": "ooa.email/send", "args": {"to": "a@b.c", "subject": "done"}}]},
                    {"id": "s3", "action": "core/if", "args": {"condition": "true"}, "children": []}]}
     FR.refine(f, CAT)
-    assert acts(f["steps"]) == ["ooa.email/send"]
+    assert acts(f["steps"]) == ["core/loop", "ooa.email/send"]
+
+
+def test_the_only_input_used_inside_the_loop_becomes_the_item():
+    f = {"variables": [{"name": "files", "type": "List", "direction": "input"},
+                       {"name": "source_path", "type": "String", "direction": "input"},
+                       {"name": "archive", "type": "String", "direction": "input"}],
+         "steps": [{"id": "s0", "action": "core/log", "args": {"message": "$archive"}},
+                   {"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
+                    "children": [{"id": "s2", "action": "ooa.file/move", "args": {"source": "$source_path", "target": "$archive"}}]}]}
+    FR.refine(f, CAT)
+    assert f["steps"][1]["children"][0]["args"] == {"source": "$f", "target": "$archive"}
+
+
+def test_no_connect_is_added_to_a_part_or_when_one_is_already_in_the_flow():
+    part = {"variables": [], "steps": [{"id": "s1", "action": "ooa.email/mark", "args": {}}]}
+    assert FR.refine(part, CAT, connects=False) == []
+    later = {"variables": [], "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "times", "count": 2},
+                                         "children": [{"id": "s2", "action": "ooa.email/mark", "args": {}}]},
+                                        {"id": "s3", "action": "ooa.email/connect", "args": {"imap_host": "h", "user": "u"}}]}
+    assert FR.refine(later, CAT) == []
 
 
 def test_loop_using_a_lookalike_input_uses_the_item_instead():

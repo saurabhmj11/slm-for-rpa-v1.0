@@ -631,7 +631,7 @@ def app_swaps(router, flow, named, hints, known, text):
                 s["out"] = {k: v for k, v in s["out"].items() if k in outs}
             changed = True
     if changed:
-        swapped, _why = router.verify(F.compact(compact), known, None, text)
+        swapped, _why = router.verify(F.compact(compact), known, None, text, part=True)
         if swapped is not None:
             out.append(swapped)
     return out
@@ -1067,7 +1067,7 @@ class _StepRun:
             ans = F.parse_answer(raw)
             if ans["kind"] != "flow":
                 continue
-            flow, why = r.verify(ans["flow_text"], known, ans["plan"], text, ans.get("facts"))
+            flow, why = r.verify(ans["flow_text"], known, ans["plan"], text, ans.get("facts"), part=True)
             if flow is None:
                 fail.setdefault(i, (ans, why))
                 continue

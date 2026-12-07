@@ -40,8 +40,9 @@ def walk(nodes):
                 yield from walk(b)
 
 
-def repair(flow, cat):
-    """cat: dict action_id -> catalog entry."""
+def repair(flow, cat, part=False):
+    """cat: dict action_id -> catalog entry. part: the flow is one part of a flow built in parts (no connect steps
+    are added to it: the merged flow gets them)."""
     flow = copy.deepcopy(flow)
     notes, ids = [], list(cat)
     for s in walk(flow.get("steps")):
@@ -75,7 +76,7 @@ def repair(flow, cat):
     _fix_variable_names(flow, notes)
     session_fix(flow, cat, notes)
     if os.environ.get("OOA_REFINE", "1") != "0":   # OOA_REFINE=0: off (to score the assistant without it)
-        flow_refine.refine(flow, cat, notes)     # missing connect / to_records steps, loops that do nothing
+        flow_refine.refine(flow, cat, notes, connects=not part)     # missing connect / to_records steps, loops that do nothing
     _declare_used_inputs(flow, notes, walk)
     return flow, notes
 

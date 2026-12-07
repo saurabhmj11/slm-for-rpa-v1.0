@@ -480,7 +480,7 @@ class Router:
         return bool(self.trained_rewrite)
 
     # -- one answer: parse -> repair -> verify -------------------------------------------------------
-    def verify(self, text, existing=None, plan=None, request=None, facts=None):
+    def verify(self, text, existing=None, plan=None, request=None, facts=None, part=False):
         """Flow text -> (flow dict, repair notes) when it passes, else (None, problems). plan: the answer's plan
         lines; an action the plan names that no step uses is a problem too. A compact flow (a model trained on
         compact answers: no variables list, steps without ids) is first rebuilt into a full one (ooa_format.expand_flow:
@@ -505,7 +505,7 @@ class Router:
         extra = [v for v in (existing or []) if isinstance(v, dict) and v.get("name") not in names]
         if extra:
             flow = {**flow, "variables": list(flow.get("variables", [])) + extra}   # variables already in the user's open agent
-        flow, notes = RP.repair(flow, self.cat)
+        flow, notes = RP.repair(flow, self.cat, part=part)     # part: one part of a flow built in parts
         problems = R.problems(json.dumps(flow, separators=(",", ":"), ensure_ascii=False))
         problems += [f"The plan names {a} but no step of the flow uses it." for a in F.plan_coverage(plan, flow, self.cat)]
         problems += [f"The facts say {k} = {v} but no step of the flow uses it." for k, v in F.fact_coverage(facts, flow)]
@@ -724,7 +724,7 @@ class Router:
                     return None, [f"local model error: {ex}"]
                 ans = F.parse_answer(raw)
                 text = ans["flow_text"] if ans["kind"] == "flow" else raw
-                part, info = self.verify(text, known, ans["plan"], creq)
+                part, info = self.verify(text, known, ans["plan"], creq, part=True)
                 tried.append(gen_stats({"source": "local", "part": n, "of": len(chunks), "ok": part is not None}, g))
                 if ch["inside"]:
                     tried[-1]["inside"] = int(ch["inside"])
@@ -1031,7 +1031,7 @@ class Router:
                     creq, known = reqs[i]
                     ans = F.parse_answer(raw)
                     text = ans["flow_text"] if ans["kind"] == "flow" else raw
-                    part, info = self.verify(text, known, ans["plan"], creq)
+                    part, info = self.verify(text, known, ans["plan"], creq, part=True)
                     tried.append(gen_stats({"source": "local", "part": i + 1, "of": n, "ok": part is not None,
                                             "round": rnd}, g))
                     if chunks[i]["inside"]:
@@ -1160,7 +1160,7 @@ class Router:
             ans = F.parse_answer(raw)
             if ans["kind"] != "flow":
                 continue
-            part, _ = self.verify(ans["flow_text"], known, ans["plan"], c)
+            part, _ = self.verify(ans["flow_text"], known, ans["plan"], c, part=True)
             tried.append(gen_stats({"source": "local", "critic": True, "ok": part is not None}, g))
             if part is None:
                 continue
