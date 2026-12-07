@@ -48,6 +48,10 @@ WANT = {
     # messy wording (Indian English, story, voice, Hinglish, typos, very short; asking when a detail is missing) for
     # ~180 flows: each flow already has 6-9 phrasings, so 3 views give each flow about as many sights as a v5 row
     "wording_train.jsonl": 3,
+    # wired multi-step flows (gen_dataflow.py): each step's output feeds the next, loops over what an earlier step
+    # made, real conditions, the reader that fits the file type, retries with waits, exception paths, Document
+    # Automation (DocFlow) and enterprise processes; every row passes the strict data-flow check and the grounding check
+    "dataflow_train.jsonl": 4,
 }
 LONG_FILES = ("long_train.jsonl", "business2_train.jsonl", "scenarios_train.jsonl", "synth_pattern.jsonl")
 LONG_CAP = 3.0
@@ -87,7 +91,8 @@ def file_stats(folder, names=None, chars_per_token=CHARS_PER_TOKEN):
     return out
 
 
-def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS):
+def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS,
+                 process_cap=PROCESS_CAP):
     """Views per row for each file so the whole list fills budget_tokens (the tokens the SFT steps will read).
     stats: {name: (rows, mean tokens)}. Files get want[name] views (DEFAULT_WANT when not listed), times one common
     scale; long files never more than long_cap, the catalog never fewer than catalog_min, no file more than
@@ -96,7 +101,7 @@ def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min
 
     def cap(n, maxv):
         if n in PROCESS_FILES:
-            return max(long_cap, PROCESS_CAP)
+            return max(long_cap, process_cap)
         return long_cap if n in LONG_FILES else maxv
 
     def floor(n):
@@ -464,7 +469,11 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
               # rendered before it (a run in progress) has no such file and validates exactly as it did
               f"val_dataset = TaskMixture([OOADialogues({sft_dir + '/val.jsonl'!r})]"
               f" + ([OOADialogues({sft_dir + '/val_kinds.jsonl'!r})] if _os.path.exists({sft_dir + '/val_kinds.jsonl'!r})"
-              " else []))"]
+              " else [])"
+              # round 2b (train_pc --recipe 2b, OOA_VAL_EXTRA=1): + the held-out data-flow rows (val_dataflow.jsonl,
+              # prep_round2b.py), so the best chunk is the one that learned the new rows without forgetting the old
+              f" + ([OOADialogues({sft_dir + '/val_dataflow.jsonl'!r})] if _os.environ.get('OOA_VAL_EXTRA') == '1'"
+              f" and _os.path.exists({sft_dir + '/val_dataflow.jsonl'!r}) else []))"]
     return "\n".join(lines)
 
 
@@ -635,7 +644,7 @@ def plan_for_notebook(sft_dir, steps, tokens_per_step, smoltalk_rows=0, smoltalk
 # notebook renders the same files when Drive has no sft_render). test_train_pc.py checks they match cell 1.
 RENDER_EXTRA = ("long_train.jsonl", "business2_train.jsonl", "targeted_train.jsonl", "fix_train.jsonl",
                 "clarify_train.jsonl", "beginner_train.jsonl", "v5_train.jsonl", "session_train.jsonl",
-                "decomposition_train.jsonl", "wording_train.jsonl")
+                "decomposition_train.jsonl", "wording_train.jsonl", "dataflow_train.jsonl")
 # A top-up continues the newest SFT model for a few hundred steps on a CPU (about 1/25 of the Colab budget). Spread
 # like the full mix, every file would get about 0.1-0.3 views and the round would teach little; so a top-up spends
 # most of its tokens where the model is weakest and the data is newest: beginner wording (restate, then plan; ask
@@ -644,10 +653,12 @@ RENDER_EXTRA = ("long_train.jsonl", "business2_train.jsonl", "targeted_train.jso
 # forgotten. Shares of files that are missing go to the others in proportion.
 # decomposition_train / wording_train (the long multi-app processes and the messy wording, both newer than most
 # models) have their own shares: in the replay alone they got 0.02-0.03 views (97% of their rows unseen).
-TOPUP_SHARES = {"beginner_train.jsonl": 0.30, "long_train.jsonl": 0.18, "business2_train.jsonl": 0.15,
-                "decomposition_train.jsonl": 0.08, "wording_train.jsonl": 0.06,
-                "clarify_train.jsonl": 0.05, "targeted_train.jsonl": 0.03, "fix_train.jsonl": 0.03,
-                "feedback_train.jsonl": 0.02}
+# dataflow_train (wired multi-step flows, DocFlow and enterprise processes: what the complex-request test fails on)
+# takes 0.25; the other shares shrink in proportion so shares + replay stay 1.
+TOPUP_SHARES = {"beginner_train.jsonl": 0.20, "long_train.jsonl": 0.12, "business2_train.jsonl": 0.10,
+                "decomposition_train.jsonl": 0.07, "wording_train.jsonl": 0.05,
+                "clarify_train.jsonl": 0.04, "targeted_train.jsonl": 0.02, "fix_train.jsonl": 0.03,
+                "feedback_train.jsonl": 0.02, "dataflow_train.jsonl": 0.25}
 TOPUP_REPLAY = 0.10
 # A refine (notebook MODE "refine", NVIDIA GPU) continues the finished Colab model (v5: 12000 steps) for REFINE_STEPS
 # (train_pc.py: 1500, about 1/8 of the Colab budget). Its tokens go first to what is newest and was seen least: the v5
@@ -657,23 +668,37 @@ TOPUP_REPLAY = 0.10
 # missing files go to the others in proportion, so with no feedback the replay is about 18.6%).
 # decomposition_train / wording_train get their own shares too: in the replay alone a 1500-step refine showed them
 # 0.25-0.33 views (67-75% of their rows never seen); with 0.09 / 0.07 they get about 2 views each.
-REFINE_SHARES = {"v5_train.jsonl": 0.14, "session_train.jsonl": 0.08, "decomposition_train.jsonl": 0.09,
-                 "wording_train.jsonl": 0.07, "beginner_train.jsonl": 0.14, "long_train.jsonl": 0.10,
-                 "business2_train.jsonl": 0.06, "clarify_train.jsonl": 0.04, "targeted_train.jsonl": 0.04,
-                 "fix_train.jsonl": 0.03, "feedback_train.jsonl": 0.03}
+# dataflow_train: the wired multi-step / DocFlow rows no finished model has seen; the complex-request test
+# (eval/complex_requests.jsonl, 0 of 48 correct for v7 step 12000) fails on exactly these habits. Its rows are long
+# (~2,060 tokens), so it takes 0.29 and a round-2 refine runs --steps 2500 (about 1.7 views per row); the other
+# shares shrink in proportion so shares + replay stay 1.
+REFINE_SHARES = {"v5_train.jsonl": 0.11, "session_train.jsonl": 0.06, "decomposition_train.jsonl": 0.07,
+                 "wording_train.jsonl": 0.05, "beginner_train.jsonl": 0.07, "long_train.jsonl": 0.06,
+                 "business2_train.jsonl": 0.03, "clarify_train.jsonl": 0.02, "targeted_train.jsonl": 0.02,
+                 "fix_train.jsonl": 0.02, "feedback_train.jsonl": 0.02, "dataflow_train.jsonl": 0.29}
 REFINE_REPLAY = 0.18
+# Round 2b (train_pc.py --recipe 2b): the round-2 refine (2500 steps, lr 0.35, REFINE_SHARES) made v7 worse (48 -> 41
+# of 84): validation rose from its first chunk and the small files were read 5-6 times each. 2b is short and gentle:
+# 800 steps at lr 0.08 with a 2-chunk warm-up, no file read more than REFINE2B_MAX_VIEWS times, 30% replay of
+# everything else, and the long processes (set 3, the weakest set) and beginner wording ahead of the new data-flow rows.
+REFINE2B_SHARES = {"dataflow_train.jsonl": 0.20, "decomposition_train.jsonl": 0.08, "long_train.jsonl": 0.08,
+                   "beginner_train.jsonl": 0.08, "v5_train.jsonl": 0.06, "business2_train.jsonl": 0.04,
+                   "session_train.jsonl": 0.04, "wording_train.jsonl": 0.04, "clarify_train.jsonl": 0.02,
+                   "targeted_train.jsonl": 0.02, "fix_train.jsonl": 0.02, "feedback_train.jsonl": 0.02}
+REFINE2B_REPLAY = 0.30
+REFINE2B_MAX_VIEWS = 2.0
 
 
-def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY):
+def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
     """Views per row for a top-up round: the files in shares get that share of budget_tokens, every other file shares
     replay in proportion to WANT x its tokens (the full mix's proportions). Then plan_mixture applies the usual caps
-    (long files, MAX_VIEWS) and scales to the budget; no catalog floor (a top-up is too short for it)."""
+    (long files, max_views) and scales to the budget; no catalog floor (a top-up is too short for it)."""
     shares = dict(TOPUP_SHARES if shares is None else shares)
     focus = {n: s for n, s in shares.items() if n in stats}
     others = [n for n in stats if n not in focus]
     total = sum(focus.values()) + (replay if others else 0.0)
     if total <= 0:
-        return plan_mixture(stats, budget_tokens, catalog_min=0.0)
+        return plan_mixture(stats, budget_tokens, catalog_min=0.0, max_views=max_views)
     want = {}
     for n, s in focus.items():
         want[n] = s / total * budget_tokens / max(1.0, stats[n][0] * stats[n][1])
@@ -683,10 +708,14 @@ def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY):
         for n in others:
             share = replay / total * weight[n] / wsum
             want[n] = share * budget_tokens / max(1.0, stats[n][0] * stats[n][1])
-    return plan_mixture(stats, budget_tokens, want, catalog_min=0.0)
+    if max_views < MAX_VIEWS:            # a hard cap: the long / process files too (their own caps are higher)
+        return plan_mixture(stats, budget_tokens, want, long_cap=min(LONG_CAP, max_views), catalog_min=0.0,
+                            max_views=max_views, process_cap=max_views)
+    return plan_mixture(stats, budget_tokens, want, catalog_min=0.0, max_views=max_views)
 
 
-def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smoltalk_tokens=500, chars_per_token=None):
+def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smoltalk_tokens=500, chars_per_token=None,
+                   recipe=None):
     """(views, stats, budget, table lines) for the local notebook: "full" plans exactly like Colab cell 7
     (plan_for_notebook); "topup" plans a top-up round (plan_topup with TOPUP_SHARES); "refine" a GPU refine of the
     finished Colab model (plan_topup with REFINE_SHARES and REFINE_REPLAY)."""
@@ -697,7 +726,9 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
     b = budget(steps, tokens_per_step)
     if smoltalk_rows:
         b -= int(smoltalk_rows * smoltalk_tokens)
-    if mode == "refine":
+    if mode == "refine" and recipe == "2b":
+        views = plan_topup(stats, b, REFINE2B_SHARES, REFINE2B_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:
         views = plan_topup(stats, b)

@@ -88,6 +88,14 @@ REFINE_LR = 0.35                 # the Colab run peaked at 0.8 and ended at 0 (w
 
 START_FROM = ("auto", "drive", "pc")     # notebook cell 1 REFINE_FROM (topup / refine)
 
+# --recipe 2b (refine only): the round-2 refine (2500 steps at lr 0.35 in 250-step chunks, the last chunk kept) made
+# v7 worse; its validation bpb rose from the first chunk on. 2b: 800 steps at lr 0.08 (1/10 of the SFT peak), the first
+# two chunks warmed up (1/3, 2/3 of it), 100-step chunks, validation on 128 rows (old held-out rows + held-out data-flow
+# rows) at the end of every chunk, and the chunk with the lowest validation is kept as the result. A run whose best
+# chunk is not better than the model it started from gives no result (nothing to test). Its own run folder
+# (local_run/refine2b), so the round-2 run is never touched.
+RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "keep_best": True, "eval_rows": 128}}
+
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
                                  # pretrain_pc.py --arch v7's pack, PC only)
@@ -104,6 +112,19 @@ def run_name(mode, base="current"):
     """The run's state folder under local_run: a full run on the v6 base has its own (local_run/full_v6), so
     switching BASE never throws a run in progress away."""
     return f"full_{base}" if mode == "full" and base in ("v6", "v7") else mode
+
+
+def warmup_scale(k, warmup_chunks):
+    """The lr factor of chunk k (0-based) with a warm-up over the first warmup_chunks chunks: 1/(W+1), 2/(W+1), ...,
+    then 1. A refine starts a fresh optimizer on an already trained model; a full-size first step shakes it."""
+    return (k + 1) / (warmup_chunks + 1) if 0 <= k < warmup_chunks else 1.0
+
+
+def chunk_val(vals):
+    """(validation bpb before the chunk's first step, after its last step) from the chunk's (step, bpb) lines."""
+    start = next((v for s_, v in vals if s_ == 0), None)
+    after = [v for s_, v in vals if s_ > 0]
+    return start, (after[-1] if after else None)
 
 
 def pick_tokenizer(rpa, src_root, meta):
@@ -386,6 +407,11 @@ def main(argv=None):
     ap.add_argument("--allow-cpu-full", "--allow-cpu", dest="allow_cpu", action="store_true",
                     help="full or refine on a CPU (days to weeks; only for testing)")
     ap.add_argument("--measure", type=int, default=0, help="train this many steps, print seconds per step, keep nothing")
+    ap.add_argument("--recipe", choices=sorted(RECIPES), default=None,
+                    help="refine only: 2b = the round-2b settings (800 steps, lr 0.08 with a warm-up, at most 2 views "
+                         "per row, the best-validation chunk kept); its own run folder local_run/refine2b")
+    ap.add_argument("--keep-best", action="store_true", help="keep the chunk with the lowest validation bpb as the result")
+    ap.add_argument("--warmup-chunks", type=int, default=None, help="chunks with a rising lr at the start (default 0)")
     ap.add_argument("--restart", action="store_true")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
@@ -395,10 +421,19 @@ def main(argv=None):
     data = Path(a.data).expanduser().resolve()
     nano = rpa / "nanochat"
     full, refine, colab = a.mode == "full", a.mode == "refine", a.mode == "colab"
+    if a.recipe and not refine:
+        raise SystemExit(f"--recipe {a.recipe} is for --mode refine")
     dev, dev_name, mem, cap = device_info()
     gpu = dev == "cuda"
     seq_given = bool(a.seq)
     a.seq = a.seq or default_seq(gpu)
+    rcp = RECIPES.get(a.recipe, {})
+    a.steps = a.steps or rcp.get("steps")
+    a.chunks = a.chunks or rcp.get("chunks", 0)
+    a.lr = a.lr if a.lr is not None else rcp.get("lr")
+    a.warmup_chunks = a.warmup_chunks if a.warmup_chunks is not None else rcp.get("warmup_chunks", 0)
+    a.keep_best = a.keep_best or rcp.get("keep_best", False)
+    eval_rows = rcp.get("eval_rows", 8)
     a.steps = a.steps or (FULL_STEPS if full else REFINE_STEPS if refine else TOPUP_STEPS)
     tps = a.tokens_per_step
     if colab:                                   # the Colab run's own plan; nothing of it is chosen here
@@ -422,7 +457,8 @@ def main(argv=None):
         raise SystemExit(f"--device-batch {dbs} does not divide {tps} tokens per step at window {a.seq}")
     accum = tps // (a.seq * dbs)
 
-    run_dir = rpa / "local_run" / ("measure" if a.measure else run_name(a.mode, a.base))
+    run_dir = rpa / "local_run" / ("measure" if a.measure else
+                                   (run_name(a.mode, a.base) + a.recipe) if a.recipe else run_name(a.mode, a.base))
     state_f = run_dir / "state.json"
     if (a.restart or a.measure) and run_dir.exists() and not a.check:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -555,7 +591,7 @@ def main(argv=None):
                                 {n: v for n, v in views.items() if n in stats}, bud) if stats else []
     else:
         views, stats, bud, table = T.plan_for_local(str(data), a.mode, a.steps, tps, smoltalk_rows=a.smoltalk,
-                                                    chars_per_token=cpt) \
+                                                    chars_per_token=cpt, recipe=a.recipe) \
             if data.exists() and (data / "val.jsonl").exists() else ({}, {}, 0, [])
     done = state.get("done", 0) if state or not colab else int(c_st.get("done", 0) or 0)
     if a.measure:
@@ -594,6 +630,9 @@ def main(argv=None):
     print(f"plan             : {a.steps} steps x {tps:,} tokens at window {a.seq} (device batch {dbs}, "
           f"{accum} micro-batches per step) in {a.chunks} chunk(s) of up to {chunk}; {done} done | lr {a.lr} | "
           f"SmolTalk rows {a.smoltalk}")
+    if a.recipe or a.keep_best or a.warmup_chunks:
+        print(f"recipe           : {a.recipe or '-'} | warm-up chunks {a.warmup_chunks} | keep the best-validation "
+              f"chunk: {'yes' if a.keep_best else 'no'} | validation rows {eval_rows} | run folder {run_dir}")
     if full:
         print("base model       :", f"{a.base} ({src_root})", "| tokenizer", tok,
               f"({cpt} characters per token)" if cpt else "")
@@ -644,7 +683,8 @@ def main(argv=None):
                  "tokenizer": str(tok), "seed": 1 if full else int(time.time()) % 100000 * 100 + 1,
                  "data_order": DATA_ORDER, "data_cursor": 0, "fixes": list(T.FIXES),
                  "install_step": a.steps if full else src_step + a.steps,
-                 "drive_origin": drive_id(src_root) or (local_origin(rpa) if src_root == rpa / "nanochat_base" else None)}
+                 "drive_origin": drive_id(src_root) or (local_origin(rpa) if src_root == rpa / "nanochat_base" else None),
+                 "recipe": a.recipe, "warmup_chunks": a.warmup_chunks, "keep_best": a.keep_best}
         if tps != TOKENS_PER_STEP:                    # --tokens-per-step (smoke tests): the run keeps its own
             state["tokens_per_step"] = tps
     elif not colab:
@@ -656,11 +696,13 @@ def main(argv=None):
     prio = {}
     if not (gpu or a.full_speed):
         prio = {"creationflags": 0x00004000} if os.name == "nt" else {"preexec_fn": lambda: os.nice(10)}
-    dtype = ("bfloat16" if cap and cap >= (8, 0) else "float16") if gpu else "float32"
+    # OOA_DTYPE=float32 overrides: v7 was trained in bfloat16 and overflows to nan in float16 (a T4 then needs float32)
+    dtype = os.environ.get("OOA_DTYPE") or (("bfloat16" if cap and cap >= (8, 0) else "float16") if gpu else "float32")
     speeds = []
     for k in range(done, a.chunks):
         steps_k = bounds[k + 1] - bounds[k]
         lr0, wd, final = lr_for_span(bounds[k] / a.steps, bounds[k + 1] / a.steps, a.lr)
+        lr0 *= warmup_scale(k, int(state.get("warmup_chunks") or 0))
         if k == 0:
             from_dir, from_step = src_d8, src_step
         else:
@@ -693,9 +735,14 @@ def main(argv=None):
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(HERE.parent), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", NANOCHAT_DTYPE=dtype, OMP_NUM_THREADS=str(1 if gpu else threads),
                    OOA_STEP_OFFSET=str(bounds[k]), OOA_DATA_START=str(data_start), OOA_DATA_OUT=str(data_out))
+        keep_best = bool(state.get("keep_best"))
+        if state.get("recipe"):
+            env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)
+        # keep-best: validation before the first and after the last step of every chunk (also on a CPU)
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
-                            load_opt, state["base_lrs"], 100 if gpu else -1, None if gpu else "cpu",
-                            exact="steps_exact" in fixes)
+                            load_opt, state["base_lrs"], steps_k if keep_best else (100 if gpu else -1),
+                            None if gpu else "cpu", exact="steps_exact" in fixes,
+                            eval_rows=eval_rows if keep_best else 8)
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, a.steps, bounds[k], prio, watch)
@@ -728,6 +775,22 @@ def main(argv=None):
         if old.exists():
             shutil.rmtree(old, ignore_errors=True)
         data_after_chunk(state, data_out, data_start)
+        if keep_best:
+            v_start, v_end = chunk_val(watch.get("val", []))
+            if k == 0 and v_start is not None:
+                state["start_val"] = v_start                 # the model the run started from
+            state.setdefault("chunk_val", {})[str(k)] = v_end
+            best = state.get("best") or {}
+            if v_end is not None and (best.get("val") is None or v_end < best["val"]):
+                bdir = run_dir / "best"
+                shutil.rmtree(bdir, ignore_errors=True)
+                copy_model(dst, newest(dst), bdir)
+                state["best"] = {"chunk": k, "val": v_end, "dir": str(bdir)}
+            sv = state.get("start_val")
+            print(f"   validation bpb after chunk {k + 1}: {v_end if v_end is not None else 'not measured'}"
+                  f" (start {sv if sv is not None else '?'}; best so far chunk "
+                  f"{state['best']['chunk'] + 1 if state.get('best') else '-'}: "
+                  f"{state['best']['val'] if state.get('best') else '-'})", flush=True)
         state["done"] = k + 1
         state.setdefault("seconds_per_step", [])
         if sps:
@@ -738,6 +801,18 @@ def main(argv=None):
         print(f"   chunk {k + 1} saved ({h * 60:.0f} min); about {h * (a.chunks - k - 1):.1f} h to go", flush=True)
 
     last = run_dir / "chunks" / f"chunk_{a.chunks - 1:03d}"
+    if state.get("keep_best"):
+        best, sv = state.get("best") or {}, state.get("start_val")
+        if not best:
+            raise SystemExit("no chunk had a validation bpb (see the 'Validation bpb' lines in " + str(log) + ")")
+        if sv is not None and best["val"] >= sv:
+            state["result"] = None
+            write_state(state_f, state)
+            print(f"\nNO RESULT: no chunk beat the model it started from (best chunk {best['chunk'] + 1}: validation "
+                  f"bpb {best['val']} vs {sv} at the start). The installed model stays; nothing to test.")
+            return 3
+        last = Path(best["dir"])
+        print(f"\nbest chunk: {best['chunk'] + 1} of {a.chunks} (validation bpb {best['val']}; start {sv})")
     fstep = newest(last)
     if fstep is None:
         raise SystemExit("no finished model in " + str(last))

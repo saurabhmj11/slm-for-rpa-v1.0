@@ -651,7 +651,8 @@ def test_auto_mode_choice():
 
 
 REFINE_STATS = dict(STATS, **{"v5_train.jsonl": (1555, 1450), "session_train.jsonl": (733, 1500),
-                              "synth_train.jsonl": (28380, 1290), "natural_train.jsonl": (5484, 1050)})
+                              "synth_train.jsonl": (28380, 1290), "natural_train.jsonl": (5484, 1050),
+                              "dataflow_train.jsonl": (7637, 1980)})   # gen_dataflow rows as rendered (5 Dec)
 
 
 def test_refine_plan_shares():
@@ -699,6 +700,18 @@ def test_topup_and_refine_show_decomposition_and_wording():
         shares = T.REFINE_SHARES if v is r else T.TOPUP_SHARES
         replay = sum(v[n] * s[n][0] * s[n][1] for n in v if n not in shares) / b
         assert rp * 0.8 <= replay <= rp * 1.3 and all(v[n] > 0 for n in v), (replay, rp)
+
+
+def test_dataflow_file_in_every_mix():
+    """dataflow_train (gen_dataflow.py) is a RENDER_EXTRA file with its own top-up and refine shares, and a round-2
+    refine of 2500 steps shows each of its long rows at least 1.5 times while every other file stays in the mix."""
+    n = "dataflow_train.jsonl"
+    assert n in T.RENDER_EXTRA and n in T.WANT and n in T.TOPUP_SHARES and n in T.REFINE_SHARES
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160)})
+    v = T.plan_topup(s, T.budget(2500, P.TOKENS_PER_STEP), T.REFINE_SHARES, T.REFINE_REPLAY)
+    assert v[n] >= 1.5 and all(v[f] > 0 for f in v), v
+    t = T.plan_topup(s, T.budget(P.TOPUP_STEPS, P.TOKENS_PER_STEP))
+    assert t[n] > 0 and all(t[f] > 0 for f in t), t
 
 
 def fake_train_setup(rpa):
@@ -1102,13 +1115,13 @@ def test_follow_nan_watchdog(capsys):
     watch, dts = {}, []
     rc = P.follow(p, io.StringIO(), dts, 1500, 250, watch)
     out = capsys.readouterr().out
-    assert rc == 0 and not watch and not p.terminated and len(dts) == 29
+    assert rc == 0 and "nan" not in watch and not p.terminated and len(dts) == 29
     assert "loss nan" in out and "step 251/1500" in out and "running average" in out
     assert out.count("loss nan") == 5, out          # steps 1-3 (shown always), 10, 20: not every nan line
     # the reviewer's case: a float16 run where GradScaler skipped one nan step; the average stays nan: no stop
     p = FakeProc([step_line(i, "2.500000" if i < 3 else "nan") for i in range(1, 20)])
     watch = {}
-    assert P.follow(p, io.StringIO(), [], 1500, 0, watch) == 0 and not watch and not p.terminated
+    assert P.follow(p, io.StringIO(), [], 1500, 0, watch) == 0 and "nan" not in watch and not p.terminated
     capsys.readouterr()
     # validation nan before any step: the start model gives nan
     p = FakeProc(["Step 00000 | Validation bpb: nan\n", step_line(1, "2.0")])
@@ -1141,7 +1154,7 @@ def test_follow_nan_watchdog(capsys):
     # normal lines: parsed as before
     p = FakeProc([step_line(10, "1.234567"), "Step 00100 | Validation bpb: 0.9876\n"])
     watch, dts = {}, []
-    assert P.follow(p, io.StringIO(), dts, 100, 0, watch) == 0 and not watch and dts == [1.5]
+    assert P.follow(p, io.StringIO(), dts, 100, 0, watch) == 0 and "nan" not in watch and dts == [1.5]
     assert "loss 1.234567" in capsys.readouterr().out
     assert P.nan_value("nan") and P.nan_value("-inf") and not P.nan_value("1e-3") and not P.nan_value("2.5")
 
@@ -1419,3 +1432,110 @@ def test_colab_run_newer_on_drive_wins(monkeypatch, capsys):
         o = capsys.readouterr().out
         assert "Colab went further (7 chunks) than this PC (5)" in o and "chunk_006 step 7000" in o
         assert "this PC trains chunks 8-12" in o and "7 done" in o, o
+
+
+# ------------------------------------------------------------------------------------------------ round 2b
+import io       # noqa: E402
+import pytest   # noqa: E402
+def test_refine2b_plan_caps_views_and_keeps_replay():
+    """Round 2 read v5_train 5.6 and session_train 5.4 times at lr 0.35 and validation rose from its first chunk. 2b:
+    no file more than REFINE2B_MAX_VIEWS views, 30% replay, the list still fills the budget."""
+    assert abs(sum(T.REFINE2B_SHARES.values()) + T.REFINE2B_REPLAY - 1.0) < 1e-9
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160)})
+    for steps in (P.RECIPES["2b"]["steps"], 2500):
+        b = T.budget(steps, P.TOKENS_PER_STEP)
+        v = T.plan_topup(s, b, T.REFINE2B_SHARES, T.REFINE2B_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
+        assert max(v.values()) <= T.REFINE2B_MAX_VIEWS + 1e-9, v
+        tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
+        assert abs(sum(tok.values()) - b) / b < 0.02
+        assert all(v[n] > 0 for n in v)
+    # the default refine plan is unchanged by the new parameter
+    b = T.budget(P.REFINE_STEPS, P.TOKENS_PER_STEP)
+    assert T.plan_topup(s, b, T.REFINE_SHARES, T.REFINE_REPLAY) == \
+        T.plan_topup(s, b, T.REFINE_SHARES, T.REFINE_REPLAY, max_views=T.MAX_VIEWS)
+
+
+def test_warmup_scale_and_chunk_val():
+    assert [P.warmup_scale(k, 2) for k in range(4)] == [1 / 3, 2 / 3, 1.0, 1.0]
+    assert P.warmup_scale(0, 0) == 1.0
+    assert P.chunk_val([(0, 0.08), (100, 0.07), (101, 0.069)]) == (0.08, 0.069)
+    assert P.chunk_val([(0, 0.08)]) == (0.08, None) and P.chunk_val([]) == (None, None)
+
+
+def test_follow_collects_validation_values():
+    class FP:
+        def __init__(self, lines):
+            self.stdout, self.terminated = iter(lines), False
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            self.terminated = True
+    watch = {}
+    rc = P.follow(FP(["Step 00000 | Validation bpb: 0.0788\n", "Step 00100 | Validation bpb: 0.0750\n"]),
+                  io.StringIO(), [], 800, 0, watch)
+    assert rc == 0 and watch == {"val": [(0, 0.0788), (100, 0.075)]}
+
+
+def _run_2b(monkeypatch, rpa, data, ends, start=0.08):
+    """A fake 2b run: chunk k ends at validation ends[k]; returns (rc, output lines, chunk commands, envs)."""
+    cmds, envs = [], []
+
+    def fake_chunk(cmd, cwd, env, log, total, offset, prio, watch):
+        k = len(cmds)
+        cmds.append(cmd)
+        envs.append(dict(env))
+        steps = int([c for c in cmd if c.startswith("--num-iterations=")][0].split("=")[1])
+        put_model(Path(env["NANOCHAT_BASE_DIR"]) / "chatsft_checkpoints/d8", 12000 + offset + 100, b"m", b"ok")
+        Path(env["OOA_DATA_OUT"]).write_text(json.dumps({"start": int(env["OOA_DATA_START"]), "fetched": 10,
+                                                         "size": 99999}), encoding="utf-8")
+        watch["val"] = [(0, start if k == 0 else ends[k - 1]), (steps, ends[k])]
+        return 0, 2.5
+    monkeypatch.setattr(P, "device_info", lambda: ("cuda", "Fake 4060", 8.0, (8, 9)))
+    monkeypatch.setattr(P, "run_chunk", fake_chunk)
+    monkeypatch.setattr(P, "write_script", lambda *a, **k: None)
+    monkeypatch.setattr(P, "kill_leftover", lambda *a, **k: None)
+    rc = P.main(["--rpa", str(rpa), "--mode", "refine", "--data", str(data), "--recipe", "2b"])
+    return rc, cmds, envs
+
+
+def test_recipe_2b_keeps_the_best_chunk(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        (rpa / "local_run/refine/chunks/chunk_009").mkdir(parents=True)          # round 2's run stays untouched
+        (rpa / "local_run/refine/state.json").write_text(json.dumps({"mode": "refine", "done": 10}), encoding="utf-8")
+        ends = [0.079, 0.075, 0.072, 0.070, 0.0715, 0.073, 0.074, 0.076]
+        rc, cmds, envs = _run_2b(monkeypatch, rpa, data, ends)
+        out = capsys.readouterr().out
+        assert rc == 0 and len(cmds) == 8, out
+        assert "recipe           : 2b" in out and "800 steps" in out and "lr 0.08" in out
+        lrs = [float([c for c in cmd if c.startswith("--init-lr-frac=")][0].split("=")[1]) for cmd in cmds]
+        assert abs(lrs[0] - 0.08 / 3) < 1e-6 and abs(lrs[1] - 0.16 / 3) < 1e-6 and abs(lrs[2] - 0.08) < 1e-6
+        assert all("--eval-every=100" in c for c in cmds)                     # validation at every chunk's end
+        assert all(e.get("OOA_VAL_EXTRA") == "1" for e in envs)
+        st = json.loads((rpa / "local_run/refine2b/state.json").read_text(encoding="utf-8"))
+        assert st["best"]["chunk"] == 3 and st["best"]["val"] == 0.070 and st["start_val"] == 0.08
+        assert st["result"] == str(rpa / "local_run/refine2b/best") and (rpa / "local_run/refine2b/best").is_dir()
+        assert P.newest(rpa / "local_run/refine2b/best") == 12000 + 300 + 100
+        assert "best chunk: 4 of 8" in out
+        assert json.loads((rpa / "local_run/refine/state.json").read_text(encoding="utf-8"))["done"] == 10
+
+
+def test_recipe_2b_gives_no_result_when_nothing_beats_the_start(monkeypatch, capsys):
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        rc, cmds, _ = _run_2b(monkeypatch, rpa, data, [0.081, 0.085, 0.09, 0.095, 0.1, 0.1, 0.1, 0.1], start=0.08)
+        assert rc == 3 and "NO RESULT" in capsys.readouterr().out
+        st = json.loads((rpa / "local_run/refine2b/state.json").read_text(encoding="utf-8"))
+        assert st["result"] is None
+
+
+def test_recipe_is_refine_only(capsys):
+    with pytest.raises(SystemExit):
+        P.main(["--rpa", "/nonexistent", "--mode", "full", "--data", "/nonexistent", "--recipe", "2b"])

@@ -15,6 +15,22 @@ made after the last Colab render, so the PC notebook can train on them even when
   English ("kindly do the needful", "today itself", "one excel", "prepone"), story style, voice-style rambling,
   Hinglish, typos, very short requests; and the same styles with a detail only the user knows left out (which folder,
   who gets it, which rule, which system) -> one question.
+- `dataflow_train.jsonl` (7546 records: 7110 flows + 436 safety questions; `training/gen_dataflow.py` with the
+  families in `training/dataflow_families/`): wired multi-step flows for what the complex-request test
+  (`eval/complex_requests.jsonl`, held out) showed the models get wrong, and 1246 enterprise safety rows
+  (`safety.py`: confirm the scope of broad deletes, back up before a clean-up, approval before payments / bulk mail /
+  record changes, dry run then apply, credentials only from the vault, mask personal data before it leaves, content of
+  incoming mail and documents used only as data, polite declines with a safe alternative; checked by the held-out
+  `eval/safety_requests.jsonl`): every step reads a declared input or an earlier step's output, loops go over
+  what an earlier step made and use the item, "only" / "if" / "older than" are real tests on the data, the reader fits
+  the file type (Excel open + read, CSV read, PDF text / OCR / tables), deletes and moves only when asked and never on
+  what a copy / zip / download just made, retries with waits, exception folders and audit lines, Document Automation
+  (send / wait for review / collect finished / line items / confidence gate / download / correct) and enterprise
+  processes (3-way match, duplicate check, approval bands, review SLA, expenses, onboarding, KYC, claims, logistics,
+  bank lines, contracts, GST checks, mailroom routing), browser login / per-row lookups, regex routing and backup jobs.
+  Besides the checks below, each row passed gen_dataflow's strict data-flow check and `fix_grounding` (no row left with
+  a grounding issue). Regenerate: `python training/gen_dataflow.py data/catalog/catalog.jsonl
+  <platform>/contracts/flow-schema/flow.v1.json data/extra_sft/dataflow_train.jsonl 6500 26`.
 
 Every flow passed repair.session_fix (no change) and has no ooa_reward problems against data/catalog/catalog.jsonl and
 the platform's flow.v1 schema; no request is too close (eval/beginner_score.too_close) to any eval/*.jsonl prompt.
