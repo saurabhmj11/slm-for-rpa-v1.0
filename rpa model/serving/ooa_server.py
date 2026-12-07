@@ -37,6 +37,7 @@ import retrieval
 import repair as RP
 import safety
 import step_builder as SB
+import companion_hints as CH
 
 
 @dataclass
@@ -374,6 +375,8 @@ class Router:
         actions, keep = F.context_actions(request, (), self.cat, self.index, self.policy.context_k, examples=examples,
                                           example_index=self.examples, context_version=version, variables=variables)
         have = {e["id"] for e in actions}
+        if os.environ.get("OOA_HINTS", "1") != "0":     # glue steps people do not say (training/companion_hints.py)
+            required = list(required) + CH.hints(request, list(have) + list(required), self.cat)
         actions = [self.cat[a] for a in required if a in self.cat and a not in have] + actions
         return F.build_user(request, actions, examples, variables, previous, problems,
                             required=list(dict.fromkeys(list(required) + keep)), context_limit=self.context_limit(),
