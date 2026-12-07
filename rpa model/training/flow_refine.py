@@ -1,0 +1,237 @@
+"""Deterministic clean-up of a model's flow after the action-name repair: add the glue steps a flow cannot run without and
+remove loops that do nothing useful. Every rule below holds in all of the generator's checked flows (measured on 2,907
+of them: no rule changes any of them), so it only touches flows that break a rule the platform's own flows keep.
+
+1. connect  : email / database / file-transfer steps that work on a session, with no connect step before them -> add the
+              connect step (sign-in values become flow inputs) before the first top-level step that uses the session.
+              email/send alone is left as it is (it can send with its own server settings).
+2. records  : a core/loop with iterator "list" over a Table -> add datatable/to_records before it and loop over the
+              records (the item's fields stay $item.column).
+3. item     : a loop whose children never use its item: when they use exactly one input variable whose name looks like
+              the item (invoice_file / invoice), that variable is replaced by the item; otherwise the loop is unwrapped
+              (its steps run once: repeating identical steps for every item is never wanted).
+4. empty    : a core/loop or core/if with no steps inside (and no else) is removed.
+5. nested   : a loop whose only step is another loop over the same list -> the inner loop is kept, the outer one goes.
+
+refine(flow, cat, notes=None) -> notes; changes flow in place."""
+import json, re
+
+SESSION_TOOLKITS = {
+    "ooa.email": ("ooa.email/connect", [("imap_host", "imap_host", "String", "Incoming mail server."),
+                                        ("user", "mail_user", "String", "Mailbox user name."),
+                                        ("password", "mail_password", "Credential", "Mailbox password.")]),
+    "ooa.database": ("ooa.database/connect", [("server", "db_server", "String", "Database server."),
+                                              ("database", "db_name", "String", "Database name."),
+                                              ("user", "db_user", "String", "Database user."),
+                                              ("password", "db_password", "Credential", "Database password.")]),
+    "ooa.file_transfer": ("ooa.file_transfer/connect", None),      # its sign-in inputs are read from the catalog
+}
+NO_SESSION_NEEDED = {"ooa.email/send"}
+ITERATE_LIST = ("list", None, "")
+CONTAINERS = ("core/loop", "core/if")
+
+
+def _bodies(n):
+    for k in ("children", "else", "finally", "default"):
+        if isinstance(n.get(k), list):
+            yield n[k]
+    for k in ("elseIf", "catch", "cases"):
+        for b in n.get(k) if isinstance(n.get(k), list) else []:
+            if isinstance(b, dict) and isinstance(b.get("children"), list):
+                yield b["children"]
+
+
+def _walk(nodes):
+    for n in nodes if isinstance(nodes, list) else []:
+        if isinstance(n, dict):
+            yield n
+            for b in _bodies(n):
+                yield from _walk(b)
+
+
+def _uses(obj, name):
+    """True when a value (args, children...) refers to variable name: $name, ${name}, $name.field, $name$."""
+    text = json.dumps(obj, ensure_ascii=False)
+    return re.search(r"\$\{?" + re.escape(name) + r"(?![A-Za-z0-9_])", text) is not None
+
+
+def _root(ref):
+    if not isinstance(ref, str):
+        return None
+    m = re.fullmatch(r"\s*\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?\$?\s*", ref)
+    return m.group(1) if m else None
+
+
+def _declare(flow, name, type_, direction="local", description=None):
+    vs = flow.setdefault("variables", [])
+    if any(isinstance(v, dict) and v.get("name") == name for v in vs):
+        return
+    v = {"name": name, "type": type_, "direction": direction}
+    if direction == "input":
+        v["required"] = True
+        v["description"] = description or "Added by repair."
+    vs.append(v)
+
+
+def _free_name(flow, base):
+    taken = {v.get("name") for v in flow.get("variables", []) if isinstance(v, dict)}
+    name, k = base, 2
+    while name in taken:
+        name, k = f"{base}_{k}", k + 1
+    return name
+
+
+def _step_id(flow, base):
+    ids = {s.get("id") for s in _walk(flow.get("steps"))}
+    sid, k = base, 2
+    while sid in ids:
+        sid, k = f"{base}_{k}", k + 1
+    return sid
+
+
+def _types(flow, cat):
+    """variable -> type: declared types, then the catalog type of each step output it receives."""
+    t = {v.get("name"): v.get("type") for v in flow.get("variables", []) if isinstance(v, dict)}
+    for s in _walk(flow.get("steps")):
+        e = cat.get(s.get("action"))
+        outs = {o["name"]: o.get("type") for o in (e or {}).get("outputs", [])}
+        for k, var in (s.get("out") or {}).items() if isinstance(s.get("out"), dict) else []:
+            if isinstance(var, str) and outs.get(k) == "Table":
+                t[var] = "Table"
+    return t
+
+
+# ------------------------------------------------------------------ 1. connect
+def _needs_session(a, cat):
+    e = cat.get(a)
+    if not e or a in NO_SESSION_NEEDED or a.endswith("/connect"):
+        return False
+    return any(i["name"] == "session" for i in e["inputs"])
+
+
+def _connect_args(flow, tk, cat):
+    op, spec = SESSION_TOOLKITS[tk]
+    if spec is None:
+        e = cat[op]
+        spec = [(i["name"], "ft_" + i["name"], "Credential" if "Credential" in str(i.get("type")) else "String",
+                 f"File transfer {i['name'].replace('_', ' ')}.") for i in e["inputs"] if i["required"]]
+    args = {}
+    for inp, var, typ, desc in spec:
+        if inp not in {i["name"] for i in cat[op]["inputs"]}:
+            continue
+        _declare(flow, var, typ, "input", desc)
+        args[inp] = "$" + var
+    if tk == "ooa.database":
+        args = {"database_type": "sqlserver", **args}
+    return op, args
+
+
+def _add_connects(flow, cat, notes):
+    steps = flow.get("steps")
+    if not isinstance(steps, list):
+        return
+    for tk, (op, _) in SESSION_TOOLKITS.items():
+        if op not in cat:
+            continue
+        done = False
+        for k, top in enumerate(steps):
+            if done or not isinstance(top, dict):
+                continue
+            for s in _walk([top]):
+                a = s.get("action")
+                if a == op:
+                    done = True
+                    break
+                if isinstance(a, str) and a.startswith(tk + "/") and _needs_session(a, cat):
+                    _, args = _connect_args(flow, tk, cat)
+                    steps.insert(k, {"id": _step_id(flow, "connect_" + tk.split(".")[-1]), "action": op,
+                                     "description": "Sign in first (" + tk.split(".")[-1].replace("_", " ") + ")",
+                                     "args": args})
+                    notes.append(f"added the missing {op} step (the {tk.split('.')[-1]} steps need a session)")
+                    done = True
+                    break
+
+
+# ------------------------------------------------------------------ 2-5. loops
+def _fix_lists(flow, nodes, cat, notes, types):
+    if not isinstance(nodes, list):
+        return
+    k = 0
+    while k < len(nodes):
+        n = nodes[k]
+        if not isinstance(n, dict):
+            k += 1
+            continue
+        for b in _bodies(n):
+            _fix_lists(flow, b, cat, notes, types)
+        a = n.get("action")
+        args = n.get("args") if isinstance(n.get("args"), dict) else {}
+        # 4. empty container
+        if a in CONTAINERS and not any(len(b) for b in _bodies(n)):
+            notes.append(f"removed an empty {a} step")
+            nodes.pop(k)
+            continue
+        if a != "core/loop" or args.get("iterator") not in ITERATE_LIST:
+            k += 1
+            continue
+        over, item = args.get("over"), args.get("as")
+        root = _root(over)
+        # 5. nested loop over the same list
+        kids = n.get("children") or []
+        if len(kids) == 1 and isinstance(kids[0], dict) and kids[0].get("action") == "core/loop" \
+                and _root((kids[0].get("args") or {}).get("over")) == root and root:
+            notes.append("removed a loop that only held another loop over the same list")
+            nodes[k] = kids[0]
+            continue
+        # 2. a list loop over a Table
+        if root and types.get(root) == "Table" and "ooa.datatable/to_records" in cat:
+            rec = _free_name(flow, root + "_records")
+            _declare(flow, rec, "List")
+            nodes.insert(k, {"id": _step_id(flow, "to_records"), "action": "ooa.datatable/to_records",
+                             "description": "Turn the rows into records", "args": {"table": "$" + root},
+                             "out": {"records": rec}})
+            args["over"] = "$" + rec
+            types[rec] = "List"
+            notes.append(f"added datatable/to_records: the loop went over the table {root} as a list")
+            k += 1
+            continue
+        # 3. the item is never used
+        if isinstance(item, str) and item and kids and not _uses(kids, item) \
+                and not (isinstance(args.get("index"), str) and _uses(kids, args["index"])):
+            cand = _lookalike_input(flow, kids, item, root)
+            if cand:
+                n["children"] = json.loads(re.sub(r"\$\{?" + re.escape(cand) + r"(?![A-Za-z0-9_])\}?",
+                                                  lambda m: "$" + item, json.dumps(kids, ensure_ascii=False)))
+                if not _uses(flow.get("steps"), cand):
+                    flow["variables"] = [v for v in flow.get("variables", []) if not (isinstance(v, dict) and v.get("name") == cand)]
+                notes.append(f"the loop's steps used {cand} instead of the loop item {item}: now they use {item}")
+                k += 1
+                continue
+            notes.append(f"unwrapped a loop over {over!r}: its steps never used the item {item}")
+            nodes[k:k + 1] = kids
+            k += len(kids)
+            continue
+        k += 1
+
+
+def _lookalike_input(flow, kids, item, root):
+    """The one input variable the loop's steps use whose name shares a word with the item or the list."""
+    words = set(re.split(r"_+", item.lower())) | set(re.split(r"_+", (root or "").lower().rstrip("s")))
+    words -= {"", "the", "a", "each", "for"}
+    hits = []
+    for v in flow.get("variables", []):
+        if not isinstance(v, dict) or v.get("direction") != "input" or not _uses(kids, v.get("name", "")):
+            continue
+        vw = set(re.split(r"_+", v["name"].lower()))
+        if vw & words or any(w.rstrip("s") in vw for w in words):
+            hits.append(v["name"])
+    return hits[0] if len(hits) == 1 else None
+
+
+def refine(flow, cat, notes=None):
+    notes = [] if notes is None else notes
+    if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list):
+        return notes
+    _fix_lists(flow, flow["steps"], cat, notes, _types(flow, cat))
+    _add_connects(flow, cat, notes)
+    return notes

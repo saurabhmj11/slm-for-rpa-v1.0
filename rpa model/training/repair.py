@@ -1,9 +1,12 @@
 """Deterministic repair of near-miss flows before verification: snap misspelled action ids and input/output names to
 the closest real one (only when very close), so small typos do not cost an escalation. Never invents anything new and
-never removes steps. The only steps it may add are session steps the flow cannot run without (session_fix): the missing
+never removes steps (except what flow_refine removes: empty loops and ifs, loops that never use their item). The only
+steps it may add are session steps the flow cannot run without (session_fix): the missing
 open step before Excel / Word / browser steps that work on an open session, and the missing save step after Excel / Word
 changes (nothing is saved automatically). Returns (flow, notes)."""
 import copy, difflib, re
+
+import flow_refine
 
 
 def bodies(n):
@@ -71,6 +74,7 @@ def repair(flow, cat):
     _fix_ids(flow, notes)
     _fix_variable_names(flow, notes)
     session_fix(flow, cat, notes)
+    flow_refine.refine(flow, cat, notes)     # missing connect / to_records steps, loops that do nothing
     _declare_used_inputs(flow, notes, walk)
     return flow, notes
 

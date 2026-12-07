@@ -1,0 +1,78 @@
+"""flow_refine: missing connect / to_records steps are added, loops that do nothing are removed or fixed.
+Run: python -m pytest training/test_flow_refine.py (needs only the catalog)."""
+import json, os, sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import flow_refine as FR
+
+CAT = {}
+for line in open(os.path.join(HERE, "../data/catalog/catalog.jsonl"), encoding="utf-8"):
+    e = json.loads(line)
+    CAT[e["id"]] = e
+
+
+def acts(steps):
+    return [s["action"] for s in FR._walk(steps)]
+
+
+def test_loop_over_a_table_gets_to_records():
+    f = {"variables": [{"name": "rows", "type": "Table", "direction": "local"}, {"name": "row", "type": "Any", "direction": "local"}],
+         "steps": [{"id": "s1", "action": "ooa.csv/read", "args": {"path": "C:\\a.csv"}, "out": {"table": "rows"}},
+                   {"id": "s2", "action": "core/loop", "args": {"iterator": "list", "over": "$rows", "as": "row"},
+                    "children": [{"id": "s3", "action": "core/log", "args": {"message": "$row.name"}}]}]}
+    notes = FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["ooa.csv/read", "ooa.datatable/to_records", "core/loop", "core/log"]
+    assert f["steps"][2]["args"]["over"] == "$rows_records" and notes
+
+
+def test_table_rows_iterator_is_left_alone():
+    f = {"variables": [{"name": "rows", "type": "Table", "direction": "local"}],
+         "steps": [{"id": "s2", "action": "core/loop", "args": {"iterator": "table_rows", "over": "$rows", "as": "row"},
+                    "children": [{"id": "s3", "action": "core/log", "args": {"message": "$row.name"}}]}]}
+    before = json.dumps(f)
+    assert FR.refine(f, CAT) == [] and json.dumps(f) == before
+
+
+def test_email_steps_get_a_connect_but_send_alone_does_not():
+    f = {"variables": [], "steps": [{"id": "s1", "action": "ooa.email/list", "args": {"unread_only": True}, "out": {"table": "mails"}}]}
+    FR.refine(f, CAT)
+    assert acts(f["steps"])[0] == "ooa.email/connect"
+    assert {"imap_host", "mail_user", "mail_password"} <= {v["name"] for v in f["variables"]}
+    g = {"variables": [], "steps": [{"id": "s1", "action": "ooa.email/send", "args": {"to": "a@b.c", "subject": "x"}}]}
+    assert FR.refine(g, CAT) == []
+
+
+def test_connect_already_there_is_not_added_twice():
+    f = {"variables": [], "steps": [{"id": "c", "action": "ooa.database/connect", "args": {"server": "s"}},
+                                    {"id": "q", "action": "ooa.database/query", "args": {"sql": "select 1"}}]}
+    assert FR.refine(f, CAT) == []
+
+
+def test_loop_that_never_uses_its_item_is_unwrapped_and_empty_if_removed():
+    f = {"variables": [{"name": "files", "type": "List", "direction": "input"}],
+         "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
+                    "children": [{"id": "s2", "action": "ooa.email/send", "args": {"to": "a@b.c", "subject": "done"}}]},
+                   {"id": "s3", "action": "core/if", "args": {"condition": "true"}, "children": []}]}
+    FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["ooa.email/send"]
+
+
+def test_loop_using_a_lookalike_input_uses_the_item_instead():
+    f = {"variables": [{"name": "invoices", "type": "List", "direction": "input"},
+                       {"name": "invoice_path", "type": "String", "direction": "input"},
+                       {"name": "invoice", "type": "String", "direction": "local"}],
+         "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$invoices", "as": "invoice"},
+                    "children": [{"id": "s2", "action": "ooa.file/move", "args": {"source": "$invoice_path", "target": "D:\\done"}}]}]}
+    FR.refine(f, CAT)
+    assert f["steps"][0]["children"][0]["args"]["source"] == "$invoice"
+    assert "invoice_path" not in {v["name"] for v in f["variables"]}
+
+
+def test_loop_inside_a_loop_over_the_same_list_is_collapsed():
+    inner = {"id": "s2", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
+             "children": [{"id": "s3", "action": "core/log", "args": {"message": "$f"}}]}
+    f = {"variables": [{"name": "files", "type": "List", "direction": "input"}],
+         "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "g"}, "children": [inner]}]}
+    FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["core/loop", "core/log"]
