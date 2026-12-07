@@ -117,7 +117,7 @@ def score_main(a):
     rows = json.loads(Path(a.rows).read_text(encoding="utf-8"))
     out = json.loads(Path(a.out).read_text(encoding="utf-8")) if Path(a.out).exists() else {}
     end = time.time() + a.minutes * 60
-    print(f"  {a.name}: step {local.info.get('step')} | prompts {router.format()} | trained window "
+    print(f"  {a.name}: step {local.info.get('step')} | mode {MODE or 'none'} | prompts {router.format()} | trained window "
           f"{local.info.get('trained_window')} | {len(rows)} requests, at most {a.minutes:g} min", flush=True)
 
     def actions(t):
@@ -130,7 +130,7 @@ def score_main(a):
             break
         t0 = time.time()
         try:
-            res = router.run(row["prompt"])
+            res = router.run(row["prompt"], mode=MODE)
         except Exception as ex:                                  # a crash counts as a wrong answer, never stops
             res = {"verified": False, "error": str(ex)[:200]}
         if "kind" in row:
@@ -142,12 +142,17 @@ def score_main(a):
         got = actions(res["flow"]) if res.get("verified") else []
         out[rid] = {"set": label, "right": right, "verified": bool(res.get("verified")), "outcome": outcome,
                     "seconds": round(time.time() - t0, 1), "actions": got,
-                    "calls": len(res.get("attempts") or []),
+                    "calls": len(res.get("attempts") or []), "mode": res.get("mode"),
                     "question": (res.get("question") or "")[:120]}
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
               f"{label:8s} {row['prompt'][:60]}", flush=True)
     return 0
+
+
+# the mode requests are scored in: the app's own (auto: ultra for a long process, which runs the step builder).
+# OOA_EVAL_MODE=none scores the settings before modes (how every score before this change was made).
+MODE = None if os.environ.get("OOA_EVAL_MODE", "auto") == "none" else os.environ.get("OOA_EVAL_MODE", "auto")
 
 
 def run_scoring(rpa, name, model_root, catalog, examples, fmt, rows, minutes, retries, platform, out, threads=0):
@@ -269,6 +274,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += [content_id(p) for p in layers] + [content_id(Path(rpa) / "data" / "action_graph.json"),
                   content_id(Path(rpa) / "serving" / "ooa_server.py"),
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
+    if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
+        parts += ["mode", MODE, content_id(Path(rpa) / "serving" / "step_builder.py")]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     cache = json.loads(cache_f.read_text(encoding="utf-8")) if cache_f.exists() else {}
     out_f = Path(work) / (label.replace(" ", "_") + ".json")
