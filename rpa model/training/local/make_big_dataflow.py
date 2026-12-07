@@ -99,19 +99,26 @@ def run_parallel(cmds, workers, what):
                 log(f"   {what}: {Path(logf).stem} done ({len(pending) + len(running)} to go)")
 
 
-def generate(big, cat, schema, total, workers, per_seq, round_no):
+PART_ROWS = 4000
+
+
+def generate(big, cat, schema, total, workers, per_seq, round_no, need=None):
+    """need: records still missing after the earlier rounds (round 0: the whole total)."""
     parts = big / "parts"
     parts.mkdir(parents=True, exist_ok=True)
-    n_parts = max(workers, 4)
-    each = math.ceil(total * 1.25 / n_parts)           # extra for the requests / sequences the merge drops
+    # small parts: the generator slows down faster than its size grows (3k rows 43 s, 6k 174 s on one core) and
+    # fills its per-family quotas less well in big runs; many parts of PART_ROWS run in turn on the workers
+    want = total * 1.25 if not need else max(need * 3, PART_ROWS)   # a later round: 3x what is missing
+    n_parts = max(workers if not need else 1, math.ceil(want / PART_ROWS))
+    each = math.ceil(want / n_parts)                   # extra for the requests / sequences the merge drops
     cmds = []
     for i in range(n_parts):
-        out = parts / f"part_r{round_no}_{i:02d}.jsonl"
+        out = parts / f"part_r{round_no}_{i:03d}.jsonl"
         if out.exists():
             continue
-        seed = 1000 + 100 * round_no + i
+        seed = 1000 + 1000 * round_no + i
         cmds.append(([sys.executable, str(TRAINING / "gen_dataflow.py"), str(cat), str(schema), str(out), str(each),
-                      str(seed)], parts / f"part_r{round_no}_{i:02d}.log"))
+                      str(seed)], parts / f"part_r{round_no}_{i:03d}.log"))
     if cmds:
         log(f"   generating {len(cmds)} part(s) of {each:,} records with {workers} process(es) ...")
         run_parallel(cmds, workers, "generate")
@@ -168,7 +175,8 @@ def main(argv=None):
     ap.add_argument("--rpa", default=str(RPA_DEFAULT))
     ap.add_argument("--total", type=int, default=150000, help="new data-flow records (1.5 lakh)")
     ap.add_argument("--examples-total", type=int, default=150000, help="rows in the new examples file")
-    ap.add_argument("--per-seq", type=int, default=60, help="at most this many records with one action sequence")
+    ap.add_argument("--per-seq", type=int, default=250, help="at most this many records with one action sequence "
+                    "(the generator makes about 3,500 different sequences: 250 lets 1.5 lakh through, 60 stops near 95k)")
     ap.add_argument("--val", type=int, default=600, help="at most this many held-out validation records")
     ap.add_argument("--workers", type=int, default=0, help="parallel processes (0: CPU cores - 1, at most 8)")
     ap.add_argument("--base-examples", default="", help="default: sft/examples.jsonl (the installed model's)")
@@ -205,14 +213,16 @@ def main(argv=None):
     rec_f = big / "records.jsonl"
     if not rec_f.exists():
         log("\n[1/6] generating records (rule-based generator, every record checked)")
+        need = None
         for round_no in range(4):
-            generate(big, cat, schema, a.total, workers, a.per_seq, round_no)
+            generate(big, cat, schema, a.total, workers, a.per_seq, round_no, need)
             log("[2/6] merging: one record per request, at most "
                 f"{a.per_seq} per action sequence")
             recs, n_seq = merge(big, a.total, a.per_seq)
             log(f"   {len(recs):,} of {a.total:,} records ({n_seq:,} different action sequences)")
             if len(recs) >= a.total:
                 break
+            need = a.total - len(recs)
         else:
             raise SystemExit(f"only {len(recs):,} different records after 4 rounds: lower --total or raise --per-seq")
         write_jsonl(rec_f, recs)
@@ -240,19 +250,19 @@ def main(argv=None):
     shards = big / "shards"
     shards.mkdir(exist_ok=True)
     train = None
-    n_shards = max(workers, 4)
+    n_shards = max(workers, 4, math.ceil(count_lines(tr_f) / PART_ROWS))   # small shards: a stop redoes little
     cmds = []
     for i in range(n_shards):
-        od = out_train / f"s{i:02d}"
+        od = out_train / f"s{i:03d}"
         if (od / "done").exists():
             continue
-        sf = shards / f"s{i:02d}.jsonl"
+        sf = shards / f"s{i:03d}.jsonl"
         if not sf.exists():
             train = train if train is not None else read_jsonl(tr_f)
             write_jsonl(sf, train[i::n_shards])
         cmds.append(([sys.executable, str(TRAINING / "render_dataflow.py"), str(sf), str(sft), str(od),
                       "--name", "part.jsonl", "--base-examples", str(base_ex), "--index-records", str(ix_f)],
-                     shards / f"render_s{i:02d}.log"))
+                     shards / f"render_s{i:03d}.log"))
     if not (out_val / "done").exists():
         cmds.append(([sys.executable, str(TRAINING / "render_dataflow.py"), str(va_f), str(sft), str(out_val),
                       "--name", "part.jsonl", "--base-examples", str(base_ex), "--index-records", str(ix_f)],
@@ -275,7 +285,7 @@ def main(argv=None):
     n_rows = 0
     with open(tmp, "w", encoding="utf-8") as fo:
         for i in range(n_shards):
-            with open(out_train / f"s{i:02d}" / "part.jsonl", encoding="utf-8") as fi:
+            with open(out_train / f"s{i:03d}" / "part.jsonl", encoding="utf-8") as fi:
                 for l in fi:
                     if l.strip():
                         fo.write(l if l.endswith("\n") else l + "\n")

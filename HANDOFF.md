@@ -79,6 +79,20 @@ Laptop script `RUN_ROUND2B.ps1` (kit `round2b_laptop.zip`, built from this branc
 examples file as the installed v7 (`sft\examples.jsonl`; round 2's bigger one is kept as `examples.dataflow.jsonl`
 for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `eval\new.json`. Next: read that zip.
 
+## Flow refiner and round 2c (7 Dec): kits sent, run order 2b -> refiner -> 2c
+
+- `training/flow_refine.py` (called from `repair.repair`, off with `OOA_REFINE=0`): adds missing email / database /
+  file-transfer connect steps, `datatable/to_records` before a list loop over a Table, uses the loop item when the
+  loop's steps used a lookalike input, unwraps loops that never use their item, removes empty loops / ifs. No change
+  to any of 2,907 generated flows. Kit `refiner_score.zip` (`training/local/score_refiner.py`): installed v7 scored
+  with the refiner off and on, same 84 requests -> `refiner_results.zip`. `eval_pc` cache key now includes the
+  refiner code, so v7 is rescored once the refiner is on.
+- Round 2c kit `round2c_laptop.zip` (script copy in `training/local/round2c/`): `make_big_dataflow.py` makes 150k
+  data-flow records in 4k-row parts (the generator slows down quadratically in one big run: 3k 43 s, 6k 174 s),
+  `--per-seq 250` (the generator reaches about 3-4k different action sequences; 60 would stop near 95k), small
+  render shards; 12k records end to end in 100 s on 4 cores. Then `train_pc --recipe 2c` (9,000 steps, lr 0.08,
+  best chunk kept) and the eval. Waiting for `round2b_results.zip`, `refiner_results.zip`, `round2c_results.zip`.
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.
