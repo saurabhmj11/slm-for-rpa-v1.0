@@ -99,6 +99,24 @@ def run_parallel(cmds, workers, what):
                 log(f"   {what}: {Path(logf).stem} done ({len(pending) + len(running)} to go)")
 
 
+def swap_apps(recs, cat, schema, share, seed=2026):
+    """About share of the flow records become the same process in another app (app_swap.swap: checked flows); the
+    request is changed with the flow, so it stays one record per request."""
+    import random
+    sys.path.insert(0, str(TRAINING))
+    import ooa_reward as R
+    import app_swap
+    R.configure(str(cat), str(schema))
+    rng, out, kinds = random.Random(seed), [], Counter()
+    for r in recs:
+        new = app_swap.swap(r, rng, R._CAT) if r.get("flow") is not None and rng.random() < share else None
+        out.append(new or r)
+        if new:
+            kinds[new["swap"]] += 1
+    log(f"   app swaps: {sum(kinds.values()):,} records ({', '.join(f'{k} {v:,}' for k, v in kinds.most_common())})")
+    return out
+
+
 PART_ROWS = 4000
 
 
@@ -177,6 +195,8 @@ def main(argv=None):
     ap.add_argument("--examples-total", type=int, default=150000, help="rows in the new examples file")
     ap.add_argument("--per-seq", type=int, default=250, help="at most this many records with one action sequence "
                     "(the generator makes about 3,500 different sequences: 250 lets 1.5 lakh through, 60 stops near 95k)")
+    ap.add_argument("--swap", type=float, default=0.4, help="share of records turned into the same process in another app "
+                    "(Outlook / Gmail / Teams / Slack / Google Sheets; training/app_swap.py)")
     ap.add_argument("--val", type=int, default=600, help="at most this many held-out validation records")
     ap.add_argument("--workers", type=int, default=0, help="parallel processes (0: CPU cores - 1, at most 8)")
     ap.add_argument("--base-examples", default="", help="default: sft/examples.jsonl (the installed model's)")
@@ -196,7 +216,7 @@ def main(argv=None):
         if not p.exists():
             raise SystemExit(f"not found: {what} ({p})")
     t0 = time.time()
-    plan = {"total": a.total, "examples_total": a.examples_total, "per_seq": a.per_seq, "val": a.val,
+    plan = {"total": a.total, "examples_total": a.examples_total, "per_seq": a.per_seq, "val": a.val, "swap": a.swap,
             "base_examples": str(base_ex), "base_examples_rows": count_lines(base_ex)}
     manifest_f = big / "manifest.json"
     manifest = json.loads(manifest_f.read_text(encoding="utf-8")) if manifest_f.exists() else {}
@@ -225,6 +245,8 @@ def main(argv=None):
             need = a.total - len(recs)
         else:
             raise SystemExit(f"only {len(recs):,} different records after 4 rounds: lower --total or raise --per-seq")
+        if a.swap > 0:
+            recs = swap_apps(recs, cat, schema, a.swap)
         write_jsonl(rec_f, recs)
         manifest["sequences"] = n_seq
         manifest["records"] = len(recs)
