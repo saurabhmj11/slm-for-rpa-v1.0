@@ -93,6 +93,22 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
   render shards; 12k records end to end in 100 s on 4 cores. Then `train_pc --recipe 2c` (9,000 steps, lr 0.08,
   best chunk kept) and the eval. Waiting for `round2b_results.zip`, `refiner_results.zip`, `round2c_results.zip`.
 
+## Launch kit results and round 2d (7 Dec): kit sent, waiting for `round2d_results.zip`
+
+- Launch kit results: 2c2 54/84 vs v7 50/84 (sign test p = 0.39, not proven); layers on vs off 50 vs 48; median
+  2.2 s per request. Long requests (set 3) 3/24: the model fits its ~3,300 action sequences and does not compose new
+  ones (36 of 54 missing actions were in the prompt). Notes: `rpa model/notes/stage4_llm_pipeline_comparison.md`,
+  `stage5_rpa_models_study.md` (UiPath and others; no 3B pretraining; RL skipped at 72M).
+- Fixes: flows stop at the closing brace (`JsonTracker.closed`, `extract_json` raw_decode); scoring now runs the
+  app's own mode (`OOA_EVAL_MODE`, default auto: the step builder never ran in earlier scores).
+- `training/compose_flows.py`: joins 2-3 checked flows from different families (checker + refiner + strict data-flow
+  check). Family pairs held out by hash: 6% test (`eval/compose_requests.jsonl`, 150 requests), 6% validation.
+  Benchmark is now 289 requests (`eval_pc --per-set 0`), with recall-in-order as partial credit.
+- Round 2d kit `round2d_kit.zip` (`training/local/launch/`): integration check; 2c2 vs installed on all 289 (auto
+  mode, install if better); `make_compose_data.py` (60k composed, base = `examples.big.jsonl`); `train_pc --recipe 2d`
+  (4,000 steps, 45% composed rows, validation on held-out pairs); 2d vs installed (install if better).
+- Caveat: the composed benchmark uses the generator's wording style.
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.

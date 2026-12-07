@@ -1,39 +1,38 @@
-Launch kit on the laptop (RTX 4060): one command, about 8-10 hours in all (best overnight)
-=======================================================================================
+Round 2d kit on the laptop (RTX 4060): one command, about 6-9 hours in all (best overnight)
+=========================================================================================
 
-This REPLACES the old round2c_laptop.zip (do not run that one: it was made before the app swaps, the action hints,
-the action graph and the refiner fixes). One job at a time: the script stops if training, scoring or the assistant is
-running in another window.
+Run this AFTER the launch kit (it needs that kit's 2c2 data and 2c2 model). One job at a time: the script stops if
+training, scoring or the assistant is running in another window.
 
-What it does (nothing is installed: the assistant keeps using v7 until we have checked the scores)
-  A. Integration check (2-5 min): starts the assistant the platform calls, waits for the model, checks the token
-     guard and the version route, sends 3 real requests the way the platform does (/v1/chat/completions), checks
-     every reply carries the machine-readable result, prints the time per request, stops it.
-  B. v7 with the new assistant layers ON (flow refiner + action hints + action graph) and OFF, on the same 84 test
-     requests, with the time per request and model calls per request (about 1 hour each).
-     -AllLayers also scores each layer on its own (2 more hours).
-  C. Round 2c2: 1,50,000 new data-flow examples made by the rule-based generator (no AI model), 40% of them the same
-     process in another app (Outlook / Gmail / Teams / Slack / Google Sheets); a gentle 6,000-step refine of v7
-     (12 chunks, the best chunk kept; if none beats v7 it says so and stops); then its score against v7, both with
-     the layers on.
-  D. Packs logs, scores, timings and per-request answers into launch_results.zip (a few MB, no model).
+Why: the model knows its ~3,300 process shapes but fails new combinations of steps it knows (long requests: 3 of 24
+right). Round 2d trains on processes made by joining two or three checked processes into one, so it sees many more
+shapes. The score now also runs the app's own mode (plan + step builder), which earlier scores never used.
 
-Time: A 5 min, B about 2 hours, data 20-60 min, training about 4-5 hours, scoring about 1-2 hours.
-Disk: about 4 GB free. An old round-2c data folder (made without app swaps) is moved aside to
-train_data\dataflow_big_noswap (you can delete it afterwards).
+What it does
+  A. Integration check (2-5 min): starts the assistant the platform calls, checks it, sends 3 real requests, stops it.
+  B. 2c2 against v7 on the FULL benchmark: 289 requests (sets 1-3, all 80 beginner requests, 150 composed long
+     processes made from step combinations held out of all training). The better model is INSTALLED (the old one is
+     kept in nanochat_base\old_model_<date>; v7 is also backed up beside the kit folder).
+  C. Round 2d: 60,000 composed processes (no AI model; every one passes the platform checker), then a gentle
+     4,000-step refine of the installed model (8 chunks, the best chunk kept; if none beats the start it says so).
+  D. 2d against the installed model on the same 289 requests; installed only if better.
+  E. Packs logs, scores and per-request answers into round2d_results.zip (a few MB, no model).
+
+Time: A 5 min, B about 1-3 hours, data 20-60 min, training about 3 hours, D about 1-3 hours.
+Disk: about 3 GB free.
 
 Steps
-1. Unzip launch_kit.zip anywhere (for example on the Desktop).
+1. Unzip round2d_kit.zip anywhere (for example on the Desktop).
 2. Close the assistant if it is running. Plug in the charger. Set Windows to never sleep while plugged in.
-3. Open PowerShell in the unzipped launch_kit folder (Shift + right-click > Open PowerShell window here) and run:
+3. Open PowerShell in the unzipped round2d_kit folder (Shift + right-click > Open PowerShell window here) and run:
 
    powershell -ExecutionPolicy Bypass -File .\RUN_LAUNCH.ps1
 
    v7 folder somewhere else?       add  -Kit "D:\path\v7_laptop_kit"   (the folder that holds "rpa model")
    Stopped part way?               run the same line again: finished steps are skipped
-   Only check + layer scores?      add  -SkipTrain      (about 2 hours)
-   Skip the layer scores?          add  -SkipLayers
-   Train a new 2c2 run?            add  -Restart
+   Only the check + full score?    add  -SkipTrain      (about 2-3 hours)
+   Score but never install?        add  -NoInstall
+   Train a new 2d run?             add  -Restart
 
 4. While it trains, watch "validation bpb after chunk N": it should go DOWN from the start value.
-5. At the end, upload the launch_results.zip it prints.
+5. At the end, restart the assistant and upload the round2d_results.zip it prints.

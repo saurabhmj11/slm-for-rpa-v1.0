@@ -1,9 +1,9 @@
-"""Build launch_kit.zip: RUN_LAUNCH.ps1 + READ_ME_FIRST.txt + the code files the laptop's v7 folder needs, under
+"""Build round2d_kit.zip: RUN_LAUNCH.ps1 + READ_ME_FIRST.txt + the code files the laptop's v7 folder needs, under
 "rpa model/" (the script copies them over the v7 folder; the laptop keeps its own model, data and catalog).
 
     python training/local/launch/build_kit.py OUT_DIR
 
-Only code and the action graph go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
+Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
 from pathlib import Path
 
@@ -12,7 +12,7 @@ RPA = HERE.parent.parent.parent
 CODE = [("serving", "*.py"), ("assistant", "*.py"),
         ("assistant/static", "*"), ("training", "*.py"), ("training/dataflow_families", "*.py"),
         ("training/local", "*.py"), ("training/pretrain", "*.py"), ("eval", "*.py")]
-FILES = ["data/action_graph.json"]
+FILES = ["data/action_graph.json", "eval/compose_requests.jsonl"]
 SKIP = ("__pycache__",)
 
 
@@ -37,13 +37,13 @@ def crlf(b):
 def main(argv):
     out = Path(argv[0] if argv else ".").resolve()
     out.mkdir(parents=True, exist_ok=True)
-    z = out / "launch_kit.zip"
+    z = out / "round2d_kit.zip"
     n = 0
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt"):          # Windows line endings for PowerShell / Notepad
-            zf.writestr(f"launch_kit/{name}", crlf((HERE / name).read_bytes()))
+            zf.writestr(f"round2d_kit/{name}", crlf((HERE / name).read_bytes()))
         for p in files():
-            zf.write(p, f"launch_kit/rpa model/{p.relative_to(RPA).as_posix()}")
+            zf.write(p, f"round2d_kit/rpa model/{p.relative_to(RPA).as_posix()}")
             n += 1
     print(f"{z} ({z.stat().st_size / 1e6:.1f} MB, {n} code files)")
     return 0

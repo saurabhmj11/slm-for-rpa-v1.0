@@ -8,7 +8,7 @@ Writes into train_data/sft_render:
     compose_train.jsonl     the training rows (round 2d gives them about 45% of its steps)
     val_compose.jsonl       held-out validation rows from VALIDATION family pairs (picks the best chunk; never the
                             test pairs of eval/compose_requests.jsonl)
-    examples.compose.jsonl  the examples file the 2d model is served and trained with: the current examples.jsonl +
+    examples.compose.jsonl  the examples file the 2d model is served and trained with: 2c2's examples.big.jsonl +
                             --index composed requests
 Resumable: each part is skipped when its file is there (folder train_data/compose)."""
 import argparse, json, math, os, sys, time
@@ -44,7 +44,9 @@ def main(argv=None):
     cat = sft / "catalog.jsonl"
     schema = rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json"
     src = rpa / "train_data" / "dataflow_big" / "train_records.jsonl"
-    base_ex = sft / "examples.jsonl"
+    base_ex = sft / "examples.big.jsonl"                   # 2c2's examples file (examples.jsonl may already be the 2d one)
+    if not base_ex.exists():
+        base_ex = sft / "examples.jsonl"
     for what, p in (("the 2c2 records (run the 2c2 data step first)", src), ("the catalog", cat),
                     ("the flow schema", schema), ("the examples file", base_ex), ("the render settings", sft / "render_report.json")):
         if not p.exists():
