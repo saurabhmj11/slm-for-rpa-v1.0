@@ -51,6 +51,21 @@ Linux GPU pod (RunPod): `runpod_v7.sh` stages setup / pretrain / finetune / eval
 - v7 installed on the laptop with `eval_pc.py --install`: `nanochat_base\chatsft_checkpoints\d8\model_001500.pt` + `meta_001500.json`, catalog and examples in `sft\`. Training output in `local_run\full_v7\chunks\chunk_007\`.
 - The owner copied the code, the model and the run folders to Google Drive (folder id kept out of the repo).
 
+## Round 2 refine on the laptop (7 Dec): worse, not installed
+
+The owner ran a round-2 kit (`RUN_ON_LAPTOP.ps1`, from another session; not in this repo) on the laptop: refine mode
+from the installed v7 (step 12000), 2,500 steps x 32,768 tokens at window 4096, lr 0.35 constant for chunks 1-5 then
+down to 0 by chunk 10, fresh optimizer, slot dropout 3%, 81.1M-token mixture (v5_train 5.6 views per row,
+session_train 5.4, clarify 2.2, decomposition 2.4). About 2.5 s/step, 1 h 44 min.
+
+- SFT validation bpb rose: 0.0788 (start) -> 0.095-0.12 in chunks 1-3 -> 0.0877 at the end; training loss fell to
+  0.014. Overfitting / forgetting from too high a learning rate on an already fine-tuned model plus repeated small files.
+- Eval on the same 84 requests: installed v7 48/84 right, 76 verified (set 1 16/20, set 2 13/15, set 3 2/24,
+  beginner 17/25); round-2 model 41/84 right, 62 verified (17/20, 12/15, 0/24, 12/25). Many fast FAILs (0.2-1.3 s)
+  on short set-1/2 and beginner requests. Not installed; kept in `local_run\refine\chunks\chunk_009`.
+- Next refine, if any: lr 0.05-0.1, about 500 steps, cap views per row at about 2, keep the best-validation chunk;
+  look at the round-2 `*.rows.json` to see what the fast FAILs output.
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.
