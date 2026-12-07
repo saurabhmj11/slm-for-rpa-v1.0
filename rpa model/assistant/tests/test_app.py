@@ -302,15 +302,18 @@ def test_bad_content_length():
 
 
 def test_build_not_tried_is_said_plainly():
-    """Fix: a request the Router skips (over 6 steps) said 'failed the checker' though the model never ran."""
+    """A long request (7 steps): with no cloud fallback the local model always tries (ooa_server: simple = True when
+    escalation is off), and the answer says plainly that it tried and failed, never 'not tried'. Over 500
+    characters the request is refused before any model runs."""
     calls = len(STATE["app"].model.calls)
     req = ("Read a CSV file, then sort it, then filter it, then dedupe it, then write it, then email it, "
            "then log it.")
     st, r = call("POST", "/api/build", {"request": req})
     assert st == 200, r
-    assert r["verified"] is False and r["model_tried"] is False and r["attempts"] == [], r
-    assert "not tried" in r["reason"] and "smaller" in r["reason"], r["reason"]
-    assert len(STATE["app"].model.calls) == calls          # the model really was not called
+    assert r["verified"] is False and r["model_tried"] is True and r["attempts"], r
+    assert "not tried" not in r["reason"] and "could not produce" in r["reason"], r["reason"]
+    assert len(STATE["app"].model.calls) > calls           # the model really was called
+    calls = len(STATE["app"].model.calls)
     st, r = call("POST", "/api/build", {"request": "Read a text file. " * 40})   # over 500 characters
     assert st == 400 and "500" in r["error"], r
     st, r = call("POST", "/api/build", {"request": GOOD})

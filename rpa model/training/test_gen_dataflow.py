@@ -1,5 +1,6 @@
 """StrictCheck must reject the mistakes the complex-task test found (26 Nov 2026) and pass the correct shape.
 Run: python test_gen_dataflow.py   (from training/)"""
+import os
 import sys
 from pathlib import Path
 
@@ -8,7 +9,8 @@ sys.path.insert(0, str(HERE))
 import gen_dataflow as G   # noqa: E402
 
 ROOT = HERE.parent
-CAT = G.Checker(str(ROOT / "data" / "catalog" / "catalog.jsonl"), str(ROOT / "platform" / "contracts" / "flow-schema" / "flow.v1.json")).cat
+SCHEMA = os.environ.get("OOA_SCHEMA") or str(ROOT / "platform" / "contracts" / "flow-schema" / "flow.v1.json")
+CAT = G.Checker(str(ROOT / "data" / "catalog" / "catalog.jsonl"), SCHEMA).cat
 CHECK = G.StrictCheck(CAT)
 
 
