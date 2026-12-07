@@ -193,7 +193,13 @@ def extract_json(text):
     text = R.clean(text).strip()
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
     i, j = text.find("{"), text.rfind("}")
-    return text[i:j + 1] if i != -1 and j > i else text
+    if i == -1 or j <= i:
+        return text
+    try:                       # the first complete object: text the model wrote after its flow does not spoil it
+        _obj, end = json.JSONDecoder().raw_decode(text, i)
+        return text[i:end]
+    except ValueError:
+        return text[i:j + 1]
 
 
 def parse_messages(messages):

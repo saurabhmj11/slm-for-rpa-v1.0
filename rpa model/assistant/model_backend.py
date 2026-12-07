@@ -436,6 +436,8 @@ class NanochatLocal:
             return prefix + self.tok.decode(ids)
         stream = self.engine.generate(prompt, num_samples=1, max_tokens=max_tokens,
                                       temperature=temperature, top_k=50, seed=seed)
+        import constrained as C
+        tracker, gate = C.JsonTracker(), C.FlowGate()
         for column, _ in stream:
             tok = column[0]
             if tok == self.assistant_end or tok == self.bos:
@@ -447,8 +449,11 @@ class NanochatLocal:
             if g is not None and g.push(tok):
                 reason = ("plan: " if g.kind == "plan" else "loop: ") + g.reason
                 break
+            tracker.feed(gate.feed(self._decode1(tok)))
+            if tracker.closed:              # the flow JSON is complete
+                reason = "end"
+                break
             if flow:
-                import constrained as C
                 if C.not_a_flow(out, lambda t: self.tok.decode([t]), prefix):
                     reason = "not a flow"
                     break

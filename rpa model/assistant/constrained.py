@@ -27,6 +27,7 @@ class JsonTracker:
         self.esc = False
         self.buf = ""
         self.role = None         # "key" | "val"
+        self.closed = False      # the top-level object (the whole flow) has been closed: the answer is complete
 
     def feed(self, text):
         for c in text:
@@ -60,12 +61,16 @@ class JsonTracker:
         if c in " \t\r\n":
             return
         if c in "{[":
+            if self.closed:          # text after the finished flow: not tracked
+                return
             pkey = top["key"] if top is not None and top["t"] == "o" else None
             self.stack.append({"t": "o" if c == "{" else "a", "key": None, "expect": "key" if c == "{" else "value",
                                "vals": {}, "keys": set(), "pkey": pkey})
         elif c in "}]":
             if self.stack:
                 self.stack.pop()
+                if not self.stack:
+                    self.closed = True
             if self._top() is not None:
                 self._top()["expect"] = "comma"
         elif c == '"':
@@ -295,6 +300,9 @@ def generate(model, prompt_ids, constraint, max_tokens, temperature, top_k, seed
                 break
             out.append(nxt)
             tracker.feed(gate.feed(decode(nxt)))
+            if tracker.closed:          # the flow JSON is complete: whatever the model writes next is thrown away
+                reason = "end"
+                break
             if flow and not_a_flow(out, decode, prefix):
                 reason = "not a flow"
                 break
@@ -562,6 +570,9 @@ def generate_batch(model, rows, stop_ids, decode, first_k=256, deadline=None):
                     continue
                 r.out.append(t)
                 trackers[b].feed(gates[b].feed(decode(t)))
+                if trackers[b].closed:      # the flow JSON is complete: the row stops and frees its batch slot
+                    r.reason, r.done = "end", True
+                    continue
                 if r.flow and not_a_flow(r.out, decode, r.prefix):
                     r.reason, r.done = "not a flow", True
                     continue
