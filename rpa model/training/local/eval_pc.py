@@ -90,6 +90,14 @@ def file_id(p):
     return f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
 
 
+def content_id(p):
+    """A file's content hash (line endings ignored), or "-"."""
+    p = Path(p)
+    if not p.exists():
+        return "-"
+    return hashlib.sha1(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+
+
 # ---------------------------------------------------------------------------------- scoring (one model per process)
 def score_main(a):
     """Load one model, run the rows through the full assistant, write {id: result} to --out as it goes."""
@@ -248,10 +256,14 @@ def start_pack(rpa, st, data, tok):
 
 def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, work):
     """Scores of a model that is not new (installed / start), cached in local_run/eval_cache.json by model file,
-    catalog, examples, prompt format and retries."""
+    catalog, examples, prompt format, retries and the repair code (flow refiner on / off): a code change rescores."""
     cache_f = Path(rpa) / "local_run" / "eval_cache.json"
-    key = hashlib.sha1(json.dumps([file_id(Path(root) / "chatsft_checkpoints" / "d8" / f"model_{step:06d}.pt"),
-                                   file_id(cat), file_id(ex) if ex else "-", fmt, a.retries]).encode()).hexdigest()[:16]
+    parts = [file_id(Path(root) / "chatsft_checkpoints" / "d8" / f"model_{step:06d}.pt"),
+             file_id(cat), file_id(ex) if ex else "-", fmt, a.retries]
+    refine = Path(rpa) / "training" / "flow_refine.py"
+    if refine.exists():          # older caches (no refiner) keep their key; with it, its code and switch count too
+        parts += [content_id(refine), content_id(Path(rpa) / "training" / "repair.py"), os.environ.get("OOA_REFINE", "1")]
+    key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     cache = json.loads(cache_f.read_text(encoding="utf-8")) if cache_f.exists() else {}
     out_f = Path(work) / (label.replace(" ", "_") + ".json")
     out_f.write_text(json.dumps({k: v for k, v in cache.get(key, {}).items() if k in ids}), encoding="utf-8")
