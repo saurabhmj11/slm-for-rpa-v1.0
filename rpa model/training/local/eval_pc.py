@@ -141,7 +141,7 @@ def score_main(a):
             right, outcome = bool(res.get("verified")) and B.in_order(row["must"], got), ""
         got = actions(res["flow"]) if res.get("verified") else []
         out[rid] = {"set": label, "right": right, "verified": bool(res.get("verified")), "outcome": outcome,
-                    "seconds": round(time.time() - t0, 1), "actions": got[:8],
+                    "seconds": round(time.time() - t0, 1), "actions": got,
                     "question": (res.get("question") or "")[:120]}
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
