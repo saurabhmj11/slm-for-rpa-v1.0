@@ -140,7 +140,7 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 
 ## Plan
 
-Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
+Round 2e plan from the 2d results: `rpa model/notes/ROUND_2E_PLAN.md`. Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
 
 ## Waiting on the owner
 
