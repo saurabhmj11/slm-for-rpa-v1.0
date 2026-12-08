@@ -181,10 +181,23 @@ def run_scoring(rpa, name, model_root, catalog, examples, fmt, rows, minutes, re
            "--rows", str(rows_f), "--minutes", str(minutes), "--retries", str(retries), "--platform", str(platform),
            "--out", str(out), "--threads", str(threads)]
     r = subprocess.run(cmd, env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))
-    res = json.loads(Path(out).read_text(encoding="utf-8")) if Path(out).exists() else {}
-    if r.returncode != 0 and not res:
-        raise SystemExit(f"scoring {name} failed (see above)")
+    res = _read_scores(out)
+    if r.returncode != 0:            # crashed or stopped: never a result to decide on (the time limit exits 0)
+        raise ScoringStopped(name, r.returncode, len(res))
     return res
+
+
+class ScoringStopped(SystemExit):
+    def __init__(self, name, code, done):
+        super().__init__(f"scoring {name} stopped (exit {code}) after {done} request(s): the scores so far are kept; "
+                         "run again to continue")
+
+
+def _read_scores(p):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8")) if Path(p).exists() else {}
+    except ValueError:                # a file cut off by a crash
+        return {}
 
 
 def summarize(res, ids):
@@ -302,10 +315,15 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
     cache = json.loads(cache_f.read_text(encoding="utf-8")) if cache_f.exists() else {}
     out_f = Path(work) / (label.replace(" ", "_") + ".json")
     out_f.write_text(json.dumps({k: v for k, v in cache.get(key, {}).items() if k in ids}), encoding="utf-8")
-    res = run_scoring(rpa, label, root, cat, ex, fmt, rows, a.minutes, a.retries, platform, out_f, a.threads)
-    cache[key] = dict(cache.get(key, {}), **res)
-    cache_f.parent.mkdir(parents=True, exist_ok=True)
-    cache_f.write_text(json.dumps(cache), encoding="utf-8")
+    try:
+        res = run_scoring(rpa, label, root, cat, ex, fmt, rows, a.minutes, a.retries, platform, out_f, a.threads)
+    finally:          # what was scored before a crash / stop is kept: a rerun scores only the rest
+        cache = _read_scores(cache_f)
+        cache[key] = dict(cache.get(key, {}), **_read_scores(out_f))
+        cache_f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache), encoding="utf-8")
+        os.replace(tmp, cache_f)
     return res
 
 
@@ -390,8 +408,9 @@ def compare_main(a):
     scores = {}
     for label, (root, cat, ex, fmt, step) in packs.items():
         scores[label] = score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, work)
-    new = run_scoring(rpa, "new model", work / "new", data / "catalog.jsonl", data / "examples.jsonl", "context",
-                      rows, a.minutes, a.retries, platform, work / "new.json", a.threads)
+    # the new model is cached like the others (its copy keeps the file's size and time): a crash loses nothing
+    new = score_cached(rpa, "new model", work / "new", data / "catalog.jsonl", data / "examples.jsonl", "context",
+                       nstep, rows, ids, a, platform, work)
 
     both = [i for i in ids if i in new and all(i in sc for sc in scores.values())]
     print(f"\n== results on the {len(both)} requests {'all models' if packs else 'the new model'} finished")

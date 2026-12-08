@@ -126,7 +126,9 @@ def join_flows(flows):
             if not isinstance(v, dict) or v.get("name") not in names:
                 continue
             mine = names[v["name"]]
-            if v.get("direction") == "input" and mine.get("direction") == "input" and v.get("type") == mine.get("type"):
+            same = (v.get("description") or "").strip().lower() == (mine.get("description") or "").strip().lower()
+            if v.get("direction") == "input" and mine.get("direction") == "input" and v.get("type") == mine.get("type") \
+                    and same:
                 f["variables"].remove(v)            # the same input (a folder, a recipient ...): asked once
                 continue
             new = v["name"] + f"_{k}"
@@ -150,7 +152,7 @@ def join_flows(flows):
         out["steps"].extend(f["steps"])
     out["name"] = " and then ".join(str(f.get("name") or "") for f in flows)[:200]
     out["description"] = out["name"]
-    out["id"] = re.sub(r"[^a-z0-9_]+", "_", out["name"].lower())[:80].strip("_") or "composed_process"
+    out["id"] = re.sub(r"[^a-z0-9_]+", "_", out["name"].lower())[:64].strip("_") or "composed_process"   # schema: 1-64
     return out
 
 

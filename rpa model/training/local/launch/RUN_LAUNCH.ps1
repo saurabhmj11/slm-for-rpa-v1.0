@@ -149,7 +149,14 @@ Write-Step "3/8 A: integration check of the assistant endpoint"
 if ($LASTEXITCODE -ne 0) { Write-Host "integration check FAILED: the log is packed for us; the rest still runs" -ForegroundColor Yellow }
 
 # 4. B: 2c2 against v7 on the full benchmark; the better one is installed
-$Done2c2 = Join-Path $Out "eval_2c2_full\done.txt"
+$Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a score-only run never stands for an install
+$Done2c2 = Join-Path $Out "eval_2c2_full\$Mark"
+$s2 = Get-Content -LiteralPath (Join-Path $Rpa "local_run\refine2c2\state.json") -Raw | ConvertFrom-Json
+if ($s2.no_result -or -not $s2.result) {
+    Write-Host "4/8 B: the launch kit's 2c2 run has no model (no chunk beat v7): nothing to score; v7 stays" -ForegroundColor Yellow
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Done2c2) | Out-Null
+    "no 2c2 model" | Set-Content -LiteralPath $Done2c2
+}
 Cool 60
 if (-not (Test-Path -LiteralPath $Done2c2)) {
     Write-Step "4/8 B: 2c2 against the installed model on all 289 test requests, auto mode (about 1-3 hours)"
@@ -212,7 +219,7 @@ if (-not $SkipTrain) {
 
     # 7. D: 2d against the installed model
     if (-not $NoResult) {
-        if (-not (Test-Path -LiteralPath (Join-Path $Out "eval_2d\done.txt")) -or $Train) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Out "eval_2d\$Mark")) -or $Train) {
             Cool 120
             Write-Step "7/8 D: scoring 2d against the installed model on all 289 test requests (about 1-3 hours)"
             $EvalArgs = Eval-Args "local_run\refine2d\state.json"
@@ -221,7 +228,7 @@ if (-not $SkipTrain) {
             $rc = $LASTEXITCODE
             Save-Eval "eval_2d"
             if ($rc -eq 0) { New-Item -ItemType Directory -Force -Path (Join-Path $Out "eval_2d") | Out-Null
-                             "ok" | Set-Content -LiteralPath (Join-Path $Out "eval_2d\done.txt") }
+                             "ok" | Set-Content -LiteralPath (Join-Path $Out "eval_2d\$Mark") }
             else { Write-Host "scoring stopped (exit $rc): the log is still packed" -ForegroundColor Yellow }
         } else { Write-Host "2d scores already in $Out\eval_2d" }
     }

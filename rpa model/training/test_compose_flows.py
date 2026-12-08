@@ -29,6 +29,22 @@ def test_join_shares_inputs_renames_clashes_and_keeps_ids_unique():
     assert A["steps"][0]["id"] == "s1" and B["variables"][1]["name"] == "files"      # inputs not changed
 
 
+def test_inputs_with_the_same_name_but_another_meaning_are_kept_apart():
+    b = json.loads(json.dumps(B))
+    b["variables"][0]["description"] = "Archive folder."
+    f = C.join_flows([A, b])
+    names = [v["name"] for v in f["variables"]]
+    assert names.count("folder") == 1 and "folder_2" in names
+    assert f["steps"][2]["args"]["path"] == "$folder_2"
+
+
+def test_joined_id_fits_the_schema():
+    a, b = json.loads(json.dumps(A)), json.loads(json.dumps(B))
+    a["name"], b["name"] = "x" * 70, "y" * 70
+    f = C.join_flows([a, b])
+    assert 1 <= len(f["id"]) <= 64
+
+
 def test_two_flows_that_open_the_same_session_are_not_joined():
     c = {"steps": [{"id": "c", "action": "ooa.email/connect", "args": {}}], "variables": []}
     assert C.join_flows([c, c]) is None

@@ -501,6 +501,14 @@ def main(argv=None):
         state = {}
         if not a.check:
             shutil.rmtree(run_dir, ignore_errors=True)
+    if state and a.mode in ("topup", "refine") and not a.start and state.get("start_step") is not None:
+        _d8 = Path(state["start"]) / "chatsft_checkpoints" / "d8"
+        if newest(_d8) != state["start_step"]:       # the start folder now holds another model (an install since)
+            print(f"note: the run in progress started from step {state['start_step']}, but {_d8} now holds step "
+                  f"{newest(_d8)} (a model was installed since): a new run starts from it")
+            state = {}
+            if not a.check:
+                shutil.rmtree(run_dir, ignore_errors=True)
     if state and state.get("done"):                 # a chunk saved by an older version could be broken (nan)
         _last = run_dir / "chunks" / f"chunk_{state['done'] - 1:03d}"
         _st, _bad = model_health(_last, newest(_last))
