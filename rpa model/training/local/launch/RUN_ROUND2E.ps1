@@ -132,6 +132,8 @@ $env:PYTHONUNBUFFERED = "1"
 $env:OOA_REFINE = "1"; $env:OOA_HINTS = "1"; $env:OOA_GRAPH = "1"
 $env:OOA_EVAL_MODE = "auto"          # score exactly what the app does (plan + step builder on long requests)
 Remove-Item Env:OOA_INT8 -ErrorAction SilentlyContinue
+Remove-Item Env:OOA_SEED_OFFSET -ErrorAction SilentlyContinue
+$env:OOA_STEADY = "1"                # every scoring in this kit (also the 2e probe) without wall-clock limits
 # steady double scoring: no wall-clock limits, two runs with other seeds, a margin in both
 function Eval-Args([string]$state) {
     $a = @("training\local\eval_pc.py", "--run-state", $state, "--per-set", "0", "--minutes", $Minutes,
