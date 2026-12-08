@@ -41,3 +41,21 @@
   - The master optimizer commits give only marginal loss gains.
 - **Caution:** do not compare bpb across code from before and after 2ce972a. Never tune the generators, the RL prompt pool or the reward against the 24 long-request test prompts.
 - **Essays and talks** (Year in Review, Verifiability, Space of Minds, Animals vs Ghosts, Sequoia, YC keynote) and the Anthropic news are background reading only.
+
+## Update (8 Dec 2026, second pass): nanochat `experiment_refactor` details and what they mean for v7
+
+Sources read: commits 437943b (Sep 7, "one run.sh, packed shards, a thin SFT, a hard prune"), 61ac81c (Jul 4, smear
+gate deleted), c833469 (Aug 2, explorations), `dev/LOG.md` on that branch, Discussions #481 and #164. No Karpathy post
+on nanochat after Sep 7; his Nov posts (HackerTube, TristanTube, a US Civilization map built with Claude) are not
+about training. karpathy.bearblog.dev could not be reached from this session.
+
+| Finding (his numbers) | v7 today | Action |
+|---|---|---|
+| Value embeddings: alternating layers best; "any reduction (low-rank, sharing, projections) hurt" (#481) | ONE shared VE table (`ve_mode="shared"`) to cut tables from 67% to 21% | Test `ve_mode=per_layer` (shape B's per-layer variant is 78.5M) in round 2 on flow accuracy; his result is at GPT-2 scale, ours is a 72M model where the tables were the cost |
+| Smear gate deleted: worth ~1.4% compute at d24, 2.6% at d12, fading with scale (61ac81c) | smear kept | At 72M (smaller than d12) smear still helps: keep |
+| Backout: no improvement, +2 GB (#481) | kept | Low priority ablation |
+| Tokens:params ~10 compute-optimal, 12 slight overtrain; README fast run uses 8 | 20 (1.43B tokens) | Not undertrained; 10B-token pretraining is not the next lever |
+| SFT: warmdown ratio 0.5 best; init-lr-frac 0.8; warm-started optimizer "slightly better"; more epochs on the small skill sets (MMLU 1->3, GSM8K 2->4) (LOG 2026-02-16) | Same schedule (`train_pc.py`: 0.8, warmdown over the second half, optimizer loaded) | Already matched. Epochs: give the hard, small sets (long / composed flows) more views, not the big easy ones |
+| "Format primer": small models "do not do multiple choice without the primer" (README) | - | Same idea as #164's SimpleSpelling: short drill rows for the hard format (one step's JSON, plan line -> action) |
+| #164: template variety for prompts, explicit delimiters for hard tokens, an easier auxiliary task so the loss lands on the hard part, simulated mistakes with recovery, a data engine for failures | gen_fix has mistakes + recovery; composition generator in 2d | Build drills + data engine next |
+| Negative at his scale: MTP (+13 GB, no gain), softcap on relu², per-head Muon, attention / smear gates, learnable RMSNorm | MTP and gates off in plain v7 | Nothing to add |
