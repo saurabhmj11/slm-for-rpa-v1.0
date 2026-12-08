@@ -92,9 +92,14 @@ if (-not $tdr) { Write-Host "note: TdrDelay is not set: long GPU work can trip t
 
 # safe mode: GPU clock cap (needs an Administrator window), a temperature log every 15 s that survives a crash,
 # cool-down pauses between heavy steps and between training chunks
+# a logger or clock cap left by a run that was closed or crashed: removed first
+Get-CimInstance Win32_Process -Filter "Name='nvidia-smi.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like "*gpu_temps_*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+         [Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($admin) { & nvidia-smi -rgc 2>&1 | Out-Null }
 if (-not $FullSpeed) {
-    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-             [Security.Principal.WindowsBuiltInRole]::Administrator)
     if ($admin) {
         $r = & nvidia-smi -lgc 300,1500 2>&1
         if ($LASTEXITCODE -eq 0) { $script:Locked = $true; Write-Host "safe mode: GPU clock capped at 1500 MHz" }
@@ -119,6 +124,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Backup "model_012000.pt"))) {
 }
 Write-Host "v7 backup: $Backup"
 
+try {      # Ctrl+C or an early stop still removes the clock cap and stops the temperature log (finally, at the end)
 # 2. the new code into the v7 folder
 Write-Step "2/8 adding the kit's files"
 robocopy (Join-Path $Here "rpa model") $Rpa /E /NFL /NDL /NJH /NJS /NP | Out-Null
@@ -230,7 +236,9 @@ $Hist = Join-Path $Rpa "nanochat_base\topup_history.jsonl"
 if (Test-Path -LiteralPath $Hist) { Copy-Item -LiteralPath $Hist -Destination (Join-Path $Out "install_history.jsonl") -Force }
 $Zip = "$Out.zip"
 if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force }
-Compress-Archive -Path (Join-Path $Out "*") -DestinationPath $Zip
+try { Compress-Archive -Path (Join-Path $Out "*") -DestinationPath $Zip -ErrorAction Stop }
+catch { Write-Host "packing failed: $($_.Exception.Message). Zip the folder $Out by hand (right-click > Send to > Compressed folder)." -ForegroundColor Yellow }
 Write-Host "`nDONE." -ForegroundColor Green
 Write-Host "Upload this small file to Claude:  $Zip"
 Write-Host "Restart the assistant (start_assistant.bat) so it uses the installed model."
+} finally { End-Safe }
