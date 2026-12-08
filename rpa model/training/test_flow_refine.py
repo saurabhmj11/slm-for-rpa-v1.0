@@ -99,6 +99,45 @@ def test_loop_inside_a_loop_over_the_same_list_is_collapsed():
     assert acts(f["steps"]) == ["core/loop", "core/log"]
 
 
+def _read_dedupe(out_tbl):
+    return [{"id": "a", "action": "ooa.csv/read", "args": {"path": "C:\\t.csv"}, "out": {"table": "t"}},
+            {"id": "b", "action": "ooa.datatable/remove_duplicates", "args": {"table": "$t"}, "out": {"table": out_tbl}}]
+
+
+def test_a_block_written_twice_in_a_row_is_removed():
+    steps = _read_dedupe("clean") + [dict(x, id=x["id"] + "2") for x in _read_dedupe("clean")] + \
+        [{"id": "w", "action": "ooa.csv/write", "args": {"table": "$clean", "path": "C:\\o.csv"}}]
+    f = {"variables": [], "steps": steps}
+    notes = FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["ooa.csv/read", "ooa.datatable/remove_duplicates", "ooa.csv/write"]
+    assert any("written twice" in n for n in notes)
+
+
+def test_a_repeat_whose_own_output_is_used_later_is_kept():
+    steps = _read_dedupe("clean") + [dict(x, id=x["id"] + "2") for x in _read_dedupe("clean2")] + \
+        [{"id": "w", "action": "ooa.csv/write", "args": {"table": "$clean2", "path": "C:\\o.csv"}}]
+    f = {"variables": [], "steps": steps}
+    FR.refine(f, CAT)
+    assert len(acts(f["steps"])) == 5                       # removing it would break $clean2
+
+
+def test_same_action_with_other_inputs_is_not_a_repeat():
+    s1 = {"id": "a", "action": "ooa.file/copy", "args": {"source": "C:\\a.txt", "target": "D:\\"}}
+    s2 = {"id": "b", "action": "ooa.file/copy", "args": {"source": "C:\\b.txt", "target": "D:\\"}}
+    f = {"variables": [], "steps": [s1, s2]}
+    FR.refine(f, CAT)
+    assert len(f["steps"]) == 2
+
+
+def test_a_repeat_inside_a_loop_is_removed():
+    step = {"id": "m", "action": "ooa.file/move", "args": {"source": "$f", "target": "D:\\done"}}
+    loop = {"id": "l", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
+            "children": [step, dict(step, id="m2")]}
+    f = {"variables": [{"name": "files", "type": "List", "direction": "input"}], "steps": [loop]}
+    FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["core/loop", "ooa.file/move"]
+
+
 if __name__ == "__main__":                  # runs without pytest too: python training/test_flow_refine.py
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

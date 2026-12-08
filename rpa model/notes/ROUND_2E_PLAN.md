@@ -8,7 +8,7 @@ Installed: 2c2 (step 22000). Rules: own model only, one job at a time on the lap
 |---|---|---|
 | More composed data did not raise the score | 2d vs 2c2: 83 vs 83 of 289, 14 wins / 14 losses | Not "more of the same": target the measured failures |
 | Validation bpb does not predict the score | 2d validation 0.0378 -> 0.0147, score flat | Judge chunks and rounds by the assistant's score, not bpb |
-| The benchmark is noisy | same 2c2 model, 140 identical requests, 21 answers flipped (15%) | Fixed seeds, two runs, a gain must be 10+ of 289 |
+| The benchmark is noisy | same 2c2 model, 140 identical requests, 21 answers flipped (15%); the kit's code also changed between those two runs, so part of it is not noise. Seeds were already fixed: the noise comes from the wall-clock limits of smart / ultra | Steady scoring (no wall-clock limits), two runs with other seeds, a margin |
 | Long answers are too long and repeat | composed: 13.9 actions needed, 19.1 written; segments written twice | Check the pipeline (step builder / critic merging) first |
 | The end of a request is lost more | missed actions: 399 in the first half, 510 in the second | Train and check the LAST parts of a request |
 | Near-miss actions | extract_text for extract_tables, csv/write for write_to_file, query for execute | Contrast drills between look-alike actions |
@@ -30,19 +30,22 @@ Score 2d and 2c2 in fast mode (single answer, no step builder or critic):
 - 2d clearly better in fast mode -> the pipeline hides the gain: do step 2 first, then re-score 2d in auto mode.
 - 2d still ties -> composing must be taught differently: steps 3-4 carry 2e.
 
-### Step 1. Trustworthy scoring (code, no laptop time)
-- Fixed seeds for every sampled answer in scoring (best-of-N, step builder, retries), so a rerun of the same model
-  gives the same answers.
-- `--repeat 2`: score twice with two seed sets; report both and the mean; "better" only when both agree.
-- Report recall in order per set next to "right" (partial credit shows progress on long requests).
+### Step 1. Trustworthy scoring (DONE 9 Dec)
+- `eval_pc.py --steady`: no wall-clock limits while scoring (OOA_STEADY), so a busy CPU no longer changes answers.
+- `--repeat 2`: every model scored twice, the second time with other seeds (OOA_SEED_OFFSET); better only when it
+  wins both runs. `--margin 10`: at least 10 more right in every run. Each run cached apart; history records both.
+- Recall in order per set was already in the summary line.
 
-### Step 2. Pipeline fixes (code, no retraining)
-- Merge without repeats: when the step builder or critic adds a part whose actions (with the same inputs) are already
-  in the flow, drop it; collapse a segment written twice in a row.
-- Prefer the shorter flow on a coverage tie (today every tie goes to the step-built flow).
-- Near-miss guard: when the request names a thing ("table", "json", "insert") and the chosen action is a look-alike
-  that does not match it, offer the matching action in the candidates (catalog-name check, no model).
-- Re-score 2c2 and 2d with the fixes (two runs).
+### Step 2. Pipeline fixes (DONE 9 Dec, except the re-score)
+- flow_refine rule 6: a block of 1-6 steps written twice in a row with the same actions and inputs is removed when
+  nothing reads an output only the copy makes. Changes none of the 2,940 checked repo flows.
+- Near-miss guard (companion_hints): offers pdf/extract_tables when the request names a table in a PDF,
+  database/bulk_insert for a bulk insert / load into a table, excel/close when an Excel session is opened; each 100%
+  precision on the training flows. Rules for write_to_file, database/execute, list/add_item and file/get_name were
+  tried and dropped (0-16% precision).
+- Shorter flow on a coverage tie: NOT done; the measured rule (every tie to the step-built flow: 93 vs 89 gold
+  actions on set 3) stays until the steady re-score says otherwise.
+- Re-score 2c2 and 2d with the fixes: `--steady --repeat 2` (laptop).
 
 ### Step 3. Data for 2e (laptop CPU, about 2-3 h; `make_round2e_data.py` + new parts)
 Built already (pushed, tested, review-fixed):

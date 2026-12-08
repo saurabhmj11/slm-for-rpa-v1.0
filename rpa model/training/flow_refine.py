@@ -12,6 +12,10 @@ of them: no rule changes any of them), so it only touches flows that break a rul
               variable is replaced by the item; otherwise the loop is left as it is (the request asked for a loop).
 4. empty    : a core/loop or core/if with no steps inside (and no else) is removed.
 5. nested   : a loop whose only step is another loop over the same list -> the inner loop is kept, the outer one goes.
+6. repeats  : a block of 1-6 steps written twice in a row with the same actions and inputs (the step builder or the
+              critic built a part the flow already had) -> the second copy goes, when nothing outside it reads an
+              output only the second copy makes (so no reference breaks). Measured on the 2d composed answers
+              (8 Dec): 19.1 actions written for 13.9 needed, with whole segments repeated.
 
 refine(flow, cat, notes=None) -> notes; changes flow in place."""
 import json, re
@@ -241,10 +245,66 @@ def _outside_uses(outside_text, name, loop):
     return re.search(pat, outside_text) is not None or re.search(pat, json.dumps(loop.get("args", {}))) is not None
 
 
+MAX_REPEAT = 6
+
+
+def _sig(step):
+    """What a step does: its action and its inputs (ids, descriptions, notes and output names left out)."""
+    return json.dumps([step.get("action"), step.get("args", {}),
+                       [_sig(c) for b in _bodies(step) for c in b if isinstance(c, dict)]], sort_keys=True)
+
+
+def _outs(steps):
+    names = set()
+    for s in _walk(steps):
+        for v in (s.get("out") or {}).values() if isinstance(s.get("out"), dict) else ():
+            if isinstance(v, str):
+                names.add(v)
+        if s.get("action") == "core/loop" and isinstance((s.get("args") or {}).get("as"), str):
+            names.add(s["args"]["as"])
+    return names
+
+
+BODY_KEYS = ("children", "else", "finally", "default", "elseIf", "catch", "cases", "states")
+
+
+def _shallow(step):
+    """A step without its nested steps (those are walked one by one)."""
+    return {k: v for k, v in step.items() if k not in BODY_KEYS}
+
+
+def _drop_repeats(flow, nodes, notes):
+    """Rule 6, in every step list (top level and inside containers)."""
+    for n in nodes:
+        if isinstance(n, dict):
+            for b in _bodies(n):
+                _drop_repeats(flow, b, notes)
+    i = 0
+    while i < len(nodes):
+        for k in range(min(MAX_REPEAT, (len(nodes) - i) // 2), 0, -1):
+            first, second = nodes[i:i + k], nodes[i + k:i + 2 * k]
+            if not all(isinstance(x, dict) for x in first + second):
+                continue
+            if [_sig(x) for x in first] != [_sig(x) for x in second]:
+                continue
+            only_second = _outs(second) - _outs(first)
+            inside = [id(y) for y in _walk(nodes)]
+            rest = json.dumps({**flow, "steps": None}) + json.dumps(nodes[:i + k] + nodes[i + 2 * k:]) + \
+                json.dumps([_shallow(x) for x in _walk(flow.get("steps")) if id(x) not in inside])
+            if any(_uses(rest, v) for v in only_second):
+                continue
+            del nodes[i + k:i + 2 * k]
+            notes.append(f"removed {k} step(s) written twice in a row ({', '.join(x.get('action', '?') for x in first)})")
+            break
+        else:
+            i += 1
+
+
 def refine(flow, cat, notes=None, connects=True):
     notes = [] if notes is None else notes
     if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list):
         return notes
+    _drop_repeats(flow, flow["steps"], notes)
     _fix_lists(flow, flow["steps"], cat, notes, _types(flow, cat))
     if connects:            # not for one part of a flow built in parts: the merged flow gets them
         _add_connects(flow, cat, notes)
