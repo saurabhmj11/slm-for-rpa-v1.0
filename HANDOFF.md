@@ -109,6 +109,13 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
   (4,000 steps, 45% composed rows, validation on held-out pairs); 2d vs installed (install if better).
 - Caveat: the composed benchmark uses the generator's wording style.
 
+## Karpathy notes follow-up (8 Dec): reward without gold, diversity check
+
+- Best-of-N with a coverage pick already existed (ultra mode: `best_of=4`, `Router._best_sample` by `step_builder.coverage`), so nothing new there.
+- `ooa_reward.score(text, request=..., index=...)`: with no gold flow, `match` is request coverage (`ooa_reward.coverage`: share of the request's action clauses that `ooa_format.uncovered_clauses` finds covered) and the result lists `uncovered`. Old calls are unchanged. On the test sets' own must actions coverage averages 0.86-1.00 (strict critic, some false misses), the first half of them 0.46-0.76, one unrelated step 0.05-0.38: a ranking signal for self-improvement, best-of-N and RL on requests with no known-good flow, not proof of a right flow.
+- `training/diversity_check.py --train ... --test eval/*.jsonl --catalog ...`: distinct / effective action sequences, top-10 share, bigrams / trigrams, toolkit mixes, length buckets; per test file the share whose must actions appear in order inside one training flow (seen whole) vs novel, must pairs seen, actions never trained. On the repo's `data/extra_sft` only (3,235 rows): 435 sequences (236 effective), 19% of catalog actions; set 3 and the composed set 0% seen whole, must pairs seen 49% / 34%. Run it on the laptop's `train_data\sft_render` for the real numbers.
+- Tests: `training/test_coverage_diversity.py` (no platform checkout needed), added to `local_check.py`.
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.

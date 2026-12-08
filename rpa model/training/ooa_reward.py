@@ -1,9 +1,11 @@
 """Verifiable reward for OOA flows: the platform's own rules score the model's answer. No human, no LLM judge.
 
-score(text, gold_actions=None) -> {"total": 0..1, "solved": bool, parts...}
+score(text, gold_actions=None, request=None, index=None) -> {"total": 0..1, "solved": bool, parts...}
 Parts (weights): starts_obj .05 | json .20 | schema .15 | actions_exist .15 | args_ok .10 | vars_ok .10 | match .25
  - match compares the action sequence with the gold flow (partial credit by sequence similarity, so there is
-   a gradient to climb even when the answer is not exact). Without gold, total is capped at .75.
+   a gradient to climb even when the answer is not exact). Without gold, total is capped at .75, unless the request
+   and a retrieval.ActionIndex are given: then match is request coverage (see coverage()), so a request with no
+   known-good flow (a real user's, a failed one) can still be scored, ranked and trained on.
  - A flow with no steps scores 0 on everything after json: empty flows cannot win.
  - solved = every part passes and (if gold given) the action sequence matches exactly.
 Needs env OOA_CATALOG (catalog.jsonl) and OOA_SCHEMA (flow.v1.json), or call configure().
@@ -98,11 +100,27 @@ def clean(text):
 W = {"starts_obj": .05, "json": .20, "schema": .15, "actions_exist": .15, "args_ok": .10, "vars_ok": .10, "match": .25}
 
 
-def score(text, gold=None):
+def coverage(request, flow, index):
+    """Request coverage without a gold flow: (share 0..1 of the request's action clauses that a step covers,
+    the uncovered clauses). Action clauses: ooa_format.request_clauses that name something to do
+    (clause_has_action); covered: ooa_format.uncovered_clauses, the critic's strict test (catalog search, the
+    clause's verb in an action name, 2+ shared words). A request with no action clause counts as covered (1.0)."""
+    import ooa_format as F
+    clauses = [c for c in F.request_clauses(request) if F.clause_has_action(c)]
+    if not clauses:
+        return 1.0, []
+    if not actions_of(flow):
+        return 0.0, clauses
+    missed = [c for c in F.uncovered_clauses(request, flow, index) if c in clauses]
+    return round(1.0 - len(missed) / len(clauses), 4), missed
+
+
+def score(text, gold=None, request=None, index=None):
     if _CAT is None:
         configure()
     import jsonschema
     text = clean(text)
+    cov = gold is None and request is not None and index is not None
     p = {k: 0.0 for k in W}
     p["starts_obj"] = 1.0 if text.startswith("{") else 0.0
     try:
@@ -110,10 +128,10 @@ def score(text, gold=None):
         assert isinstance(flow, dict)
         p["json"] = 1.0
     except Exception:
-        return _total(p, gold)
+        return _total(p, gold, cov)
     steps = list(walk(flow.get("steps")))
     if not steps:
-        return _total(p, gold)
+        return _total(p, gold, cov)
     try:
         _SV.validate(flow)
         p["schema"] = 1.0
@@ -144,15 +162,22 @@ def score(text, gold=None):
                 vars_ok = False
     p["args_ok"] = 1.0 if ok else 0.0
     p["vars_ok"] = 1.0 if vars_ok else 0.0
+    missed = None
     if gold is not None:
         p["match"] = difflib.SequenceMatcher(a=acts, b=gold).ratio()
-    return _total(p, gold)
+    elif cov:
+        p["match"], missed = coverage(request, flow, index)
+    out = _total(p, gold, cov)
+    if missed is not None:
+        out["uncovered"] = missed
+    return out
 
 
-def _total(p, gold):
+def _total(p, gold, cov=False):
+    """cov: match is request coverage (score with request + index, no gold); solved then needs full coverage."""
     total = sum(W[k] * p[k] for k in W)
     valid = all(p[k] == 1.0 for k in ("json", "schema", "actions_exist", "args_ok", "vars_ok"))
-    solved = valid and (p["match"] == 1.0 if gold is not None else True)
+    solved = valid and (p["match"] == 1.0 if gold is not None or cov else True)
     return {"total": round(total, 4), "solved": solved, "valid": valid, **p}
 
 
