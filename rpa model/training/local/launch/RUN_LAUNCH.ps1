@@ -13,8 +13,8 @@ param(
     [switch]$SkipTrain,          # only A, B and E
     [switch]$NoInstall,          # score only: never install a model
     [switch]$Restart,            # throw a finished 2d run away and train a new one
-    [int]$Workers = 3            # CPU processes for the data step (more is faster but hotter; a laptop that restarts
-                                 # under full load: use 2)
+    [int]$Workers = 2,           # CPU processes for the data step and scoring (more is faster but hotter)
+    [switch]$FullSpeed           # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
 )
 $ErrorActionPreference = "Continue"
 if (Test-Path -LiteralPath $Kit) { $Kit = (Resolve-Path -LiteralPath $Kit).ProviderPath.TrimEnd('\') }
@@ -26,7 +26,14 @@ $Sft = Join-Path $Rpa "train_data\sft_render"
 $Out = Join-Path (Split-Path -Parent $Kit) "round2d_results"
 $Minutes = "360"
 
-function Stop-Run([string]$msg) { Write-Host "`nSTOPPED: $msg" -ForegroundColor Red; exit 1 }
+$script:Locked = $false
+$script:TempLog = $null
+function End-Safe {
+    if ($script:TempLog) { Stop-Process -Id $script:TempLog.Id -Force -ErrorAction SilentlyContinue; $script:TempLog = $null }
+    if ($script:Locked) { & nvidia-smi -rgc 2>&1 | Out-Null; $script:Locked = $false; Write-Host "GPU clock cap removed" }
+}
+function Stop-Run([string]$msg) { End-Safe; Write-Host "`nSTOPPED: $msg" -ForegroundColor Red; exit 1 }
+function Cool([int]$s) { if (-not $FullSpeed) { Write-Host "cooling down $s s ..."; Start-Sleep -Seconds $s } }
 function Write-Step([string]$msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Save-Eval([string]$name) {
     $EvalDir = Join-Path $Rpa "local_run\eval"
@@ -70,6 +77,38 @@ if (-not $SkipTrain -and $free -lt 3GB -and -not (Test-Path -LiteralPath (Join-P
     Stop-Run ("only {0:N1} GB free on that drive: the 2d data needs about 3 GB (or add -SkipTrain)" -f ($free / 1GB))
 }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
+# what the last crashes were, the driver, the GPU timeout setting (packed for us)
+$Info = Join-Path $Out "system_info.txt"
+"== $(Get-Date -Format s)" | Out-File -LiteralPath $Info -Append -Encoding utf8
+& nvidia-smi --query-gpu=name,driver_version,temperature.gpu,power.limit --format=csv 2>&1 | Out-File -LiteralPath $Info -Append -Encoding utf8
+Get-CimInstance Win32_PnPSignedDriver -ErrorAction SilentlyContinue | Where-Object { $_.DeviceName -like "*NVIDIA*" } |
+    Select-Object DeviceName, DriverVersion, DriverDate | Format-List | Out-File -LiteralPath $Info -Append -Encoding utf8
+$tdr = (Get-ItemProperty "HKLM:\System\CurrentControlSet\Control\GraphicsDrivers" -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
+"TdrDelay: $(if ($tdr) { $tdr } else { 'not set (Windows default 2 s)' })" | Out-File -LiteralPath $Info -Append -Encoding utf8
+Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 1001, 41} -MaxEvents 10 -ErrorAction SilentlyContinue |
+    Format-List TimeCreated, Id, Message | Out-File -LiteralPath $Info -Append -Encoding utf8
+if (-not $tdr) { Write-Host "note: TdrDelay is not set: long GPU work can trip the 2-second driver timeout (crash 0x116)" -ForegroundColor Yellow }
+
+# safe mode: GPU clock cap (needs an Administrator window), a temperature log every 15 s that survives a crash,
+# cool-down pauses between heavy steps and between training chunks
+if (-not $FullSpeed) {
+    $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+             [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($admin) {
+        $r = & nvidia-smi -lgc 300,1500 2>&1
+        if ($LASTEXITCODE -eq 0) { $script:Locked = $true; Write-Host "safe mode: GPU clock capped at 1500 MHz" }
+        else { Write-Host "safe mode: this GPU does not allow a clock cap ($r)" -ForegroundColor Yellow }
+    } else {
+        Write-Host "safe mode: open PowerShell as Administrator to also cap the GPU clock (more stable)" -ForegroundColor Yellow
+    }
+    $TLog = Join-Path $Out ("gpu_temps_{0}.csv" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
+    $script:TempLog = Start-Process -FilePath "nvidia-smi" -WindowStyle Hidden -PassThru -ArgumentList @(
+        "--query-gpu=timestamp,temperature.gpu,power.draw,clocks.gr,memory.used,utilization.gpu",
+        "--format=csv", "-l", "15", "-f", "`"$TLog`"")
+    $env:OOA_CHUNK_PAUSE = "120"
+    Write-Host "safe mode: temperature log $TLog; 2-minute cool-downs (turn off with -FullSpeed)"
+} else { $env:OOA_CHUNK_PAUSE = "0" }
 $Backup = Join-Path (Split-Path -Parent $Kit) "d8_step12000_backup"
 if (-not (Test-Path -LiteralPath (Join-Path $Backup "model_012000.pt"))) {
     $Backup = Join-Path (Split-Path -Parent $Kit) "d8_backup_before_2d"
@@ -105,6 +144,7 @@ if ($LASTEXITCODE -ne 0) { Write-Host "integration check FAILED: the log is pack
 
 # 4. B: 2c2 against v7 on the full benchmark; the better one is installed
 $Done2c2 = Join-Path $Out "eval_2c2_full\done.txt"
+Cool 60
 if (-not (Test-Path -LiteralPath $Done2c2)) {
     Write-Step "4/8 B: 2c2 against the installed model on all 289 test requests, auto mode (about 1-3 hours)"
     Copy-Item -LiteralPath (Join-Path $Sft "examples.big.jsonl") -Destination (Join-Path $Sft "examples.jsonl") -Force
@@ -130,6 +170,7 @@ if (-not $SkipTrain) {
     # the 2d model trains and is scored with 2c2's examples + 20,000 composed requests
     Copy-Item -LiteralPath (Join-Path $Sft "examples.compose.jsonl") -Destination (Join-Path $Sft "examples.jsonl") -Force
 
+    Cool 120
     $TrainArgs = @("training\local\train_pc.py", "--mode", "refine", "--recipe", "2d", "--start-from", "pc",
                    "--data", "train_data\sft_render")
     Write-Step "6/8 C: checking the training plan"
@@ -166,6 +207,7 @@ if (-not $SkipTrain) {
     # 7. D: 2d against the installed model
     if (-not $NoResult) {
         if (-not (Test-Path -LiteralPath (Join-Path $Out "eval_2d\done.txt")) -or $Train) {
+            Cool 120
             Write-Step "7/8 D: scoring 2d against the installed model on all 289 test requests (about 1-3 hours)"
             $EvalArgs = Eval-Args "local_run\refine2d\state.json"
             & $Py @EvalArgs 2>&1 |
@@ -182,6 +224,7 @@ if (-not $SkipTrain) {
 } else { Write-Host "`nskipped C and D (-SkipTrain)" }
 
 # 8. E: the small report to upload
+End-Safe
 Write-Step "8/8 packing the report"
 $Hist = Join-Path $Rpa "nanochat_base\topup_history.jsonl"
 if (Test-Path -LiteralPath $Hist) { Copy-Item -LiteralPath $Hist -Destination (Join-Path $Out "install_history.jsonl") -Force }

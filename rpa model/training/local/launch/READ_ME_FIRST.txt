@@ -21,10 +21,21 @@ What it does
 Time: A 5 min, B about 1-3 hours, data 30-90 min, training about 3 hours, D about 1-3 hours.
 Disk: about 3 GB free.
 
+Safe mode (on by default; the laptop crashed with 0x116, the graphics driver timing out under load)
+  - caps the GPU clock at 1500 MHz when PowerShell runs as Administrator (removed again at the end; a restart
+    also removes it), 2-minute cool-downs between heavy steps and between training chunks, 2 CPU processes
+  - writes a GPU temperature log every 15 s (gpu_temps_*.csv) and the last crashes + driver version
+    (system_info.txt) into the results: after a crash, the log shows whether heat was the cause
+  - before running, once: install the latest NVIDIA Studio driver (Custom > Clean installation), then in an
+    Administrator PowerShell:  reg add "HKLM\System\CurrentControlSet\Control\GraphicsDrivers" /v TdrDelay /t REG_DWORD /d 60 /f
+    and restart. Close Steam, browsers and games.
+  -FullSpeed turns safe mode off.
+
 Steps
 1. Unzip round2d_kit.zip anywhere (for example on the Desktop).
 2. Close the assistant if it is running. Plug in the charger. Set Windows to never sleep while plugged in.
-3. Open PowerShell in the unzipped round2d_kit folder (Shift + right-click > Open PowerShell window here) and run:
+3. Open PowerShell AS ADMINISTRATOR (Start > type PowerShell > Run as administrator), go to the unzipped folder
+   (cd "$env:USERPROFILE\Desktop\round2d_kit" if it is on the Desktop) and run:
 
    powershell -ExecutionPolicy Bypass -File .\RUN_LAUNCH.ps1
 
@@ -33,7 +44,7 @@ Steps
    Only the check + full score?    add  -SkipTrain      (about 2-3 hours)
    Score but never install?        add  -NoInstall
    Train a new 2d run?             add  -Restart
-   PC restarts or gets very hot?   add  -Workers 2      (fewer CPU processes for the data step; default 3)
+   Still crashes?                  add  -Workers 1      (one CPU process; default 2)
 
 4. While it trains, watch "validation bpb after chunk N": it should go DOWN from the start value.
 5. At the end, restart the assistant and upload the round2d_results.zip it prints.

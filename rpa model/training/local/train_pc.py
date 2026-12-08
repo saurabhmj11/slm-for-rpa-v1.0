@@ -713,6 +713,10 @@ def main(argv=None):
         steps_k = bounds[k + 1] - bounds[k]
         lr0, wd, final = lr_for_span(bounds[k] / a.steps, bounds[k + 1] / a.steps, a.lr)
         lr0 *= warmup_scale(k, int(state.get("warmup_chunks") or 0))
+        pause = float(os.environ.get("OOA_CHUNK_PAUSE") or 0)       # the laptop kit's safe mode: cool down between chunks
+        if k > done and pause > 0:
+            print(f"   cooling down {pause:.0f} s before the next chunk", flush=True)
+            time.sleep(pause)
         if k == 0:
             from_dir, from_step = src_d8, src_step
         else:
