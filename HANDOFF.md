@@ -116,6 +116,12 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - `training/diversity_check.py --train ... --test eval/*.jsonl --catalog ...`: distinct / effective action sequences, top-10 share, bigrams / trigrams, toolkit mixes, length buckets; per test file the share whose must actions appear in order inside one training flow (seen whole) vs novel, must pairs seen, actions never trained. On the repo's `data/extra_sft` only (3,235 rows): 435 sequences (236 effective), 19% of catalog actions; set 3 and the composed set 0% seen whole, must pairs seen 49% / 34%. Run it on the laptop's `train_data\sft_render` for the real numbers.
 - Tests: `training/test_coverage_diversity.py` (no platform checkout needed), added to `local_check.py`.
 
+## Round 2e data (8 Dec, built while 2d runs): data engine + guided composition + missing-step drills
+
+- `training/local/make_round2e_data.py` (laptop, resumable, folder `train_data/round2e`): 1. probe: 400 new composed processes from TRAINING family pairs only, none of 2d's (`compose_flows --as-eval --skip-requests`); 2. the installed model answers them (eval_pc run_scoring, auto mode, `--minutes`); 3. `training/data_engine.py` -> targets (missed actions, broken pairs, failing families); 4. 40k processes composed toward the targets (`compose_flows --targets --graph`, `Guide`: 60% guided, 40% uniform; target families drawn about twice as often in a test on the repo sample); 5. 8k missing-step drills (`gen_fix.py` on them); 6. render. Writes `compose2e_train.jsonl`, `fix2e_train.jsonl`, `examples.2e.jsonl`. The benchmark (eval/*.jsonl) is never used to pick data.
+- Recipe `2e` (train_pc RECIPES + sft_setup REFINE2E_SHARES): 3,000 steps, 6 chunks, lr 0.08, keep best; compose2e 30%, fix2e 10%, 2d's compose 15%, dataflow_big 12%, the rest as 2d.
+- Not done yet: Hinglish wording templates; step-level drills in the step builder's own format.
+
 ## Plan
 
 Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).

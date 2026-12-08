@@ -83,6 +83,56 @@ def test_training_never_uses_a_held_out_pair():
             assert C.pair_key(a, b) not in held
 
 
+def _fam_records():
+    """Families with different first / last actions: famX lists files, famY reads a CSV, the others zip a folder."""
+    recs = []
+    for i in range(30):
+        j = i % 10                                           # the family; its flow kind follows it
+        f = json.loads(json.dumps(A if j % 3 == 0 else B))
+        if j % 3 == 2:
+            f["steps"][0]["action"] = "ooa.file/zip"
+        recs.append({"kind": "flow", "request": f"request {i}", "flow": f, "source": f"dataflow:fam{i % 10}"})
+    by = {}
+    for r in recs:
+        by.setdefault(C.family(r), []).append(r)
+    return by
+
+
+def test_guide_without_targets_or_graph_is_the_plain_draw():
+    g = C.Guide(_fam_records())
+    assert not g.active and set(g.w) == {1.0}
+    fs = g.families(random.Random(3), 3)
+    assert len(set(fs)) == 3
+
+
+def test_guide_draws_failed_actions_and_joins_more_often():
+    by = _fam_records()
+    plain = C.Guide(by)
+    t = {"actions": {"ooa.csv/read": 0.9}, "pairs": {"ooa.file/list|ooa.csv/read": 0.9}, "families": {}}
+    g = C.Guide(by, targets=t)
+    assert g.active
+    csv_fams = {f for f, acts in g.acts.items() if "ooa.csv/read" in acts}
+    assert all(g.w[g.fams.index(f)] > 1.5 for f in csv_fams)
+    rng_a, rng_b = random.Random(5), random.Random(5)
+    hit_g = sum(any(f in csv_fams for f in g.families(rng_a, 2)) for _ in range(400))
+    hit_p = sum(any(f in csv_fams for f in plain.families(rng_b, 2)) for _ in range(400))
+    assert hit_g > hit_p
+    list_fam = next(f for f, acts in g.acts.items() if acts == {"ooa.file/list"})
+    best = max((f for f in g.fams if f != list_fam), key=lambda f: g.join_score(list_fam, f))
+    assert "ooa.csv/read" in g.acts[best]                    # the failed pair list -> read is the preferred join
+
+
+def test_guide_prefers_graph_joins_not_seen_yet():
+    by = _fam_records()
+    g = C.Guide(by, graph={"edges": {"ooa.file/list": [["ooa.file/zip", 0.8, 9]]}})
+    list_fam = next(f for f, acts in g.acts.items() if acts == {"ooa.file/list"})
+    zip_fam = next(f for f, acts in g.acts.items() if "ooa.file/zip" in acts)
+    csv_fam = next(f for f, acts in g.acts.items() if acts == {"ooa.csv/read"})
+    assert g.join_score(list_fam, zip_fam) > g.join_score(list_fam, csv_fam) == 0
+    g.seen[("ooa.file/list", "ooa.file/zip")] = 5           # already common in the records: no bonus
+    assert g.join_score(list_fam, zip_fam) == 0
+
+
 if __name__ == "__main__":
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

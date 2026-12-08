@@ -103,7 +103,10 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            "2c2": {"steps": 6000, "chunks": 12, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 128},
            # 2d: composed long processes (make_compose_data.py) from the installed model; validation adds held-out
            # composed processes, so the best chunk is the one that composes best
-           "2d": {"steps": 4000, "chunks": 8, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+           "2d": {"steps": 4000, "chunks": 8, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 2e: data aimed at the installed model's probe failures (make_round2e_data.py) and missing-step drills,
+           # from the installed model (2d if it won), the same gentle lr; validation as 2d (composed pairs included)
+           "2e": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:

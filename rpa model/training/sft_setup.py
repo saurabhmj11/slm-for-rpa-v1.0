@@ -707,6 +707,15 @@ REFINE2D_SHARES = {"compose_train.jsonl": 0.45, "dataflow_big_train.jsonl": 0.15
                    "clarify_train.jsonl": 0.01, "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01,
                    "feedback_train.jsonl": 0.01}
 REFINE2D_REPLAY = 0.16
+# 2e (train_pc --recipe 2e, make_round2e_data.py): processes composed toward what the installed model got wrong on a
+# probe of training family pairs (data_engine.py), missing-step drills made from them, 2d's composed rows kept so
+# composing in general is not traded for the targets, and the single processes so short requests stay
+REFINE2E_SHARES = {"compose2e_train.jsonl": 0.30, "fix2e_train.jsonl": 0.10, "compose_train.jsonl": 0.15,
+                   "dataflow_big_train.jsonl": 0.12, "decomposition_train.jsonl": 0.04, "long_train.jsonl": 0.04,
+                   "beginner_train.jsonl": 0.04, "v5_train.jsonl": 0.02, "business2_train.jsonl": 0.02,
+                   "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01,
+                   "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
+REFINE2E_REPLAY = 0.09
 
 
 def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
@@ -752,6 +761,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2C_SHARES, REFINE2C_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2d":
         views = plan_topup(stats, b, REFINE2D_SHARES, REFINE2D_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "2e":
+        views = plan_topup(stats, b, REFINE2E_SHARES, REFINE2E_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

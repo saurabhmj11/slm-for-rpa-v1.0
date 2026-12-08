@@ -1586,3 +1586,18 @@ def test_refine2d_gives_the_composed_processes_the_largest_share():
     v = T.plan_topup(s, b, T.REFINE2D_SHARES, T.REFINE2D_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
     tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
     assert max(tok, key=tok.get) == "compose_train.jsonl" and max(v.values()) <= 2.0 + 1e-9
+
+
+def test_refine2e_aims_at_the_targeted_rows_and_keeps_2d():
+    s = dict(REFINE_STATS, **{"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160),
+                              "dataflow_big_train.jsonl": (149400, 1960), "compose_train.jsonl": (60000, 2600),
+                              "compose2e_train.jsonl": (40000, 2700), "fix2e_train.jsonl": (8000, 3200)})
+    s.pop("dataflow_train.jsonl")
+    r = P.RECIPES["2e"]
+    assert abs(sum(T.REFINE2E_SHARES.values()) + T.REFINE2E_REPLAY - 1.0) < 1e-9
+    assert r["steps"] % r["chunks"] == 0 and r["keep_best"] and r["lr"] <= P.RECIPES["2d"]["lr"]
+    b = T.budget(r["steps"], P.TOKENS_PER_STEP)
+    v = T.plan_topup(s, b, T.REFINE2E_SHARES, T.REFINE2E_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
+    tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
+    assert max(tok, key=tok.get) == "compose2e_train.jsonl" and max(v.values()) <= 2.0 + 1e-9
+    assert tok["compose_train.jsonl"] > 0 and tok["fix2e_train.jsonl"] > 0

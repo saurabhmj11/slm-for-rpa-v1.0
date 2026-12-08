@@ -203,20 +203,89 @@ def load_cat(path):
     return cat
 
 
-def run(records, n, seed, split, per_seq, cat, log=print):
-    """split: "train" (pairs held out for neither), "val" or "test" (every pair of the process in that tier)."""
+CANDIDATES = 8                  # guided mode: candidate next families scored per draw
+GUIDED_SHARE = 0.6              # share of processes drawn by the guide; the rest stay uniform (variety, no collapse)
+TARGET_GAIN = 3.0               # how much a target weight raises a family's chance (weight 1 + gain x targets)
+GRAPH_GAIN = 0.25               # a plausible new graph join counts this x p (the failure targets lead)
+
+
+class Guide:
+    """Round 2e: which families to compose, from the data engine's targets (data_engine.py) and the action graph.
+
+    GUIDED_SHARE of the processes are guided, the rest drawn uniformly as before (the data must not collapse onto the
+    targets). A guided family's weight is 1 + TARGET_GAIN x (its own target weight + the target weights of the
+    actions its flows use): failed actions are drawn more often. The next family is the best of CANDIDATES weighted
+    draws, scored by the joins it makes: for each (last real action of the flow so far, first real action of the next
+    part) a failed pair from the targets counts its weight, and a graph edge counts GRAPH_GAIN x p when the pair is
+    rare in the records (plausible, not yet seen together). No join score: the first candidate (the weighted draw).
+    Without targets or graph every weight is 1 and the draw is the plain uniform one."""
+
+    def __init__(self, by_fam, targets=None, graph=None):
+        t = targets or {}
+        self.t_act, self.t_pair, self.t_fam = t.get("actions", {}), t.get("pairs", {}), t.get("families", {})
+        self.edges = {(a, b): p for a, nb in ((graph or {}).get("edges") or {}).items() for b, p, _n in nb}
+        self.fams = sorted(by_fam)
+        self.acts = {f: set(a for r in rs for a in must_of(r["flow"])) for f, rs in by_fam.items()}
+        self.firsts = {f: Counter(next(iter(must_of(r["flow"])), None) for r in rs) for f, rs in by_fam.items()}
+        self.lasts = {f: Counter(must_of(r["flow"])[-1] if must_of(r["flow"]) else None for r in rs)
+                      for f, rs in by_fam.items()}
+        seen = Counter()
+        for rs in by_fam.values():
+            for r in rs:
+                m = must_of(r["flow"])
+                seen.update(zip(m, m[1:]))
+        self.seen = seen
+        self.w = [1.0 + TARGET_GAIN * (float(self.t_fam.get(f, 0)) + sum(float(self.t_act.get(a, 0))
+                                                                          for a in self.acts[f]))
+                  for f in self.fams]
+        self.active = bool(self.t_act or self.t_pair or self.t_fam or self.edges)
+
+    def draw(self, rng, k=1, exclude=()):
+        out = []
+        while len(out) < k:
+            f = rng.choices(self.fams, weights=self.w)[0]
+            if f not in out and f not in exclude:
+                out.append(f)
+        return out
+
+    def join_score(self, prev_fam, nxt_fam):
+        s = 0.0
+        for a, ca in self.lasts.get(prev_fam, {}).most_common(3):
+            for b, cb in self.firsts.get(nxt_fam, {}).most_common(3):
+                if a is None or b is None:
+                    continue
+                s += float(self.t_pair.get(f"{a}|{b}", 0))
+                p = self.edges.get((a, b))
+                if p and self.seen[(a, b)] < 3:
+                    s += GRAPH_GAIN * p
+        return s
+
+    def families(self, rng, k):
+        if not self.active or rng.random() >= GUIDED_SHARE:
+            return rng.sample(self.fams, k)
+        fs = self.draw(rng)
+        while len(fs) < k:
+            cands = self.draw(rng, min(CANDIDATES, len(self.fams) - len(fs)), exclude=fs)
+            fs.append(max(cands, key=lambda c: (self.join_score(fs[-1], c), -cands.index(c))))
+        return fs
+
+
+def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=None, three_share=0.3):
+    """split: "train" (pairs held out for neither), "val" or "test" (every pair of the process in that tier).
+    targets / graph: round 2e's guided draw (Guide); three_share: share of three-part processes (train only)."""
     rng = random.Random(seed)
     by_fam = defaultdict(list)
     for r in records:
         if r.get("flow") is not None and family(r) and len(r.get("request") or "") <= MAX_PART:
             by_fam[family(r)].append(r)
     fams = sorted(by_fam)
+    guide = Guide(by_fam, targets, graph)
     out, shapes, tries = [], Counter(), 0
     seen_req = set()
     while len(out) < n and tries < n * (60 if split == "train" else 600):
         tries += 1
-        k = 2 if split != "train" or rng.random() < 0.7 else 3
-        fs = rng.sample(fams, k)
+        k = 2 if split != "train" or rng.random() >= three_share else 3
+        fs = guide.families(rng, k) if split == "train" else rng.sample(fams, k)
         tiers = {tier(fs[i], fs[j]) for i in range(k) for j in range(i + 1, k)}
         if tiers != {None if split == "train" else split}:     # never a pair of another split
             continue
@@ -230,7 +299,8 @@ def run(records, n, seed, split, per_seq, cat, log=print):
         seen_req.add(rec["request"])
         out.append(rec)
     log(f"composed {len(out):,} {split} processes from {len(fams)} families "
-        f"({len(shapes):,} different action sequences, {tries:,} tries)")
+        f"({len(shapes):,} different action sequences, {tries:,} tries"
+        + (", guided by targets / graph" if guide.active and split == "train" else "") + ")")
     return out
 
 
@@ -246,16 +316,33 @@ def main(argv=None):
     ap.add_argument("--catalog", default=str(HERE.parent / "data" / "catalog" / "catalog.jsonl"))
     ap.add_argument("--schema", default=os.environ.get("OOA_SCHEMA") or
                     str(HERE.parent / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))
+    ap.add_argument("--targets", default=None, help="round 2e: data_engine.py's targets.json (train split only)")
+    ap.add_argument("--graph", default=None, help="round 2e: action_graph.json, to prefer plausible new joins")
+    ap.add_argument("--three-share", type=float, default=0.3, help="share of three-part processes (train)")
+    ap.add_argument("--as-eval", action="store_true",
+                    help="write eval rows (prompt, must, source) whatever the split: round 2e's probe set")
+    ap.add_argument("--skip-requests", default=None,
+                    help="a JSONL of records whose requests must not be made again (a probe set made from training "
+                         "pairs stays out of the data trained on)")
     a = ap.parse_args(argv)
     R.configure(a.catalog, a.schema)
     recs = [json.loads(l) for l in open(a.records, encoding="utf-8") if l.strip()]
-    out = run(recs, a.n, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog))
+    load = (lambda p: json.loads(open(p, encoding="utf-8").read()) if p else None)
+    skip = set()
+    if a.skip_requests:
+        for l in open(a.skip_requests, encoding="utf-8"):
+            if l.strip():
+                r = json.loads(l)
+                skip.add(r.get("request") or r.get("prompt"))
+    out = run(recs, a.n, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog),
+              targets=load(a.targets), graph=load(a.graph), three_share=a.three_share)
+    out = [r for r in out if r["request"] not in skip]
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         for r in out:
             row = ({"prompt": r["request"], "must": [x for x in must_of(r["flow"]) if not x.startswith("core/")],
                     "area": "composed", "source": r["source"]}
-                   if a.split == "test" else r)
+                   if a.split == "test" or a.as_eval else r)
             fo.write(json.dumps(row, ensure_ascii=False) + "\n")
     os.replace(tmp, a.out)
     return 0
