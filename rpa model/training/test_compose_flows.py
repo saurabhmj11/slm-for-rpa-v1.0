@@ -133,6 +133,22 @@ def test_guide_prefers_graph_joins_not_seen_yet():
     assert g.join_score(list_fam, zip_fam) == 0
 
 
+def test_guide_joins_use_real_actions_like_the_probe_must_lists():
+    f = json.loads(json.dumps(A))
+    f["steps"] = [{"id": "t", "action": "core/try", "children": f["steps"]}]
+    g = C.Guide({"famT": [{"flow": f}], "famB": [{"flow": json.loads(json.dumps(B))}]},
+                targets={"pairs": {"ooa.file/list|ooa.csv/read": 0.9}})
+    assert set(g.firsts["famT"]) == {"ooa.file/list"}         # core/try is not a first action
+    assert g.join_score("famT", "famB") > 0
+
+
+def test_skip_key_matches_a_record_and_its_probe_row():
+    rec = {"source": "compose:famA+famB", "flow": json.loads(json.dumps(A))}
+    row = {"prompt": "other words, same parts", "must": ["ooa.file/list"], "source": "compose:famA+famB"}
+    assert C.skip_key(rec) == C.skip_key(row)
+    assert C.skip_key(rec) != C.skip_key(dict(row, source="compose:famA+famC"))
+
+
 if __name__ == "__main__":
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

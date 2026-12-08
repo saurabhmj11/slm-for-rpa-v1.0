@@ -37,6 +37,11 @@ def compose_cmd(records, out, n, seed, cat, schema, extra=()):
             str(seed), "--catalog", str(cat), "--schema", str(schema)] + list(extra)
 
 
+def MB_hash(path):
+    import hashlib
+    return hashlib.sha1(Path(path).read_bytes()).hexdigest()[:16]
+
+
 def probe_rows(path):
     """eval_pc rows ([id, set, row]) of the probe file."""
     return [[f"p{i:04d}", "probe", r] for i, r in enumerate(MB.read_jsonl(path))]
@@ -83,9 +88,21 @@ def main(argv=None):
             extra += ["--skip-requests", str(trained)]
         MB.run_parallel([(compose_cmd(src, probe, a.probe, 4242, cat, schema, extra), work / "probe.log")], 1, "probe")
 
-    # 2. the installed model answers the probe (resumes; the time limit keeps what was answered)
+    # 2. the installed model answers the probe (resumes; the time limit keeps what was answered). Scores belong to
+    #    one probe file: a remade probe throws the old answers (and everything made from them) away
     scores = work / "probe_scores.json"
     done = work / "probe_scored"
+    stamp_f = work / "probe_stamp.txt"
+    stamp = MB_hash(probe)
+    if not stamp_f.exists() or stamp_f.read_text(encoding="utf-8") != stamp:
+        import shutil
+        stale = [scores, scores.with_suffix(".rows.json"), done, work / "targets.json", work / "records.jsonl",
+                 work / "fix_records.jsonl", work / "index_records.jsonl"] + list(work.glob("part*.jsonl"))
+        for f in stale:
+            f.unlink(missing_ok=True)
+        for d in (work / "shards", work / "rendered"):
+            shutil.rmtree(d, ignore_errors=True)
+        stamp_f.write_text(stamp, encoding="utf-8")
     if not done.exists():
         import eval_pc as E
         root, pcat, pex, fmt = E.current_pack(rpa)
@@ -135,10 +152,12 @@ def main(argv=None):
 
     # 5. missing-step drills from the targeted processes
     fix_f = work / "fix_records.jsonl"
-    if not fix_f.exists() and a.fix > 0:
+    if not fix_f.exists() and a.fix > 0 and MB.count_lines(rec_f) > 0:
         MB.log(f"\n[5/6] making {a.fix:,} missing-step drills")
-        MB.run_parallel([([sys.executable, str(TRAINING / "gen_fix.py"), str(cat), str(schema), str(fix_f), str(rec_f), "--n",
+        tmp = work / "fix_records.tmp.jsonl"            # a stopped run never leaves a half file under the real name
+        MB.run_parallel([([sys.executable, str(TRAINING / "gen_fix.py"), str(cat), str(schema), str(tmp), str(rec_f), "--n",
                            str(a.fix), "--seed", "77"], work / "fix.log")], 1, "drills")
+        tmp.replace(fix_f)
 
     # 6. render (shards in parallel, the same examples file for every shard)
     ix_f = work / "index_records.jsonl"
@@ -150,7 +169,8 @@ def main(argv=None):
     for name, f in (("compose", rec_f), ("fix", fix_f)):
         if not f.exists():
             continue
-        n_sh = max(1, min(workers * 2, math.ceil(MB.count_lines(f) / PART)))
+        n_sh = max(1, math.ceil(MB.count_lines(f) / PART))     # from the data only: a rerun with other --workers
+        (work / f"shards_{name}.txt").write_text(str(n_sh), encoding="utf-8")   # cuts the same shards
         recs = None
         for i in range(n_sh):
             od = work / "rendered" / name / f"s{i:03d}"
@@ -174,20 +194,21 @@ def main(argv=None):
     counts = {}
     for name, dst in (("compose", "compose2e_train.jsonl"), ("fix", "fix2e_train.jsonl")):
         d = work / "rendered" / name
-        if not d.exists():
+        nf = work / f"shards_{name}.txt"
+        if not d.exists() or not nf.exists():
             continue
         rows = 0
         tmp = (sft / dst).with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as fo:
-            for sd in sorted(d.iterdir()):
-                for line in open(sd / "part.jsonl", encoding="utf-8"):
+            for i in range(int(nf.read_text(encoding="utf-8"))):
+                for line in open(d / f"s{i:03d}" / "part.jsonl", encoding="utf-8"):
                     if line.strip():
                         fo.write(line if line.endswith("\n") else line + "\n")
                         rows += 1
         tmp.replace(sft / dst)
         counts[dst] = rows
     ex = sft / "examples.2e.jsonl"
-    first = next(iter(sorted((work / "rendered" / "compose").iterdir())))
+    first = work / "rendered" / "compose" / "s000"
     with open(ex.with_suffix(".tmp"), "w", encoding="utf-8") as fo:
         for p in (base_ex, first / "examples_dataflow.jsonl"):
             for line in open(p, encoding="utf-8"):

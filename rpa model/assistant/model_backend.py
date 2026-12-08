@@ -355,6 +355,7 @@ class NanochatLocal:
         bad = tokenizer_problem(meta, Path(model_dir) / "tokenizer")
         if bad:
             raise RuntimeError("model pack " + str(model_dir) + ": " + bad)
+        params = sum(p.numel() for p in self.model.parameters())     # before int8 (packed weights are not parameters)
         int8 = None
         if dev_type == "cpu":
             here = str(Path(__file__).resolve().parent)
@@ -369,7 +370,6 @@ class NanochatLocal:
         self.bos = self.tok.get_bos_token_id()
         self.user_start, self.user_end = enc("<|user_start|>"), enc("<|user_end|>")
         self.assistant_start, self.assistant_end = enc("<|assistant_start|>"), enc("<|assistant_end|>")
-        params = sum(p.numel() for p in self.model.parameters())
         seq = getattr(self.model.config, "sequence_len", None)
         self.sequence_len = seq if isinstance(seq, int) and seq > 0 else None
         self.info = {"device": dev_type, "params_M": round(params / 1e6, 1), "step": meta.get("step"), "source": source,

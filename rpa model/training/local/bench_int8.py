@@ -102,6 +102,7 @@ def main(argv=None):
             for name in ("float", "int8"):
                 (work / f"int8_{name}.json").unlink(missing_ok=True)
             sf.write_text(stamp, encoding="utf-8")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""        # int8 is CPU only: both scores on the CPU, or "int8" is float
         for name, flag in (("float", "0"), ("int8", "1")):
             os.environ["OOA_INT8"] = flag
             print(f"\nscore: {name}, {len(rows)} test requests, full assistant (at most {a.minutes:g} min)", flush=True)

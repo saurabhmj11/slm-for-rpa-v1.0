@@ -194,6 +194,12 @@ def compose(recs, rng, cat):
             "source": "compose:" + "+".join(family(r) for r in recs)}
 
 
+def skip_key(row):
+    """(families, real actions in order) of a composed record or of an eval row (prompt, must, source)."""
+    acts = row.get("must") if isinstance(row.get("must"), list) else must_of(row.get("flow") or {})
+    return (str(row.get("source") or ""), tuple(a for a in acts if isinstance(a, str) and not a.startswith("core/")))
+
+
 def load_cat(path):
     cat = {}
     for line in open(path, encoding="utf-8"):
@@ -226,9 +232,9 @@ class Guide:
         self.edges = {(a, b): p for a, nb in ((graph or {}).get("edges") or {}).items() for b, p, _n in nb}
         self.fams = sorted(by_fam)
         self.acts = {f: set(a for r in rs for a in must_of(r["flow"])) for f, rs in by_fam.items()}
-        self.firsts = {f: Counter(next(iter(must_of(r["flow"])), None) for r in rs) for f, rs in by_fam.items()}
-        self.lasts = {f: Counter(must_of(r["flow"])[-1] if must_of(r["flow"]) else None for r in rs)
-                      for f, rs in by_fam.items()}
+        real = (lambda fl: [a for a in must_of(fl) if not a.startswith("core/")])   # as the probe's must lists
+        self.firsts = {f: Counter((real(r["flow"]) or [None])[0] for r in rs) for f, rs in by_fam.items()}
+        self.lasts = {f: Counter((real(r["flow"]) or [None])[-1] for r in rs) for f, rs in by_fam.items()}
         seen = Counter()
         for rs in by_fam.values():
             for r in rs:
@@ -284,7 +290,7 @@ def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=No
     seen_req = set()
     while len(out) < n and tries < n * (60 if split == "train" else 600):
         tries += 1
-        k = 2 if split != "train" or rng.random() >= three_share else 3
+        k = 2 if split != "train" or rng.random() < 1 - three_share else 3     # 0.3: the draw before 2e
         fs = guide.families(rng, k) if split == "train" else rng.sample(fams, k)
         tiers = {tier(fs[i], fs[j]) for i in range(k) for j in range(i + 1, k)}
         if tiers != {None if split == "train" else split}:     # never a pair of another split
@@ -329,14 +335,14 @@ def main(argv=None):
     recs = [json.loads(l) for l in open(a.records, encoding="utf-8") if l.strip()]
     load = (lambda p: json.loads(open(p, encoding="utf-8").read()) if p else None)
     skip = set()
-    if a.skip_requests:
+    if a.skip_requests:          # the same parts joined with other words are the same process: key = parts + actions
         for l in open(a.skip_requests, encoding="utf-8"):
             if l.strip():
-                r = json.loads(l)
-                skip.add(r.get("request") or r.get("prompt"))
-    out = run(recs, a.n, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog),
+                skip.add(skip_key(json.loads(l)))
+    extra = int(a.n * 0.3) + 10 if skip else 0
+    out = run(recs, a.n + extra, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog),
               targets=load(a.targets), graph=load(a.graph), three_share=a.three_share)
-    out = [r for r in out if r["request"] not in skip]
+    out = [r for r in out if skip_key(r) not in skip][:a.n]
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:
         for r in out:

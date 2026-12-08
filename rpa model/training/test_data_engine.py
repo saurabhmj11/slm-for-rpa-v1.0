@@ -31,18 +31,21 @@ def test_build_counts_only_wrong_answers_and_reads_families():
     rows = [["p0", "probe", {"prompt": "a", "must": ["x/a", "x/b"], "source": "compose:famA+famB"}],
             ["p1", "probe", {"prompt": "b", "must": ["x/a", "x/c"], "source": "compose:famA+famC"}],
             ["p2", "probe", {"prompt": "c", "must": ["x/d"]}]]
-    scores = {"p0": {"right": False, "actions": ["x/a"]}, "p1": {"right": True, "actions": ["x/a", "x/c"]},
-              "p2": {"right": False, "actions": []}}
+    scores = {"p0": {"right": False, "verified": True, "actions": ["x/a"]},
+              "p1": {"right": True, "verified": True, "actions": ["x/a", "x/c"]},
+              "p2": {"right": False, "verified": False, "actions": []},
+              "p3": {"right": False, "verified": False, "actions": []}}
+    rows.append(["p3", "probe", {"prompt": "d", "must": ["x/e", "x/f"], "source": "compose:famD+famE"}])
     sp = os.path.join(d, "probe_scores.json")
     with open(sp, "w") as f:
         json.dump(scores, f)
     with open(os.path.join(d, "probe_scores.rows.json"), "w") as f:
         json.dump(rows, f)
     t = DE.build([sp], graph={"edges": {"x/a": [["x/b", 0.6, 5]]}})
-    assert t["requests"] == 3 and t["wrong"] == 2
-    assert set(t["actions"]) == {"x/b", "x/d"} and "x/c" not in t["actions"]
+    assert t["requests"] == 4 and t["wrong"] == 3 and t["unverified"] == 2
+    assert set(t["actions"]) == {"x/b"}                       # unverified answers say nothing about missed actions
     assert list(t["pairs"]) == ["x/a|x/b"] and t["pairs_in_graph"] == 1.0
-    assert set(t["families"]) == {"famA", "famB"}            # the right answer's families are not targets
+    assert set(t["families"]) == {"famA", "famB", "famD", "famE"}   # a right answer's families are not targets
     assert all(0 < w < 1 for w in t["actions"].values())
 
 

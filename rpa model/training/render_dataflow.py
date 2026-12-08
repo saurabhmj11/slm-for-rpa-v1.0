@@ -68,7 +68,8 @@ def main(argv=None):
                 c["unusable"] += 1
                 continue
             rows = [(row, "flow")]
-            if not F.row_fits(row, mc, mt) and rec.get("flow") is not None:
+            if not F.row_fits(row, mc, mt) and rec.get("flow") is not None \
+                    and rec.get("kind", "flow") in ("flow", "rewrite"):   # as render_dataset: a fix row is never split
                 rows = []
                 for req, part, carried in F.split_flow(rec["flow"], cat):
                     prow = F.render_chat({"kind": "flow", "request": req, "flow": part, "variables": carried},

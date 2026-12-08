@@ -10,6 +10,8 @@ benchmark (eval/*.jsonl): data aimed at the test requests would raise their scor
 (see notes/stage6_karpathy_recent_work.md, "Caution").
 
 For every request the model got wrong it counts, from the must actions (in order) and the actions it wrote:
+  (only answers that verified count for actions and pairs: an unverified one has no flow to read; it counts for
+  families and as "unverified")
   actions   must actions missing from the answer
   pairs     consecutive must pairs (a, b) the answer does not hold in that order (a composing failure: both known,
             not joined); a pair whose first or second action is missing counts too
@@ -75,7 +77,7 @@ def load(scores_path):
 
 def build(paths, graph=None, top=300):
     actions, pairs, fams = Counter(), Counter(), Counter()
-    n = wrong = 0
+    n = wrong = unverified = 0
     examples = []
     for p in paths:
         scores, rows = load(p)
@@ -87,10 +89,13 @@ def build(paths, graph=None, top=300):
             if res.get("right"):
                 continue
             wrong += 1
+            fams.update(families_of(row))
+            if not res.get("verified"):          # no valid flow: its actions say nothing about what was missed
+                unverified += 1
+                continue
             missing, bad = failures(row, res.get("actions"))
             actions.update(missing)
             pairs.update(f"{a}|{b}" for a, b in bad)
-            fams.update(families_of(row))
             if len(examples) < 20:
                 examples.append({"prompt": str(row.get("prompt", ""))[:160], "missing": missing[:6],
                                  "pairs": [f"{a}|{b}" for a, b in bad[:4]]})
@@ -99,7 +104,7 @@ def build(paths, graph=None, top=300):
 
     def weights(c):
         return {k: round((v + 1) / (wrong + 2), 4) for k, v in c.most_common(top)}
-    return {"requests": n, "wrong": wrong, "actions": weights(actions), "pairs": weights(pairs),
+    return {"requests": n, "wrong": wrong, "unverified": unverified, "actions": weights(actions), "pairs": weights(pairs),
             "families": weights(fams),
             "pairs_in_graph": round(sum(1 for k in pairs if k in linked) / len(pairs), 4) if pairs else None,
             "examples": examples}
