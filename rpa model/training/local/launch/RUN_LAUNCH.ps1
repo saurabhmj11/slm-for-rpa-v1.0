@@ -12,7 +12,9 @@ param(
     [string]$Kit = (Join-Path $env:USERPROFILE "Documents\v7_kit\v7_laptop_kit"),   # the folder that holds "rpa model"
     [switch]$SkipTrain,          # only A, B and E
     [switch]$NoInstall,          # score only: never install a model
-    [switch]$Restart             # throw a finished 2d run away and train a new one
+    [switch]$Restart,            # throw a finished 2d run away and train a new one
+    [int]$Workers = 3            # CPU processes for the data step (more is faster but hotter; a laptop that restarts
+                                 # under full load: use 2)
 )
 $ErrorActionPreference = "Continue"
 if (Test-Path -LiteralPath $Kit) { $Kit = (Resolve-Path -LiteralPath $Kit).ProviderPath.TrimEnd('\') }
@@ -89,7 +91,8 @@ $env:OOA_REFINE = "1"; $env:OOA_HINTS = "1"; $env:OOA_GRAPH = "1"
 $env:OOA_EVAL_MODE = "auto"          # score exactly what the app does (plan + step builder on long requests)
 # every flag goes in one argument list (as for training): Windows PowerShell 5.1 mangles a flag splatted on its own
 function Eval-Args([string]$state) {
-    $a = @("training\local\eval_pc.py", "--run-state", $state, "--per-set", "0", "--minutes", $Minutes)
+    $a = @("training\local\eval_pc.py", "--run-state", $state, "--per-set", "0", "--minutes", $Minutes,
+           "--threads", "$([Math]::Max(2, $Workers))")
     if (-not $NoInstall) { $a += "--install" }
     return ,$a
 }
@@ -120,8 +123,8 @@ $RunDir = Join-Path $Rpa "local_run\refine2d"
 $NoResult = $false
 if (-not $SkipTrain) {
     # 5. C: the composed data (from the 2c2 records; validation and test family pairs are never trained on)
-    Write-Step "5/8 C: making the 2d data (60,000 composed processes; about 20-60 minutes, all CPU cores but one)"
-    & $Py training\local\make_compose_data.py 2>&1 | ForEach-Object { "$_" } |
+    Write-Step "5/8 C: making the 2d data (60,000 composed processes; about 30-90 minutes with $Workers CPU processes)"
+    & $Py training\local\make_compose_data.py --workers $Workers 2>&1 | ForEach-Object { "$_" } |
         Tee-Object -FilePath (Join-Path $Out "data_2d.txt") -Append
     if ($LASTEXITCODE -ne 0) { Stop-Run "the data step stopped (see above). Run this script again to continue it." }
     # the 2d model trains and is scored with 2c2's examples + 20,000 composed requests

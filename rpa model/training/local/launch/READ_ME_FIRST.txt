@@ -18,7 +18,7 @@ What it does
   D. 2d against the installed model on the same 289 requests; installed only if better.
   E. Packs logs, scores and per-request answers into round2d_results.zip (a few MB, no model).
 
-Time: A 5 min, B about 1-3 hours, data 20-60 min, training about 3 hours, D about 1-3 hours.
+Time: A 5 min, B about 1-3 hours, data 30-90 min, training about 3 hours, D about 1-3 hours.
 Disk: about 3 GB free.
 
 Steps
@@ -33,6 +33,7 @@ Steps
    Only the check + full score?    add  -SkipTrain      (about 2-3 hours)
    Score but never install?        add  -NoInstall
    Train a new 2d run?             add  -Restart
+   PC restarts or gets very hot?   add  -Workers 2      (fewer CPU processes for the data step; default 3)
 
 4. While it trains, watch "validation bpb after chunk N": it should go DOWN from the start value.
 5. At the end, restart the assistant and upload the round2d_results.zip it prints.
