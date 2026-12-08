@@ -86,7 +86,12 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONUNBUFFERED = "1"
 $env:OOA_REFINE = "1"; $env:OOA_HINTS = "1"; $env:OOA_GRAPH = "1"
 $env:OOA_EVAL_MODE = "auto"          # score exactly what the app does (plan + step builder on long requests)
-$Install = if ($NoInstall) { @() } else { @("--install") }
+# every flag goes in one argument list (as for training): Windows PowerShell 5.1 mangles a flag splatted on its own
+function Eval-Args([string]$state) {
+    $a = @("training\local\eval_pc.py", "--run-state", $state, "--per-set", "0", "--minutes", $Minutes)
+    if (-not $NoInstall) { $a += "--install" }
+    return ,$a
+}
 
 # 3. A: the endpoint the platform calls (about 2-5 minutes)
 Write-Step "3/8 A: integration check of the assistant endpoint"
@@ -99,7 +104,8 @@ $Done2c2 = Join-Path $Out "eval_2c2_full\done.txt"
 if (-not (Test-Path -LiteralPath $Done2c2)) {
     Write-Step "4/8 B: 2c2 against the installed model on all 289 test requests, auto mode (about 1-3 hours)"
     Copy-Item -LiteralPath (Join-Path $Sft "examples.big.jsonl") -Destination (Join-Path $Sft "examples.jsonl") -Force
-    & $Py training\local\eval_pc.py --run-state local_run\refine2c2\state.json --per-set 0 --minutes $Minutes @Install 2>&1 |
+    $EvalArgs = Eval-Args "local_run\refine2c2\state.json"
+    & $Py @EvalArgs 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "eval_2c2_full.txt")
     $rc = $LASTEXITCODE
     Save-Eval "eval_2c2_full"
@@ -149,7 +155,8 @@ if (-not $SkipTrain) {
     if (-not $NoResult) {
         if (-not (Test-Path -LiteralPath (Join-Path $Out "eval_2d\done.txt")) -or $Train) {
             Write-Step "7/8 D: scoring 2d against the installed model on all 289 test requests (about 1-3 hours)"
-            & $Py training\local\eval_pc.py --run-state local_run\refine2d\state.json --per-set 0 --minutes $Minutes @Install 2>&1 |
+            $EvalArgs = Eval-Args "local_run\refine2d\state.json"
+            & $Py @EvalArgs 2>&1 |
                 ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "eval_2d.txt")
             $rc = $LASTEXITCODE
             Save-Eval "eval_2d"

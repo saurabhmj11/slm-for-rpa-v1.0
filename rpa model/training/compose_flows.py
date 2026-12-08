@@ -248,12 +248,14 @@ def main(argv=None):
     R.configure(a.catalog, a.schema)
     recs = [json.loads(l) for l in open(a.records, encoding="utf-8") if l.strip()]
     out = run(recs, a.n, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog))
-    with open(a.out, "w", encoding="utf-8") as fo:
+    tmp = a.out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fo:
         for r in out:
             row = ({"prompt": r["request"], "must": [x for x in must_of(r["flow"]) if not x.startswith("core/")],
                     "area": "composed", "source": r["source"]}
                    if a.split == "test" else r)
             fo.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, a.out)
     return 0
 
 
