@@ -15,6 +15,7 @@ param(
     [switch]$Restart             # throw a finished 2d run away and train a new one
 )
 $ErrorActionPreference = "Continue"
+if (Test-Path -LiteralPath $Kit) { $Kit = (Resolve-Path -LiteralPath $Kit).ProviderPath.TrimEnd('\') }
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Rpa = Join-Path $Kit "rpa model"
 $Py = Join-Path $Rpa ".venv\Scripts\python.exe"
@@ -110,7 +111,9 @@ if (-not (Test-Path -LiteralPath $Done2c2)) {
     $rc = $LASTEXITCODE
     Save-Eval "eval_2c2_full"
     if ($rc -eq 0) { New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Done2c2) | Out-Null; "ok" | Set-Content -LiteralPath $Done2c2 }
-    else { Write-Host "scoring stopped (exit $rc): run this script again to redo it; the rest still runs" -ForegroundColor Yellow }
+    elseif (-not $SkipTrain -and -not $NoInstall) {
+        Stop-Run "scoring 2c2 stopped (exit $rc): 2d must start from the model this step installs. Run this script again."
+    } else { Write-Host "scoring stopped (exit $rc): run this script again to redo it" -ForegroundColor Yellow }
 } else { Write-Host "4/8 B: already scored ($Done2c2)" }
 
 $RunDir = Join-Path $Rpa "local_run\refine2d"
@@ -138,7 +141,13 @@ if (-not $SkipTrain) {
         if ($st.no_result) { $NoResult = $true }
         Write-Host "the 2d run already finished ($($st.finished)); to train a new one add -Restart" -ForegroundColor Yellow
     } else {
-        if ($Restart) { $TrainArgs += "--restart" }
+        # a run in progress that started from another model than the one installed now (B installed 2c2 after it
+        # began) starts over from the installed one; -Restart only throws away a FINISHED run, so a rerun resumes
+        $cur = (Get-ChildItem -LiteralPath $D8 -Filter "model_*.pt" | ForEach-Object { [int]($_.BaseName -replace "model_", "") } |
+                Measure-Object -Maximum).Maximum
+        $stale = $st -and -not $st.finished -and ($null -ne $st.start_step) -and ([int]$st.start_step -ne $cur)
+        if ($stale) { Write-Host "the 2d run in progress started from step $($st.start_step); the installed model is step $cur`: starting 2d again from it" -ForegroundColor Yellow }
+        if ($stale -or ($Restart -and $st -and $st.finished)) { $TrainArgs += "--restart" }
         Write-Step "6/8 C: training 2d (4,000 steps, about 3 hours; charger in, lid open)"
         Write-Host "Watch: 'validation bpb after chunk N' should go DOWN from the start value."
         & $Py @TrainArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "train_2d.txt") -Append
