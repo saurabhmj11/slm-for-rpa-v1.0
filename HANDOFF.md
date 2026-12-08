@@ -116,6 +116,15 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - `training/diversity_check.py --train ... --test eval/*.jsonl --catalog ...`: distinct / effective action sequences, top-10 share, bigrams / trigrams, toolkit mixes, length buckets; per test file the share whose must actions appear in order inside one training flow (seen whole) vs novel, must pairs seen, actions never trained. On the repo's `data/extra_sft` only (3,235 rows): 435 sequences (236 effective), 19% of catalog actions; set 3 and the composed set 0% seen whole, must pairs seen 49% / 34%. Run it on the laptop's `train_data\sft_render` for the real numbers.
 - Tests: `training/test_coverage_diversity.py` (no platform checkout needed), added to `local_check.py`.
 
+## Round 2d results (8-9 Dec): no gain, not installed; 2c2 is installed (step 22000)
+
+- 2c2 vs v7 on 289 (auto mode): 90 vs 89 right, installed. 2d vs 2c2: **83 vs 83**, verified 261 vs 265; 2d wins 14, loses 14 (sign test p = 1.0). Not installed.
+- Per set (2c2 -> 2d): set 1 19 -> 17/20, set 2 13 -> 14/15, set 3 1 -> 3/24 (recall in order 58% -> 69%), beginner 49 -> 47/80, composed 1 -> 2/150 (recall 56.5% -> 49.6%). Median 6.1-6.7 s per request.
+- 2d validation bpb fell every chunk (0.0378 -> 0.0147, best = chunk 8) but the benchmark did not move: teacher-forced validation on composed rows does not predict the full assistant's score.
+- Noise: the same 2c2 model scored on 140 identical prompts in two runs flipped 21 answers (15%). Differences under about 10 of 289 are noise.
+- Composed failures (2d): needed 13.9 actions on average, wrote 19.1; missed more in the second half (510 vs 399); repeated segments (csv/read + remove_duplicates twice) and near-miss swaps (extract_text for extract_tables, csv/write for write_to_file, query for execute); most missed: list/add_item, list/size, datatable/from_records, to_records, csv/write, file/get_name, excel/close.
+- Next before 2e: score 2d and 2c2 in fast mode (`OOA_EVAL_MODE=fast`, single answer, no step builder / critic) to see whether the pipeline hides 2d's gain.
+
 ## Round 2e data (8 Dec, built while 2d runs): data engine + guided composition + missing-step drills
 
 - `training/local/make_round2e_data.py` (laptop, resumable, folder `train_data/round2e`): 1. probe: 400 new composed processes from TRAINING family pairs only, none of 2d's (`compose_flows --as-eval --skip-requests`); 2. the installed model answers them (eval_pc run_scoring, auto mode, `--minutes`); 3. `training/data_engine.py` -> targets (missed actions, broken pairs, failing families); 4. 40k processes composed toward the targets (`compose_flows --targets --graph`, `Guide`: 60% guided, 40% uniform; target families drawn about twice as often in a test on the repo sample); 5. 8k missing-step drills (`gen_fix.py` on them); 6. render. Writes `compose2e_train.jsonl`, `fix2e_train.jsonl`, `examples.2e.jsonl`. The benchmark (eval/*.jsonl) is never used to pick data.
