@@ -152,7 +152,10 @@ if ($LASTEXITCODE -ne 0) { Write-Host "integration check FAILED: the log is pack
 $Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a score-only run never stands for an install
 $Done2c2 = Join-Path $Out "eval_2c2_full\$Mark"
 $s2 = Get-Content -LiteralPath (Join-Path $Rpa "local_run\refine2c2\state.json") -Raw | ConvertFrom-Json
-if ($s2.no_result -or -not $s2.result) {
+if (-not $s2.no_result -and -not $s2.result) {
+    Stop-Run "the launch kit's 2c2 run is not finished (no model yet): run the launch kit (launch_kit.zip) again to finish it first"
+}
+if ($s2.no_result) {
     Write-Host "4/8 B: the launch kit's 2c2 run has no model (no chunk beat v7): nothing to score; v7 stays" -ForegroundColor Yellow
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Done2c2) | Out-Null
     "no 2c2 model" | Set-Content -LiteralPath $Done2c2

@@ -311,6 +311,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
         parts += ["mode", MODE, content_id(Path(rpa) / "serving" / "step_builder.py")]
+    # the test requests themselves: ids are positions in their files, so a changed file never reuses old scores
+    parts += ["sets"] + [content_id(Path(rpa) / "eval" / f) for f, _ in SETS]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     cache = json.loads(cache_f.read_text(encoding="utf-8")) if cache_f.exists() else {}
     out_f = Path(work) / (label.replace(" ", "_") + ".json")
