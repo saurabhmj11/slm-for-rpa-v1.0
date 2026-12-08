@@ -122,6 +122,13 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - Recipe `2e` (train_pc RECIPES + sft_setup REFINE2E_SHARES): 3,000 steps, 6 chunks, lr 0.08, keep best; compose2e 30%, fix2e 10%, 2d's compose 15%, dataflow_big 12%, the rest as 2d.
 - Not done yet: Hinglish wording templates; step-level drills in the step builder's own format.
 
+## int8 serving (8 Dec): switch + benchmark, not yet measured
+
+- `assistant/quantize.py`: `OOA_INT8=1` makes NanochatLocal (CPU only) use PyTorch dynamic int8 for every Linear with 64+ inputs and outputs (attention, MLP, the output head unless `OOA_INT8_HEAD=0`); tiny gates stay float; nanochat's Linear subclass is turned into nn.Linear first. No retraining, the model file is unchanged.
+- `training/local/bench_int8.py`: float vs int8 of the installed model, speed and same-answer share on 30 requests; `--score --per-set 25` also scores both with the full assistant. `eval_pc` cache key includes OOA_INT8.
+- `assistant/tests/test_quantize.py` (needs torch; not run here: this container has no PyTorch).
+- Quantization-aware training only if int8 loses score: not built.
+
 ## Plan
 
 Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).

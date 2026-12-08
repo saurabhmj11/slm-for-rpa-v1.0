@@ -309,6 +309,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += [content_id(p) for p in layers] + [content_id(Path(rpa) / "data" / "action_graph.json"),
                   content_id(Path(rpa) / "serving" / "ooa_server.py"),
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
+    if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
+        parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
         parts += ["mode", MODE, content_id(Path(rpa) / "serving" / "step_builder.py")]
     # the test requests themselves: ids are positions in their files, so a changed file never reuses old scores

@@ -355,6 +355,14 @@ class NanochatLocal:
         bad = tokenizer_problem(meta, Path(model_dir) / "tokenizer")
         if bad:
             raise RuntimeError("model pack " + str(model_dir) + ": " + bad)
+        int8 = None
+        if dev_type == "cpu":
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.append(here)
+            import quantize as Q                 # assistant/quantize.py: OOA_INT8=1, int8 weights on a CPU
+            if Q.wanted():
+                self.model, int8 = Q.int8_linear(self.model)
         self.engine = Engine(self.model, self.tok)
         self.guard_enabled = guard
         enc = self.tok.encode_special
@@ -367,6 +375,8 @@ class NanochatLocal:
         self.info = {"device": dev_type, "params_M": round(params / 1e6, 1), "step": meta.get("step"), "source": source,
                      "catalog_lock": False, "version": pack_version(model_dir), "sequence_len": self.sequence_len}
         self.info.update(arch_info(meta))
+        if int8:
+            self.info["int8"] = int8
         # the window the model trained with vs the one it is served with (see window_check)
         trained, warning = window_check(meta, base_window(model_dir))
         self.info["trained_window"] = trained
