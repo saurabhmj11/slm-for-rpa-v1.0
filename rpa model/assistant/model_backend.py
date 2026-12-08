@@ -330,6 +330,15 @@ def _calculator_without_alarm():
     E.eval_with_timeout = eval_no_alarm
 
 
+def seed_offset():
+    """OOA_SEED_OFFSET (scoring only): added to every sampling seed, so a second scoring run draws other samples
+    (eval_pc --repeat). 0 by default: the app's answers are unchanged."""
+    try:
+        return int(os.environ.get("OOA_SEED_OFFSET", "0") or 0)
+    except ValueError:
+        return 0
+
+
 class NanochatLocal:
     def __init__(self, model_dir, nanochat_dir, source="sft", device=None, guard=True, catalog=None):
         os.environ["NANOCHAT_BASE_DIR"] = str(Path(model_dir).resolve())
@@ -431,6 +440,7 @@ class NanochatLocal:
                                max_same_id=10 ** 6)) if on_plan is not None else None)
         prompt = self._prompt(text) + (self.tok.encode(prefix) if prefix else [])
         max_tokens = self.token_budget(prompt, max_tokens)
+        seed = seed + seed_offset()
         out, reason, t0 = [], "max_tokens", time.time()
         if self.constraint is not None and on_token is None:
             import constrained as C
@@ -505,7 +515,8 @@ class NanochatLocal:
             temp = it.get("temperature")
             rows.append(C.BatchRow(prompt, self.token_budget(prompt, it.get("max_tokens") or MAX_ANSWER),
                                    0.2 + 0.3 * attempt if temp is None else temp,
-                                   it.get("seed") if it.get("seed") is not None else 1000 + attempt, con, g, flow=True,
+                                   (it.get("seed") if it.get("seed") is not None else 1000 + attempt) + seed_offset(),
+                                   con, g, flow=True,
                                    prefix=prefix))
             guards.append(g)
             prefixes.append(prefix)

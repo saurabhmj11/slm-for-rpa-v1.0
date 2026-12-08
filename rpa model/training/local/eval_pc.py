@@ -168,6 +168,29 @@ def score_main(a):
     return 0
 
 
+def beats(newsum, oldsum, margin=0):
+    """(right, verified) newsum better than oldsum: more right (at least margin more when margin > 0), ties broken by
+    more verified. No reference (right -1): better."""
+    if oldsum[0] < 0:
+        return True
+    if margin > 0:
+        return newsum[0] >= oldsum[0] + margin
+    return tuple(newsum) > tuple(oldsum)
+
+
+def decide(rounds, ref, margin=0):
+    """rounds: [(sums {label: (right, verified)}, new (right, verified), both ids)] one per scoring run. Better only
+    when the new model beats the reference, and the installed model too, in EVERY run (and every run finished
+    requests)."""
+    return bool(rounds) and all(
+        bool(b) and beats(n, sm.get(ref, (-1, -1)), margin) and
+        ("installed model" not in sm or ref == "installed model" or beats(n, sm["installed model"], margin))
+        for sm, n, b in rounds)
+
+
+SEED_STEP = 100000          # --repeat: run k adds k x this to every sampling seed (OOA_SEED_OFFSET)
+
+
 # the mode requests are scored in: the app's own (auto: ultra for a long process, which runs the step builder).
 # OOA_EVAL_MODE=none scores the settings before modes (how every score before this change was made).
 MODE = None if os.environ.get("OOA_EVAL_MODE", "auto") == "none" else os.environ.get("OOA_EVAL_MODE", "auto")
@@ -309,6 +332,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += [content_id(p) for p in layers] + [content_id(Path(rpa) / "data" / "action_graph.json"),
                   content_id(Path(rpa) / "serving" / "ooa_server.py"),
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
+    if os.environ.get("OOA_STEADY", "0") == "1" or os.environ.get("OOA_SEED_OFFSET", "0") not in ("", "0"):
+        parts += ["steady", os.environ.get("OOA_STEADY", "0"), "seed", os.environ.get("OOA_SEED_OFFSET", "0")]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
@@ -409,28 +434,41 @@ def compare_main(a):
         # PC still has an older model): the new model must beat THAT model, not only the older installed one
         packs["start model"] = sp
     ref = "start model" if "start model" in packs else ("installed model" if "installed model" in packs else None)
-    scores = {}
-    for label, (root, cat, ex, fmt, step) in packs.items():
-        scores[label] = score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, work)
-    # the new model is cached like the others (its copy keeps the file's size and time): a crash loses nothing
-    new = score_cached(rpa, "new model", work / "new", data / "catalog.jsonl", data / "examples.jsonl", "context",
-                       nstep, rows, ids, a, platform, work)
+    def one_round(k):
+        """Score every model once (round k: its own seed offset; cached apart) -> (sums, new sum, both, text)."""
+        os.environ["OOA_SEED_OFFSET"] = str(k * SEED_STEP)
+        tag = "" if k == 0 else f" #{k + 1}"
+        scores = {}
+        for label, (root, cat, ex, fmt, step) in packs.items():
+            scores[label] = score_cached(rpa, label + tag, root, cat, ex, fmt, step, rows, ids, a, platform, work)
+        # the new model is cached like the others (its copy keeps the file's size and time): a crash loses nothing
+        new = score_cached(rpa, "new model" + tag, work / "new", data / "catalog.jsonl", data / "examples.jsonl",
+                           "context", nstep, rows, ids, a, platform, work)
+        both = [i for i in ids if i in new and all(i in sc for sc in scores.values())]
+        print(f"\n== results{' of run ' + str(k + 1) if a.repeat > 1 else ''} on the {len(both)} requests "
+              f"{'all models' if packs else 'the new model'} finished")
+        sums = {}
+        for label, (root, cat, ex, fmt, step) in packs.items():
+            r_, v_, t_ = summarize(scores[label], both)
+            sums[label] = (r_, v_)
+            print(f"  {label} (step {step}, {fmt} prompts): {r_}/{len(both)} right, {v_} verified | {t_}")
+        if not packs:
+            print("  installed model: none")
+        n_right, n_ver, n_text = summarize(new, both)
+        print(f"  new model (step {nstep}): {n_right}/{len(both)} right, {n_ver} verified | {n_text}")
+        return sums, (n_right, n_ver), both
 
-    both = [i for i in ids if i in new and all(i in sc for sc in scores.values())]
-    print(f"\n== results on the {len(both)} requests {'all models' if packs else 'the new model'} finished")
-    sums = {}
-    for label, (root, cat, ex, fmt, step) in packs.items():
-        r_, v_, t_ = summarize(scores[label], both)
-        sums[label] = (r_, v_)
-        print(f"  {label} (step {step}, {fmt} prompts): {r_}/{len(both)} right, {v_} verified | {t_}")
-    if not packs:
-        print("  installed model: none")
-    n_right, n_ver, n_text = summarize(new, both)
-    print(f"  new model (step {nstep}): {n_right}/{len(both)} right, {n_ver} verified | {n_text}")
+    if a.steady:
+        os.environ["OOA_STEADY"] = "1"
+    rounds = [one_round(k) for k in range(max(1, a.repeat))]
+    os.environ.pop("OOA_SEED_OFFSET", None)
+    sums, (n_right, n_ver), both = rounds[0]
     o_right, o_ver = sums.get(ref, (-1, -1))
-    better = bool(both) and (n_right, n_ver) > (o_right, o_ver)
-    if "installed model" in sums and ref != "installed model":
-        better = better and (n_right, n_ver) > sums["installed model"]
+    better = decide(rounds, ref, a.margin)
+    if a.repeat > 1:
+        print(f"  over {len(rounds)} runs: new " + " / ".join(str(n[0]) for _, n, _ in rounds) + " right vs "
+              + (ref or "-") + " " + " / ".join(str(sm.get(ref, (-1,))[0]) for sm, _, _ in rounds)
+              + (f" (needed: +{a.margin} in every run)" if a.margin else " (needed: better in every run)"))
     if ref and packs:
         print(f"  compared with: the {ref}" + (" (where this run started: Drive's newer model)" if ref == "start model"
                                               else ""))
@@ -439,7 +477,9 @@ def compare_main(a):
     stamp = time.strftime("%Y%m%d_%H%M%S")
     rec = {"time": stamp, "new": str(new_dir), "new_step": nstep, "old_step": cstep, "requests": len(both),
            "compared_with": ref, "scores": {k: list(v) for k, v in sums.items()},
-           "old_score": [o_right, o_ver], "new_score": [n_right, n_ver], "better": better, "installed": False}
+           "old_score": [o_right, o_ver], "new_score": [n_right, n_ver], "better": better, "installed": False,
+           "steady": bool(a.steady), "margin": a.margin,
+           "runs": [{"new": list(n), "ref": list(sm.get(ref, (-1, -1)))} for sm, n, _ in rounds]}
     if better and a.install:
         info = json.loads(a.info) if a.info else {}
         if st:
@@ -500,6 +540,12 @@ def main(argv=None):
     ap.add_argument("--tokenizer", default="")
     ap.add_argument("--per-set", type=int, default=10, help="requests per test set (0 = all 139)")
     ap.add_argument("--install", action="store_true", help="install the new model when it is better")
+    ap.add_argument("--steady", action="store_true",
+                    help="no wall-clock limits while scoring (OOA_STEADY): the same model gives the same answers")
+    ap.add_argument("--repeat", type=int, default=1,
+                    help="score every model this many times with other seeds; better only when better in every run")
+    ap.add_argument("--margin", type=int, default=0,
+                    help="better only with at least this many more right answers (in every run)")
     ap.add_argument("--info", default="", help="JSON added to the installed meta (ooa_local)")
     ap.add_argument("--run-state", default="", help="train_pc.py's state.json, marked finished afterwards")
     return compare_main(ap.parse_args(argv))
