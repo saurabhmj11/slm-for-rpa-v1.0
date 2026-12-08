@@ -192,3 +192,47 @@ Browser export of the model; per-client adapter training; true constrained decod
 hook, so near-miss names are repaired afterwards instead); request-complexity scoring is a simple clause count; the local
 backend (`backends.py`) is untested here (needs GPU/nanochat); the Claude call is untested against the live API.
 Masking is regex-based and will miss things: in production rely on the AI Gateway's PII guard as well.
+
+## The request loop as a graph (flow_graph.py)
+
+Every result carries "path" (the nodes it went through and the edge each took); requests.jsonl keeps it as a
+string. `python serving/flow_graph.py assistant_data/requests.jsonl` shows where requests end and which decision
+preceded each failure.
+
+```mermaid
+flowchart TD
+    ask_first -->|asked| finish_asked_first
+    ask_first -->|pass| route
+    route -->|local| local
+    route -->|complex| escalate
+    route -->|no_local| escalate
+    local -->|flow| finish_flow
+    local -->|question| finish_question
+    local -->|failed| escalate
+    escalate -->|cloud| cloud
+    escalate -->|no_cloud| finish_fail
+    cloud -->|flow| finish_cloud
+    cloud -->|failed| finish_fail
+    finish_asked_first((finish_asked_first))
+    finish_flow((finish_flow))
+    finish_question((finish_question))
+    finish_cloud((finish_cloud))
+    finish_fail((finish_fail))
+```
+
+The agent team (modes), inside `local`:
+
+```mermaid
+flowchart TD
+    pick -->|plain_model| plain
+    pick -->|long| steps
+    pick -->|whole| answer
+    plain -->|done| end
+    steps -->|flow| critic
+    steps -->|no_flow| end
+    answer -->|flow| critic
+    answer -->|no_flow| end
+    critic -->|done| end
+    critic -->|skipped| end
+    end((end))
+```

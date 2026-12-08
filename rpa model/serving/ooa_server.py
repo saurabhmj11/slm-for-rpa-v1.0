@@ -39,6 +39,7 @@ import safety
 import step_builder as SB
 import companion_hints as CH
 import action_graph as AG
+import flow_graph as FG
 
 
 @dataclass
@@ -361,6 +362,7 @@ class Router:
         self.trained_rewrite = self._trained_rewrite(examples) if self.examples is not None else False
         self.trained_think = self._trained_think(examples) if self.examples is not None else False
         self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
+        self._trace = None           # per moded request: the graph trace the team graph adds its hops to
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
 
     # -- prompt format ------------------------------------------------------------------------------
@@ -818,20 +820,42 @@ class Router:
         return out
 
     def _team(self, request, existing, tried, late, can_escalate, hard):
-        """The agent team's attempts (see above). Same result shape as _local. A model that gets plain prompts (older
-        than context and plans) runs the old layers."""
-        if self.format() != "context":
-            t = time.time()
-            out = self._local(request, existing, tried, late, can_escalate)
-            self._agent("builder (flow only, a model without plans)", t, attempts=len(tried))
-            return out
-        if self.wants_steps(request):
-            out = self._steps_then_single(request, existing, tried, late, can_escalate, hard)
-        else:
-            out = self._team_answer(request, existing, tried, late, can_escalate, hard)
-        if out.get("flow") is not None and self.policy.critic and not late():
-            out = self._critic(request, out, existing, tried, late, hard)
+        """The agent team's attempts (see above), as TEAM_GRAPH. Same result shape as _local. A model that gets plain
+        prompts (older than context and plans) runs the old layers."""
+        c = FG.Ctx(r=self, request=request, existing=existing, tried=tried, late=late, can_escalate=can_escalate,
+                   hard=hard, out=None)
+        out, _ = TEAM_GRAPH.run(c, self._trace)
         return out
+
+    @staticmethod
+    def _t_pick(c):
+        if c.r.format() != "context":
+            return "plain_model", None
+        return ("long" if c.r.wants_steps(c.request) else "whole"), None
+
+    @staticmethod
+    def _t_plain(c):
+        t = time.time()
+        c.out = c.r._local(c.request, c.existing, c.tried, c.late, c.can_escalate)
+        c.r._agent("builder (flow only, a model without plans)", t, attempts=len(c.tried))
+        return "done", None
+
+    @staticmethod
+    def _t_steps(c):
+        c.out = c.r._steps_then_single(c.request, c.existing, c.tried, c.late, c.can_escalate, c.hard)
+        return ("flow" if c.out.get("flow") is not None else "no_flow"), None
+
+    @staticmethod
+    def _t_answer(c):
+        c.out = c.r._team_answer(c.request, c.existing, c.tried, c.late, c.can_escalate, c.hard)
+        return ("flow" if c.out.get("flow") is not None else "no_flow"), None
+
+    @staticmethod
+    def _t_critic(c):
+        if c.r.policy.critic and not c.late():
+            c.out = c.r._critic(c.request, c.out, c.existing, c.tried, c.late, c.hard)
+            return "done", None
+        return "skipped", None
 
     def _team_answer(self, request, existing, tried, late, can_escalate, hard):
         p = self.policy
@@ -1217,7 +1241,9 @@ class Router:
         return self._run(request, system, assistant, existing, full_user, deadline)
 
     def _run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None):
-        t0, tried, errors, plan, failed = time.time(), [], [], [], None
+        """The request loop as a control-flow graph (REQUEST_GRAPH below; serving/flow_graph.py): every request
+        records the path it took (result "path", requests.jsonl)."""
+        t0 = time.time()
         p = self.policy
         asked_by = deadline                     # the caller's own deadline (set when the request arrived)
         if p.stop_after:
@@ -1227,67 +1253,128 @@ class Router:
             # the caller's deadline was set when the request arrived (time spent queued for the model counts): a
             # running generation is never cut later than HARD_GRACE seconds after it (Studio waits 180 s)
             hard = min(hard, asked_by + HARD_GRACE)
-        late = lambda: deadline is not None and tried and time.time() >= deadline
-        if p.ask_first:
+        tried = []
+        ctx = FG.Ctx(r=self, request=request, system=system, assistant=assistant, existing=existing,
+                     full_user=full_user, t0=t0, tried=tried, errors=[], plan=[], failed=None, hard=hard,
+                     late=lambda: deadline is not None and tried and time.time() >= deadline, trace=[])
+        self._trace = ctx.trace if self._agents is not None else None    # a moded copy: the team graph adds its hops
+        res, trace = REQUEST_GRAPH.run(ctx, ctx.trace)
+        res["path"] = trace
+        return res
+
+    # -- the request graph's nodes (each takes the shared ctx; ctx.r is the router) ----------------------------------
+    @staticmethod
+    def _n_ask_first(c):
+        r = c.r
+        if r.policy.ask_first:
             # ask-first gate: no model guesses the folder / files / app / person a request only points at
             t = time.time()
-            gate = F.ask_first(request, has_variables=bool(existing))
+            gate = F.ask_first(c.request, has_variables=bool(c.existing))
             if gate:
-                tried.append({"source": "ask_first", "ok": True, "kind": "question", "missing": gate["missing"]})
-                self._agent("ask-first gate", t, asked=True)
-                return self.done(request, None, "local", tried, [], t0, assistant, existing, reason=ASKED_FIRST,
-                                 question=gate["question"])
-        can_escalate = self.cloud is not None and p.allow_escalation
-        simple = p.local_first or (clauses(request) <= p.max_clauses_local and len(request) <= 500)
-        if not can_escalate:
+                c.tried.append({"source": "ask_first", "ok": True, "kind": "question", "missing": gate["missing"]})
+                r._agent("ask-first gate", t, asked=True)
+                c.gate = gate
+                return "asked", None
+        return "pass", None
+
+    @staticmethod
+    def _n_route(c):
+        r, p = c.r, c.r.policy
+        c.can_escalate = r.cloud is not None and p.allow_escalation
+        simple = p.local_first or (clauses(c.request) <= p.max_clauses_local and len(c.request) <= 500)
+        if not c.can_escalate:
             simple = True      # no cloud fallback: always let the local model try instead of failing unseen
-        if self.local is not None and simple:
-            if p.mode:
-                out = self._team(request, existing, tried, late, can_escalate, hard)
+        if r.local is not None and simple:
+            return "local", None
+        if r.local is not None:
+            c.errors = ["request looks complex; skipped the local model"]
+            return "complex", None
+        return "no_local", None
+
+    @staticmethod
+    def _n_local(c):
+        r = c.r
+        if r.policy.mode:
+            out = r._team(c.request, c.existing, c.tried, c.late, c.can_escalate, c.hard)
+        else:
+            out = r._local(c.request, c.existing, c.tried, c.late, c.can_escalate)
+        c.out = out
+        if out.get("flow") is not None:
+            return "flow", None
+        if out.get("question"):
+            return "question", None
+        c.errors, c.plan = out["errors"], out["plan"]
+        c.failed = {k: out[k] for k in ("step_builder",) if out.get(k)}
+        return "failed", None
+
+    @staticmethod
+    def _n_escalate(c):
+        return ("cloud" if c.can_escalate else "no_cloud"), None
+
+    @staticmethod
+    def _n_cloud(c):
+        r, p = c.r, c.r.policy
+        req = mask(c.request) if p.mask_pii else c.request
+        err = [mask(e) if p.mask_pii else e for e in c.errors if not e.startswith("request looks")]
+        for attempt in range(2):
+            if c.late():
+                err = list(err) + [OUT_OF_TIME]
+                break
+            if c.assistant and c.system:      # the platform's own prompt carries its live action catalog: use it
+                sys_p = c.system
+                user = (mask(c.full_user) if p.mask_pii else c.full_user) + ("\n\nYour previous answer had these problems, fix them:\n- " + "\n- ".join(err) if err else "")
             else:
-                out = self._local(request, existing, tried, late, can_escalate)
-            if out.get("flow") is not None:
-                return self.done(request, out["flow"], "local", tried, out["notes"], t0, assistant, existing,
-                                 plan=out["plan"], parts=out.get("parts", False), understood=out.get("clear"),
-                                 critic=out)
-            if out.get("question"):
-                return self.done(request, None, "local", tried, [], t0, assistant, existing, reason=ASKED,
-                                 question=out["question"])
-            errors, plan = out["errors"], out["plan"]
-            failed = {k: out[k] for k in ("step_builder",) if out.get(k)}
-        elif self.local is not None:
-            errors = ["request looks complex; skipped the local model"]
-        if can_escalate:
-            req = mask(request) if p.mask_pii else request
-            err = [mask(e) if p.mask_pii else e for e in errors if not e.startswith("request looks")]
-            for attempt in range(2):
-                if late():
-                    err = list(err) + [OUT_OF_TIME]
-                    break
-                if assistant and system:      # the platform's own prompt carries its live action catalog: use it
-                    sys_p = system
-                    user = (mask(full_user) if p.mask_pii else full_user) + ("\n\nYour previous answer had these problems, fix them:\n- " + "\n- ".join(err) if err else "")
-                else:
-                    sys_p, user = self.cloud_prompt(req, err)
-                try:
-                    raw = self.cloud.generate(sys_p, user)
-                except Exception as ex:
-                    err = [f"cloud call failed: {ex}"]
-                    tried.append({"source": "cloud", "ok": False, "error": str(ex)[:120]})
-                    break
-                flow, info = self.verify(raw, existing)
-                tried.append({"source": "cloud", "ok": flow is not None})
-                if flow is not None:
-                    return self.done(request, flow, "cloud", tried, info, t0, assistant, existing, plan=plan)
-                err = info
-            errors = err
-        reason = ("no model produced a flow that passed verification" if can_escalate
+                sys_p, user = r.cloud_prompt(req, err)
+            try:
+                raw = r.cloud.generate(sys_p, user)
+            except Exception as ex:
+                err = [f"cloud call failed: {ex}"]
+                c.tried.append({"source": "cloud", "ok": False, "error": str(ex)[:120]})
+                break
+            flow, info = r.verify(raw, c.existing)
+            c.tried.append({"source": "cloud", "ok": flow is not None})
+            if flow is not None:
+                c.cloud_flow, c.cloud_info = flow, info
+                return "flow", None
+            err = info
+        c.errors = err
+        return "failed", None
+
+    @staticmethod
+    def _end(c, name, *args, **kw):
+        return c.r.done(*args, path=c.trace + [{"node": "request." + name}], **kw)
+
+    @staticmethod
+    def _n_finish_asked_first(c):
+        return Router._end(c, "finish_asked_first", c.request, None, "local", c.tried, [], c.t0, c.assistant,
+                           c.existing, reason=ASKED_FIRST, question=c.gate["question"])
+
+    @staticmethod
+    def _n_finish_flow(c):
+        out = c.out
+        return Router._end(c, "finish_flow", c.request, out["flow"], "local", c.tried, out["notes"], c.t0,
+                           c.assistant, c.existing, plan=out["plan"], parts=out.get("parts", False),
+                           understood=out.get("clear"), critic=out)
+
+    @staticmethod
+    def _n_finish_question(c):
+        return Router._end(c, "finish_question", c.request, None, "local", c.tried, [], c.t0, c.assistant,
+                           c.existing, reason=ASKED, question=c.out["question"])
+
+    @staticmethod
+    def _n_finish_cloud(c):
+        return Router._end(c, "finish_cloud", c.request, c.cloud_flow, "cloud", c.tried, c.cloud_info, c.t0,
+                           c.assistant, c.existing, plan=c.plan)
+
+    @staticmethod
+    def _n_finish_fail(c):
+        reason = ("no model produced a flow that passed verification" if c.can_escalate
                   else "the local model could not produce a verified flow, and cloud escalation is disabled by this client's policy")
-        return self.done(request, None, "none", tried, errors or [reason], t0, assistant, existing, reason=reason,
-                         plan=plan, critic=failed)
+        return Router._end(c, "finish_fail", c.request, None, "none", c.tried, c.errors or [reason], c.t0,
+                           c.assistant, c.existing, reason=reason, plan=c.plan, critic=c.failed)
 
     def done(self, request, flow, source, tried, info, t0, assistant=False, existing=None, reason=None, plan=None,
-             question=None, parts=False, understood=None, critic=None):
+             question=None, parts=False, understood=None, critic=None, path=None):
         """flow: the verified flow dict or None. The result's "flow" is the text the client gets (answer_text).
         understood: the model's restatement of the request (result "understood"; Studio's notes start with it).
         In a mode, the reporter's summary (report) ends Studio's notes and is the result's "report"."""
@@ -1321,6 +1408,7 @@ class Router:
                                         "source": source, "verified": res["verified"], "flow": text,
                                         "question": question, "training_ok": self.policy.allow_training_on_data,
                                         "mode": res.get("mode"), "agents": res.get("agents"),
+                                        "path": FG.path_of(path) if path else None,
                                         "seconds": res["seconds"]})
         return res
 
@@ -1388,6 +1476,38 @@ class Router:
 # edit) -> the stored verdict. training/ingest_feedback.py turns the stored rows into training records.
 VERDICTS = {"inserted": "accept", "discarded": "reject", "edited": "edit",
             "accept": "accept", "reject": "reject", "edit": "edit"}
+
+
+# The request loop as a graph (flow_graph.py). An end node returns the result. Cloud escalation exists in the code
+# for clients that configure it; the own-model deployment never does (no --escalate-url), so it takes no_cloud.
+REQUEST_GRAPH = (FG.Graph("request", start="ask_first")
+                 .node("ask_first", Router._n_ask_first, {"asked": "finish_asked_first", "pass": "route"})
+                 .node("route", Router._n_route, {"local": "local", "complex": "escalate", "no_local": "escalate"})
+                 .node("local", Router._n_local, {"flow": "finish_flow", "question": "finish_question",
+                                                  "failed": "escalate"})
+                 .node("escalate", Router._n_escalate, {"cloud": "cloud", "no_cloud": "finish_fail"})
+                 .node("cloud", Router._n_cloud, {"flow": "finish_cloud", "failed": "finish_fail"})
+                 .node("finish_asked_first", Router._n_finish_asked_first, {})
+                 .node("finish_flow", Router._n_finish_flow, {})
+                 .node("finish_question", Router._n_finish_question, {})
+                 .node("finish_cloud", Router._n_finish_cloud, {})
+                 .node("finish_fail", Router._n_finish_fail, {})
+                 .check())
+
+# The agent team (modes): which builder runs, then the critic on a built flow.
+TEAM_GRAPH = (FG.Graph("team", start="pick")
+              .node("pick", Router._t_pick, {"plain_model": "plain", "long": "steps", "whole": "answer"})
+              .node("plain", Router._t_plain, {"done": "end"})
+              .node("steps", Router._t_steps, {"flow": "critic", "no_flow": "end"})
+              .node("answer", Router._t_answer, {"flow": "critic", "no_flow": "end"})
+              .node("critic", Router._t_critic, {"done": "end", "skipped": "end"})
+              .node("end", lambda c: c.out, {})
+              .check())
+
+
+def graphs_mermaid():
+    """Both graphs as Mermaid flowcharts (for the docs and the admin page)."""
+    return {"request": REQUEST_GRAPH.mermaid(), "team": TEAM_GRAPH.mermaid()}
 
 
 def _flow_arg(v, key):
