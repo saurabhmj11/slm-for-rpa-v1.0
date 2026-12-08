@@ -12,10 +12,11 @@ of them: no rule changes any of them), so it only touches flows that break a rul
               variable is replaced by the item; otherwise the loop is left as it is (the request asked for a loop).
 4. empty    : a core/loop or core/if with no steps inside (and no else) is removed.
 5. nested   : a loop whose only step is another loop over the same list -> the inner loop is kept, the outer one goes.
-6. repeats  : a block of 1-6 steps written twice in a row with the same actions and inputs (the step builder or the
-              critic built a part the flow already had) -> the second copy goes, when nothing outside it reads an
-              output only the second copy makes (so no reference breaks). Measured on the 2d composed answers
-              (8 Dec): 19.1 actions written for 13.9 needed, with whole segments repeated.
+6. repeats  : a block of 1-6 read / compute steps (PURE, with outputs, not reading what they write) followed by an
+              exact copy (same actions, inputs, outputs, branches) -> the copy goes; it writes the same variables, so
+              no reference loses its value. Clicks, key presses, sends, writes, moves, "next" and increments are never
+              touched (doing them twice is different). Not for one part of a flow built in parts. Motivation: the 2d
+              composed answers (8 Dec) wrote 19.1 actions for 13.9 needed, with whole segments repeated.
 
 refine(flow, cat, notes=None) -> notes; changes flow in place."""
 import json, re
@@ -246,52 +247,50 @@ def _outside_uses(outside_text, name, loop):
 
 
 MAX_REPEAT = 6
+# rule 6 removes only steps that read or compute (doing them twice gives the same result): an action whose name
+# starts with one of these words, with outputs. Never clicks, key presses, sends, writes, moves, "next" or increments.
+PURE = re.compile(r"^(?:read|get_|extract|filter|sort|remove_duplicates|remove_empty|dedup|parse|to_|from_|row_count|"
+                  r"column_|count|size|length|find|search|query|list|select|lookup|match|contains|compare|difference|"
+                  r"format|convert|split|join|trim|replace_in|now|today|describe|exists|is_|has_)")
+DROP_KEYS = ("id", "description", "notes", "note")
 
 
 def _sig(step):
-    """What a step does: its action and its inputs (ids, descriptions, notes and output names left out)."""
-    return json.dumps([step.get("action"), step.get("args", {}),
-                       [_sig(c) for b in _bodies(step) for c in b if isinstance(c, dict)]], sort_keys=True)
+    """Everything a step is, except its id and words for people: action, inputs, outputs, and each branch with its
+    own key, condition and steps (an if's children and else are different places)."""
+    def strip(o):
+        if isinstance(o, dict):
+            return {k: strip(v) for k, v in o.items() if k not in DROP_KEYS}
+        if isinstance(o, list):
+            return [strip(x) for x in o]
+        return o
+    return json.dumps(strip(step), sort_keys=True)
 
 
-def _outs(steps):
-    names = set()
-    for s in _walk(steps):
-        for v in (s.get("out") or {}).values() if isinstance(s.get("out"), dict) else ():
-            if isinstance(v, str):
-                names.add(v)
-        if s.get("action") == "core/loop" and isinstance((s.get("args") or {}).get("as"), str):
-            names.add(s["args"]["as"])
-    return names
+def _pure(step):
+    """A read / compute step with outputs that does not read what it writes (n = n + 1 twice is not a repeat)."""
+    a = str(step.get("action") or "")
+    out = step.get("out") if isinstance(step.get("out"), dict) else {}
+    if a.startswith("core/") or "/" not in a or not out or not PURE.match(a.split("/", 1)[1]):
+        return False
+    return not any(_uses(step.get("args", {}), v) for v in out.values() if isinstance(v, str))
 
 
-BODY_KEYS = ("children", "else", "finally", "default", "elseIf", "catch", "cases", "states")
-
-
-def _shallow(step):
-    """A step without its nested steps (those are walked one by one)."""
-    return {k: v for k, v in step.items() if k not in BODY_KEYS}
-
-
-def _drop_repeats(flow, nodes, notes):
-    """Rule 6, in every step list (top level and inside containers)."""
+def _drop_repeats(nodes, notes):
+    """Rule 6, in every step list (top level and inside containers): a block of 1-MAX_REPEAT pure steps followed by
+    an exact copy (same actions, inputs, outputs and branches) -> the copy goes. The copy writes the same variables
+    as the block before it, so nothing that read them loses its value."""
     for n in nodes:
         if isinstance(n, dict):
             for b in _bodies(n):
-                _drop_repeats(flow, b, notes)
+                _drop_repeats(b, notes)
     i = 0
     while i < len(nodes):
         for k in range(min(MAX_REPEAT, (len(nodes) - i) // 2), 0, -1):
             first, second = nodes[i:i + k], nodes[i + k:i + 2 * k]
-            if not all(isinstance(x, dict) for x in first + second):
+            if not all(isinstance(x, dict) and _pure(x) for x in first + second):
                 continue
             if [_sig(x) for x in first] != [_sig(x) for x in second]:
-                continue
-            only_second = _outs(second) - _outs(first)
-            inside = [id(y) for y in _walk(nodes)]
-            rest = json.dumps({**flow, "steps": None}) + json.dumps(nodes[:i + k] + nodes[i + 2 * k:]) + \
-                json.dumps([_shallow(x) for x in _walk(flow.get("steps")) if id(x) not in inside])
-            if any(_uses(rest, v) for v in only_second):
                 continue
             del nodes[i + k:i + 2 * k]
             notes.append(f"removed {k} step(s) written twice in a row ({', '.join(x.get('action', '?') for x in first)})")
@@ -304,7 +303,8 @@ def refine(flow, cat, notes=None, connects=True):
     notes = [] if notes is None else notes
     if not isinstance(flow, dict) or not isinstance(flow.get("steps"), list):
         return notes
-    _drop_repeats(flow, flow["steps"], notes)
+    if connects:            # rule 6 not for one part of a flow built in parts either: the merged flow gets it
+        _drop_repeats(flow["steps"], notes)
     _fix_lists(flow, flow["steps"], cat, notes, _types(flow, cat))
     if connects:            # not for one part of a flow built in parts: the merged flow gets them
         _add_connects(flow, cat, notes)

@@ -71,4 +71,4 @@ def test_steady_mode_drops_the_wall_clock_limits(monkeypatch):
     assert p.stop_after > 0 and p.time_limit > 0 and p.step_time > 0
     monkeypatch.setenv("OOA_STEADY", "1")
     q = S.Policy().for_mode("ultra")
-    assert q.stop_after == q.time_limit == q.step_time == 0 and q.best_of == p.best_of
+    assert q.stop_after == 0 and q.time_limit == q.step_time == S.STEADY_LIMIT and q.best_of == p.best_of

@@ -44,6 +44,8 @@ def main(argv):
     rnd = "2d"
     if "--round" in argv:
         k = argv.index("--round")
+        if k + 1 >= len(argv) or argv[k + 1] not in KITS:
+            raise SystemExit(f"--round needs one of: {', '.join(KITS)}")
         rnd = argv[k + 1]
         del argv[k:k + 2]
     name, docs = KITS[rnd]

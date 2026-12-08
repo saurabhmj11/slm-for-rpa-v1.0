@@ -444,9 +444,11 @@ def compare_main(a):
         # the new model is cached like the others (its copy keeps the file's size and time): a crash loses nothing
         new = score_cached(rpa, "new model" + tag, work / "new", data / "catalog.jsonl", data / "examples.jsonl",
                            "context", nstep, rows, ids, a, platform, work)
-        both = [i for i in ids if i in new and all(i in sc for sc in scores.values())]
+        return scores, new
+
+    def report(k, scores, new, both):
         print(f"\n== results{' of run ' + str(k + 1) if a.repeat > 1 else ''} on the {len(both)} requests "
-              f"{'all models' if packs else 'the new model'} finished")
+              f"{'all models' if packs else 'the new model'} finished" + (" in every run" if a.repeat > 1 else ""))
         sums = {}
         for label, (root, cat, ex, fmt, step) in packs.items():
             r_, v_, t_ = summarize(scores[label], both)
@@ -460,8 +462,16 @@ def compare_main(a):
 
     if a.steady:
         os.environ["OOA_STEADY"] = "1"
-    rounds = [one_round(k) for k in range(max(1, a.repeat))]
+    raw = [one_round(k) for k in range(max(1, a.repeat))]
     os.environ.pop("OOA_SEED_OFFSET", None)
+    # every run is judged on the SAME requests: those every model finished in every run (a run cut by --minutes
+    # would otherwise be compared on fewer requests, where an absolute --margin means something else)
+    both_all = [i for i in ids if all(i in new_ and all(i in sc for sc in sc_.values()) for sc_, new_ in raw)]
+    full = [i for i in ids if raw[0][1].get(i) is not None]
+    if a.repeat > 1 and len(both_all) < len(full):
+        print(f"  note: only {len(both_all)} requests were finished by every model in every run: the runs are compared "
+              "on those (raise --minutes for all)")
+    rounds = [report(k, sc_, new_, both_all) for k, (sc_, new_) in enumerate(raw)]
     sums, (n_right, n_ver), both = rounds[0]
     o_right, o_ver = sums.get(ref, (-1, -1))
     better = decide(rounds, ref, a.margin)
@@ -492,7 +502,9 @@ def compare_main(a):
     else:
         print("  the new model is NOT better: it is not installed. It is kept in", new_dir)
         s_ = sums.get("start model")
-        if a.install and s_ and both and s_ > sums.get("installed model", (-1, -1)):
+        start_better = bool(s_) and decide([(sm, sm["start model"], b) for sm, _, b in rounds], "installed model",
+                                           a.margin)          # the same rule: every run, the margin
+        if a.install and s_ and both and start_better:
             # the start model (Drive's newer one) beats the older installed model: install it instead, so the PC
             # uses the Colab model and the next refine / RL starts from it
             sroot, _, _, _, sstep = packs["start model"]

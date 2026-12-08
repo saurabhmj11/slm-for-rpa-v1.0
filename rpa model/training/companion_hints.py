@@ -31,6 +31,7 @@ SFTP = re.compile(r"\b(?:s?ftp|file transfer)\b", _I)
 # list/add_item, file/get_name were tried and dropped (0-16% precision)
 PDF_TABLE = re.compile(r"\b(?:table|tables|rows|columns|line items)\b[^.;]{0,60}\bpdf\b|\bpdf\b[^.;]{0,60}\b(?:table|tables|"
                        r"rows|columns|line items)\b", _I)
+PDF_OUT = re.compile(r"\b(?:to|as|into|in(?:to)? a|make|create|export|print|save|convert)\b[^.;]{0,25}\bpdfs?\b", _I)
 DB_BULK = re.compile(r"\b(?:bulk[- ]?insert|bulk[- ]?load|load (?:it|them|the \w+|all \w+) into|insert (?:all|every|"
                      r"them|it|the (?:rows|records|file|csv|table)))\b", _I)
 EXCEL = re.compile(r"\b(?:excel|workbook|xlsx|xls|spreadsheet)\b", _I)
@@ -63,7 +64,7 @@ def hints(request, shown_ids, cat):
         out.append("ooa.database/connect")
     if SFTP.search(text):
         out.append("ooa.file_transfer/connect")
-    if PDF_TABLE.search(text):
+    if PDF_TABLE.search(text) and not PDF_OUT.search(text):        # read tables FROM a pdf, not write one to it
         out.append("ooa.pdf/extract_tables")
     if DB.search(text) and DB_BULK.search(text):
         out.append("ooa.database/bulk_insert")

@@ -109,9 +109,12 @@ class Policy:
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
         out = replace(self, mode=mode, **MODES[mode])
-        if steady():
-            out = replace(out, stop_after=0.0, time_limit=0.0, step_time=0.0)
+        if steady():          # limits so far away they never cut, but every code path (batched decoding, step waves)
+            out = replace(out, stop_after=0.0, time_limit=STEADY_LIMIT, step_time=STEADY_LIMIT)    # stays the app's
         return out
+
+
+STEADY_LIMIT = 10.0 ** 6      # seconds: OOA_STEADY's time limits (about 11 days)
 
 
 def steady():
