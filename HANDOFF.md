@@ -116,6 +116,10 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - `training/diversity_check.py --train ... --test eval/*.jsonl --catalog ...`: distinct / effective action sequences, top-10 share, bigrams / trigrams, toolkit mixes, length buckets; per test file the share whose must actions appear in order inside one training flow (seen whole) vs novel, must pairs seen, actions never trained. On the repo's `data/extra_sft` only (3,235 rows): 435 sequences (236 effective), 19% of catalog actions; set 3 and the composed set 0% seen whole, must pairs seen 49% / 34%. Run it on the laptop's `train_data\sft_render` for the real numbers.
 - Tests: `training/test_coverage_diversity.py` (no platform checkout needed), added to `local_check.py`.
 
+## Plan
+
+Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
+
 ## Waiting on the owner
 
 - `eval_output.txt` and any `*.rows.json` after evaluation, to fill the progress report's results table.
