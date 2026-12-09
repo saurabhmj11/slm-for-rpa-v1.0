@@ -107,6 +107,9 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            # 2e: data aimed at the installed model's probe failures (make_round2e_data.py) and missing-step drills,
            # from the installed model (2d if it won), the same gentle lr; validation as 2d (composed pairs included)
            "2e": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # rft: the model's own checker-proven answers (make_rft_data.py), short and gentle (2e's chunk 4 spiked
+           # at lr 0.08: lower here), best chunk kept
+           "rft": {"steps": 1500, "chunks": 6, "lr": 0.04, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
            # 2e2: 2e's data made again with the longest part last, plus glue, near-miss and Hinglish / casual drills
            # (make_round2e_data.py --round 2e2); the same run shape as 2e, from the model installed then
            "2e2": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}

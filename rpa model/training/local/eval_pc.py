@@ -46,7 +46,8 @@ sys.path.append(str(HERE.parent.parent / "assistant"))
 from model_backend import tokenizer_problem                    # noqa: E402  (a model and the tokenizer it needs)
 SETS = [("plain_requests.jsonl", "set 1"), ("plain_requests_2.jsonl", "set 2"),
         ("plain_requests_3.jsonl", "set 3"), ("beginner_requests.jsonl", "beginner"),
-        ("compose_requests.jsonl", "composed")]     # long processes from family pairs never composed in training
+        ("compose_requests.jsonl", "composed"),
+        ("gold_requests.jsonl", "gold")]          # real requests with flows people checked (training/gold_set.py)     # long processes from family pairs never composed in training
 
 
 def recall_in_order(need, got):

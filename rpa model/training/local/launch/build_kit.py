@@ -38,12 +38,15 @@ def crlf(b):
 
 KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "2e": ("round2e_kit", ("RUN_ROUND2E.ps1", "READ_ME_2E.txt")),
+        "rft": ("rft_kit", ("RUN_RFT.ps1", "READ_ME_RFT.txt")),
         "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"2e2": ["training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
                  "training/reword.py", "training/compose_flows.py", "training/local/make_round2e_data.py",
                  "training/gen_dataflow.py", "training/gen_fix.py", "training/render_dataflow.py",
-                 "training/diversity_check.py", "training/data_engine.py"]}
+                 "training/diversity_check.py", "training/data_engine.py"],
+         "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
+                 "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 
 
 def main(argv):

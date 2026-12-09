@@ -716,6 +716,11 @@ REFINE2E_SHARES = {"compose2e_train.jsonl": 0.30, "fix2e_train.jsonl": 0.10, "co
                    "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01,
                    "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
 REFINE2E_REPLAY = 0.09
+# rft (train_pc --recipe rft, make_rft_data.py): the installed model's own answers that the checker proved correct
+# (best of 8 per request, hard requests first); a third of the budget, the rest replays everything so the model keeps
+# what it knows
+REFINE_RFT_SHARES = {"rft_train.jsonl": 0.35}
+REFINE_RFT_REPLAY = 0.65
 # 2e2 (train_pc --recipe 2e2, make_round2e_data.py --round 2e2; notes/ROUND_2E_PLAN.md step 4): the 2e data made
 # again (probe of the model installed then, the longest part moved last in half the draws) plus the three new kinds of
 # drill: glue steps between two parts, look-alike actions told apart by one word, Hinglish / casual wording of known
@@ -782,6 +787,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2C_SHARES, REFINE2C_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2d":
         views = plan_topup(stats, b, REFINE2D_SHARES, REFINE2D_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "rft":
+        views = plan_topup(stats, b, REFINE_RFT_SHARES, REFINE_RFT_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2e":
         views = plan_topup(stats, b, REFINE2E_SHARES, REFINE2E_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2e2":

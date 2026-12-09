@@ -164,7 +164,7 @@ def overlap_index(requests):
     return idx
 
 
-EVAL_SETS = ("plain_requests*.jsonl", "beginner_requests*.jsonl")   # every test set (eval/, or flat in Colab)
+EVAL_SETS = ("plain_requests*.jsonl", "beginner_requests*.jsonl", "gold_requests*.jsonl")   # every test set (eval/, or flat in Colab)
 MAX_RATIO = 0.8                      # difflib ratio of the normalised texts: the same request with small edits
 
 
