@@ -106,7 +106,10 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            "2d": {"steps": 4000, "chunks": 8, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
            # 2e: data aimed at the installed model's probe failures (make_round2e_data.py) and missing-step drills,
            # from the installed model (2d if it won), the same gentle lr; validation as 2d (composed pairs included)
-           "2e": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+           "2e": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 2e2: 2e's data made again with the longest part last, plus glue, near-miss and Hinglish / casual drills
+           # (make_round2e_data.py --round 2e2); the same run shape as 2e, from the model installed then
+           "2e2": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
@@ -614,7 +617,11 @@ def main(argv=None):
         views, stats, bud, table = T.plan_for_local(str(data), a.mode, a.steps, tps, smoltalk_rows=a.smoltalk,
                                                     chars_per_token=cpt, recipe=a.recipe) \
             if data.exists() and (data / "val.jsonl").exists() else ({}, {}, 0, [])
-    done = state.get("done", 0) if state or not colab else int(c_st.get("done", 0) or 0)
+        _gone = T.recipe_missing(stats, a.recipe) if refine and stats else []
+        if _gone:                              # the plan would spread their share over the other files
+            problems.append(f"recipe {a.recipe} trains on {T.short_list(_gone)}, missing in {data}: make that data "
+                            f"(make_round2e_data.py --round {a.recipe}, every step on) and put it in place first")
+    done =state.get("done", 0) if state or not colab else int(c_st.get("done", 0) or 0)
     if a.measure:
         done = 0
     bounds = chunk_bounds(a.steps, a.chunks)                    # chunk k trains steps bounds[k]..bounds[k+1]

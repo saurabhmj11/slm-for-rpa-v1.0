@@ -346,11 +346,15 @@ class StrictCheck:
 
 # ---------------------------------------------------------------------------------------------------------- running
 
+DRILL_MODULES = ("glue_drills", "nearmiss_drills")   # round 2e2 drills: made only on request (--only), so an
+                                                    # all-families run (make_big_dataflow) stays as it was
+
+
 def load_families(only=None):
     pkg = HERE / "dataflow_families"
     fams = {}
     for f in sorted(pkg.glob("*.py")):
-        if f.stem.startswith("_") or (only and f.stem not in only):
+        if f.stem.startswith("_") or (only and f.stem not in only) or (not only and f.stem in DRILL_MODULES):
             continue
         mod = importlib.import_module(f"dataflow_families.{f.stem}")
         for k, (fn, w) in mod.FAMILIES.items():

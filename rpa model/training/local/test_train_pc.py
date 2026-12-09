@@ -1601,3 +1601,113 @@ def test_refine2e_aims_at_the_targeted_rows_and_keeps_2d():
     tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
     assert max(tok, key=tok.get) == "compose2e_train.jsonl" and max(v.values()) <= 2.0 + 1e-9
     assert tok["compose_train.jsonl"] > 0 and tok["fix2e_train.jsonl"] > 0
+
+
+TWO_E2_STATS = {"decomposition_train.jsonl": (1500, 1480), "wording_train.jsonl": (1360, 1160),
+                "dataflow_big_train.jsonl": (149400, 1960), "compose_train.jsonl": (60000, 2600),
+                "compose2e2_train.jsonl": (40000, 2700), "fix2e2_train.jsonl": (8000, 3200),
+                "glue2e_train.jsonl": (10000, 1900), "nearmiss2e_train.jsonl": (6000, 1900),
+                "reword2e_train.jsonl": (8000, 2000)}
+
+
+def test_refine2e2_gives_the_plan_mix_with_or_without_the_2e_files():
+    r = P.RECIPES["2e2"]
+    assert abs(sum(T.REFINE2E2_SHARES.values()) + T.REFINE2E2_REPLAY - 1.0) < 1e-9
+    assert {k: r[k] for k in ("steps", "chunks", "lr", "warmup_chunks", "keep_best")} == \
+        {k: P.RECIPES["2e"][k] for k in ("steps", "chunks", "lr", "warmup_chunks", "keep_best")}
+    b = T.budget(r["steps"], P.TOKENS_PER_STEP)
+    plan = {"compose2e2_train.jsonl": 0.25, "glue2e_train.jsonl": 0.10, "nearmiss2e_train.jsonl": 0.08,
+            "fix2e2_train.jsonl": 0.08, "reword2e_train.jsonl": 0.06, "compose_train.jsonl": 0.10,
+            "dataflow_big_train.jsonl": 0.10}
+    for with_2e in (False, True):
+        s = dict(REFINE_STATS, **TWO_E2_STATS)
+        s.pop("dataflow_train.jsonl")
+        if with_2e:                                    # the 2e kit ran first: its files are in sft_render too
+            s.update({"compose2e_train.jsonl": (40000, 2700), "fix2e_train.jsonl": (8000, 3200)})
+        v = T.plan_topup(s, b, T.REFINE2E2_SHARES, T.REFINE2E2_REPLAY, max_views=T.REFINE2B_MAX_VIEWS)
+        tok = {n: v[n] * s[n][0] * s[n][1] for n in v}
+        tot = sum(tok.values())
+        assert abs(tot - b) / b < 0.02 and max(v.values()) <= 2.0 + 1e-9
+        assert max(tok, key=tok.get) == "compose2e2_train.jsonl"
+        for n, share in plan.items():                  # each within a point and a half of the plan
+            assert abs(tok[n] / tot - share) < 0.015, (with_2e, n, tok[n] / tot)
+        if with_2e:
+            assert 0 < tok["compose2e_train.jsonl"] / tot < 0.03
+
+
+def test_round2e2_data_step_keeps_2e_unchanged_and_stamps_the_compose_options():
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import make_round2e_data as M
+    assert {k: M.ROUNDS["2e"][k] for k in ("glue", "nearmiss", "reword", "long_last")} == \
+        {"glue": 0, "nearmiss": 0, "reword": 0, "long_last": 0.0}
+    assert M.ROUNDS["2e"]["work"] == "round2e" and M.ROUNDS["2e2"]["work"] == "round2e2"
+    assert (M.ROUNDS["2e2"]["glue"], M.ROUNDS["2e2"]["nearmiss"], M.ROUNDS["2e2"]["reword"]) == (10000, 6000, 8000)
+    assert 0 < M.ROUNDS["2e2"]["long_last"] <= 1
+    with tempfile.TemporaryDirectory() as d:
+        w = Path(d)
+        rec = w / "records.jsonl"
+        rec.write_text('{"request": "a"}\n', encoding="utf-8")
+        (w / "part000.jsonl").write_text("{}\n", encoding="utf-8")
+        (w / "fix_records.jsonl").write_text("{}\n", encoding="utf-8")
+        (w / "rendered" / "compose").mkdir(parents=True)
+        M.compose_stamp(w, {"long_last": 0.0}, rec)      # a 2e folder from before the stamp: made with 0, kept
+        assert rec.exists() and (w / "fix_records.jsonl").exists() and (w / "rendered").exists()
+        M.compose_stamp(w, {"long_last": 0.5}, rec)      # other options: composed again
+        assert not rec.exists() and not (w / "part000.jsonl").exists() and not (w / "fix_records.jsonl").exists()
+        assert not (w / "rendered").exists()
+        assert json.loads((w / "compose_opts.json").read_text(encoding="utf-8")) == {"long_last": 0.5}
+        # capped: one per request (any case), a cap per action sequence, at most n
+        f = w / "x.jsonl"
+        flow = {"steps": [{"id": "s1", "action": "ooa.file/copy", "args": {}}]}
+        rows = [{"kind": "flow", "request": r, "flow": flow, "source": "dataflow:x"} for r in ("A", "a", "b", "c", "d")]
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        out, nseq = M.capped([f], 10, 2)
+        assert [r["request"] for r in out] == ["A", "b"] and nseq == 1
+        assert len(M.capped([f], 1, 9)[0]) == 1
+
+
+def test_round2e2_drill_sizes_and_records_are_stamped():
+    """another --glue / --nearmiss / --reword size remakes that step (0 leaves its sft_render file out), and rendered
+    shards and the examples index follow the records they were made from"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import make_round2e_data as M
+    with tempfile.TemporaryDirectory() as d:
+        w, sft = Path(d) / "work", Path(d) / "sft"
+        (w / "shards").mkdir(parents=True)
+        sft.mkdir()
+        dsts = {"glue": "glue2e_train.jsonl", "nearmiss": "nearmiss2e_train.jsonl", "reword": "reword2e_train.jsonl"}
+        for name in ("glue", "nearmiss"):
+            (w / f"{name}_records.jsonl").write_text("{}\n", encoding="utf-8")
+            (w / f"{name}_p000.jsonl").write_text("{}\n", encoding="utf-8")
+            (w / "rendered" / name / "s000").mkdir(parents=True)
+            (w / "shards" / f"{name}_000.jsonl").write_text("{}\n", encoding="utf-8")
+            (sft / dsts[name]).write_text("{}\n", encoding="utf-8")
+        M.drill_stamp(w, sft, {"glue": 3000, "nearmiss": 2000, "reword": 0}, dsts)   # before the stamp: made again
+        assert not (w / "glue_records.jsonl").exists() and not (sft / "glue2e_train.jsonl").exists()
+        for name in ("glue", "nearmiss"):
+            (w / f"{name}_records.jsonl").write_text("{}\n", encoding="utf-8")
+            (w / "rendered" / name / "s000").mkdir(parents=True, exist_ok=True)
+            (sft / dsts[name]).write_text("{}\n", encoding="utf-8")
+        M.drill_stamp(w, sft, {"glue": 3000, "nearmiss": 2000, "reword": 0}, dsts)   # same sizes: kept
+        assert (w / "glue_records.jsonl").exists() and (sft / "nearmiss2e_train.jsonl").exists()
+        M.drill_stamp(w, sft, {"glue": 0, "nearmiss": 1000, "reword": 0}, dsts)      # off / resized: thrown away
+        for name in ("glue", "nearmiss"):
+            assert not (w / f"{name}_records.jsonl").exists() and not (w / "rendered" / name).exists()
+            assert not (sft / dsts[name]).exists() and not (w / "shards" / f"{name}_000.jsonl").exists()
+        assert json.loads((w / "drill_opts.json").read_text(encoding="utf-8")) == {"glue": 0, "nearmiss": 1000,
+                                                                                    "reword": 0}
+        # render stamp: a remade records file loses its rendered shards; the index is remade with it
+        rec, glue, ix = w / "records.jsonl", w / "glue_records.jsonl", w / "index_records.jsonl"
+        rec.write_text('{"request": "a"}\n', encoding="utf-8")
+        glue.write_text('{"request": "g"}\n', encoding="utf-8")
+        files = {"compose": rec, "glue": glue}
+        M.render_stamp(w, ix, files)
+        ix.write_text("{}\n", encoding="utf-8")
+        (w / "rendered" / "compose" / "s000").mkdir(parents=True)
+        (w / "rendered" / "glue" / "s000").mkdir(parents=True)
+        M.render_stamp(w, ix, files)                     # nothing changed: kept
+        assert ix.exists() and (w / "rendered" / "glue" / "s000").exists()
+        glue.write_text('{"request": "g2"}\n', encoding="utf-8")
+        M.render_stamp(w, ix, files)
+        assert not ix.exists() and not (w / "rendered" / "glue" / "s000").exists()
+        assert not (w / "rendered" / "compose" / "s000").exists()

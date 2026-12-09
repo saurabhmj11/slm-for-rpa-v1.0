@@ -295,6 +295,46 @@ def test_step_guard_skips_bad_steps_and_keeps_the_weights_finite():
     assert scaler.get_scale() == 2.0 ** 126 and "overflow caught by GradScaler" in printed[-1], printed[-1]
 
 
+def test_refine2e2_recipe_through_plan_for_local():
+    """recipe 2e2 (make_round2e_data.py --round 2e2) plans its own shares: the targeted composed rows first, every new
+    2e2 file in the mix, no file over the refine cap; recipe 2e on the same folder does not see the 2e2 files as focus."""
+    row = lambda n: (json.dumps({"messages": [{"role": "user", "content": "x" * n}]}) + "\n")
+    files = {"compose2e2_train.jsonl": (600, 7000), "fix2e2_train.jsonl": (150, 8000), "glue2e_train.jsonl": (200, 5000),
+             "nearmiss2e_train.jsonl": (120, 5000), "reword2e_train.jsonl": (160, 5000),
+             "compose_train.jsonl": (900, 7000), "dataflow_big_train.jsonl": (2000, 5000),
+             "long_train.jsonl": (60, 4500), "synth_train.jsonl": (500, 3000)}
+    with tempfile.TemporaryDirectory() as d:
+        for n, (rows, chars) in files.items():
+            with open(os.path.join(d, n), "w", encoding="utf-8") as f:
+                f.write(row(chars) * rows)
+        open(os.path.join(d, "val.jsonl"), "w").write("{}\n")
+        v, st, b, lines = T.plan_for_local(d, "refine", 40, 32768, recipe="2e2")
+        tok = {n: v[n] * st[n][0] * st[n][1] for n in v}
+        assert set(files) <= set(v) and all(v[n] > 0 for n in files)
+        assert max(tok, key=tok.get) == "compose2e2_train.jsonl"
+        assert max(v.values()) <= T.REFINE2B_MAX_VIEWS + 1e-9
+        v2e, _, _, _ = T.plan_for_local(d, "refine", 40, 32768, recipe="2e")
+        assert v2e != v
+    assert abs(sum(T.REFINE2E2_SHARES.values()) + T.REFINE2E2_REPLAY - 1.0) < 1e-9
+
+
+def test_refine2e2_names_missing_2e2_files():
+    """a 2e2 file that is missing (a data run with --glue 0, the placement step skipped) is named, not silently
+    planned around; 2e's optional files are not required"""
+    row = json.dumps({"messages": [{"role": "user", "content": "x" * 3000}]}) + "\n"
+    with tempfile.TemporaryDirectory() as d:
+        for n in ("compose2e2_train.jsonl", "fix2e2_train.jsonl", "compose_train.jsonl", "dataflow_big_train.jsonl"):
+            open(os.path.join(d, n), "w", encoding="utf-8").write(row * 50)
+        open(os.path.join(d, "val.jsonl"), "w").write("{}\n")
+        _v, st, _b, lines = T.plan_for_local(d, "refine", 40, 32768, recipe="2e2")
+        gone = T.recipe_missing(st, "2e2")
+        assert gone == ["glue2e_train.jsonl", "nearmiss2e_train.jsonl", "reword2e_train.jsonl"], gone
+        assert any(l.startswith("! recipe 2e2") and "glue2e_train.jsonl" in l for l in lines), lines[-2:]
+        assert T.recipe_missing(st, "2e") == []
+        _v, _st, _b, lines2e = T.plan_for_local(d, "refine", 40, 32768, recipe="2e")
+        assert not any(l.startswith("!") for l in lines2e)
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

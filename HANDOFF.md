@@ -131,6 +131,15 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - Recipe `2e` (train_pc RECIPES + sft_setup REFINE2E_SHARES): 3,000 steps, 6 chunks, lr 0.08, keep best; compose2e 30%, fix2e 10%, 2d's compose 15%, dataflow_big 12%, the rest as 2d.
 - Not done yet: Hinglish wording templates; step-level drills in the step builder's own format.
 
+## Round 2e2 (9 Dec): glue, near-miss, long-part-last and Hinglish data; kit `round2e2_kit.zip`
+
+- New parts, all made from templates and all passing the platform checker: `training/dataflow_families/glue_drills.py` (glue steps between two parts), `training/dataflow_families/nearmiss_drills.py` (look-alike actions told apart by one word), `compose_flows.py --long-last` (the longest part moved last), `training/reword.py` (Hinglish / casual wording of the 2c2 records; the flows are unchanged).
+- `make_round2e_data.py --round 2e2` works in its own folder `train_data/round2e2`, so the 2e data is never reused or overwritten. It runs a new probe of the installed model, then 40k composed rows with `--long-last 0.15` (longest part last in about half the rows), 8k fix drills, 10k glue, 6k near-miss and 8k reworded rows. It writes `compose2e2`, `fix2e2`, `glue2e`, `nearmiss2e`, `reword2e` `_train.jsonl` and `examples.2e2.jsonl`. Without `--round` it still makes exactly the 2e data.
+- Recipe `2e2` (train_pc RECIPES + sft_setup REFINE2E2_SHARES): the same run shape as 2e (3,000 steps, 6 chunks, lr 0.08, keep best). Mix: compose2e2 25%, glue 10%, near-miss 8%, fix2e2 8%, reword 6%, 2d compose 10%, dataflow_big 10%. The rest is 2e's files (3%, when present), the weak areas of earlier rounds, and a 5% replay.
+- Kit `training/local/launch/RUN_ROUND2E2.ps1` + `READ_ME_2E2.txt` (`build_kit.py --round 2e2`). It works with or without the 2e kit and starts from whatever model is installed. It skips the 2d re-score (B) when the 2e kit already ran (`-Rescore` forces it) and writes `round2e2_results.zip`.
+- Dry run on a fake laptop tree, with a stub for the probe answers: 1,200 composed rows (74% with the longest part last), 3,000 glue, 2,000 near-miss and 1,000 reworded rows (56% Hinglish), 0 checker problems, and all of them rendered. A second run resumed in 0 s.
+- Open: `gen_dataflow.py` with no `--only` now also loads the two new drill modules. A fresh `make_big_dataflow.py` run would mix them in (about 7% and 3% of its rows). The 2e2 data step is not affected.
+
 ## int8 serving (8 Dec): switch + benchmark, not yet measured
 
 - `assistant/quantize.py`: `OOA_INT8=1` makes NanochatLocal (CPU only) use PyTorch dynamic int8 for every Linear with 64+ inputs and outputs (attention, MLP, the output head unless `OOA_INT8_HEAD=0`); tiny gates stay float; nanochat's Linear subclass is turned into nn.Linear first. No retraining, the model file is unchanged.

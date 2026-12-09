@@ -17,6 +17,11 @@ has never seen together; validation pairs pick the best training chunk without t
     python training/compose_flows.py RECORDS.jsonl OUT.jsonl --n 60000 [--seed 7] [--per-seq 40]
     python training/compose_flows.py RECORDS.jsonl eval/compose_requests.jsonl --split test --n 150 --seed 2026
     python training/compose_flows.py RECORDS.jsonl val_compose_records.jsonl --split val --n 300
+
+Last-part emphasis (round 2e, --long-last SHARE): with probability SHARE the part with the most real actions is moved
+to the end of the process (2 or 3 parts; the others keep their order), because 2d's model missed more actions in the
+second half of long requests. Such runs also write "parts" (real actions per part, in order) on each record; with
+SHARE 0 (the default) the output is exactly what it was before, byte for byte.
 """
 import argparse, copy, hashlib, json, os, random, re, sys
 from collections import Counter, defaultdict
@@ -172,6 +177,21 @@ def _strict(cat):
     return _STRICT[id(cat)]
 
 
+def part_len(rec):
+    """A part's size for last-part emphasis: its real actions (log / set / comment / delay not counted)."""
+    return len(must_of(rec["flow"]))
+
+
+def longest_last(recs):
+    """The parts with the longest one moved to the end, the others in their order (unchanged when it is already
+    last, or when the longest is a tie that includes the last part)."""
+    lens = [part_len(r) for r in recs]
+    if lens[-1] == max(lens):
+        return list(recs)
+    i = lens.index(max(lens))
+    return recs[:i] + recs[i + 1:] + [recs[i]]
+
+
 def compose(recs, rng, cat):
     flow = join_flows([r["flow"] for r in recs])
     if flow is None:
@@ -276,9 +296,11 @@ class Guide:
         return fs
 
 
-def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=None, three_share=0.3):
+def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=None, three_share=0.3, long_last=0.0):
     """split: "train" (pairs held out for neither), "val" or "test" (every pair of the process in that tier).
-    targets / graph: round 2e's guided draw (Guide); three_share: share of three-part processes (train only)."""
+    targets / graph: round 2e's guided draw (Guide); three_share: share of three-part processes (train only).
+    long_last: share of processes whose longest part is moved last (0: no extra random draw, the output as before);
+    when above 0 every record carries "parts" (real actions per part, in order)."""
     rng = random.Random(seed)
     by_fam = defaultdict(list)
     for r in records:
@@ -295,7 +317,12 @@ def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=No
         tiers = {tier(fs[i], fs[j]) for i in range(k) for j in range(i + 1, k)}
         if tiers != {None if split == "train" else split}:     # never a pair of another split
             continue
-        rec = compose([rng.choice(by_fam[f]) for f in fs], rng, cat)
+        parts = [rng.choice(by_fam[f]) for f in fs]
+        if long_last > 0 and rng.random() < long_last:       # the family set (and so its tier) is unchanged
+            parts = longest_last(parts)
+        rec = compose(parts, rng, cat)
+        if rec is not None and long_last > 0:
+            rec["parts"] = [part_len(r) for r in parts]
         if rec is None or rec["request"] in seen_req:
             continue
         shape = tuple(must_of(rec["flow"]))
@@ -325,12 +352,16 @@ def main(argv=None):
     ap.add_argument("--targets", default=None, help="round 2e: data_engine.py's targets.json (train split only)")
     ap.add_argument("--graph", default=None, help="round 2e: action_graph.json, to prefer plausible new joins")
     ap.add_argument("--three-share", type=float, default=0.3, help="share of three-part processes (train)")
+    ap.add_argument("--long-last", type=float, default=0.0,
+                    help="round 2e: share of processes whose part with the most actions is placed last (0: as before)")
     ap.add_argument("--as-eval", action="store_true",
                     help="write eval rows (prompt, must, source) whatever the split: round 2e's probe set")
     ap.add_argument("--skip-requests", default=None,
                     help="a JSONL of records whose requests must not be made again (a probe set made from training "
                          "pairs stays out of the data trained on)")
     a = ap.parse_args(argv)
+    if not 0.0 <= a.long_last <= 1.0:
+        ap.error("--long-last is a share between 0 and 1")
     R.configure(a.catalog, a.schema)
     recs = [json.loads(l) for l in open(a.records, encoding="utf-8") if l.strip()]
     load = (lambda p: json.loads(open(p, encoding="utf-8").read()) if p else None)
@@ -341,7 +372,8 @@ def main(argv=None):
                 skip.add(skip_key(json.loads(l)))
     extra = int(a.n * 0.3) + 10 if skip else 0
     out = run(recs, a.n + extra, a.seed, a.split, a.per_seq if a.split == "train" else 1, load_cat(a.catalog),
-              targets=load(a.targets), graph=load(a.graph), three_share=a.three_share)
+              targets=load(a.targets), graph=load(a.graph), three_share=a.three_share,
+              long_last=a.long_last)
     out = [r for r in out if skip_key(r) not in skip][:a.n]
     tmp = a.out + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fo:

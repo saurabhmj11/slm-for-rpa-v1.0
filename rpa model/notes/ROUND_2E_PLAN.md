@@ -53,22 +53,31 @@ Built already (pushed, tested, review-fixed):
   targets (missed actions, broken pairs, failing families; verified answers only).
 - 40k processes composed toward the targets and plausible new graph joins (60% guided, 40% uniform).
 - 8k missing-step fix drills (a too-long drill is dropped, never turned into a plain flow).
-To build:
-- **Glue drills** (about 10k): short two-part requests whose join needs a glue step (to_records before a list
-  loop, list/add_item + list/size for "collect and count", from_records before writing a table, file/get_name for
-  "move to a folder named after", excel/close after edits).
-- **Near-miss contrast drills** (about 6k): pairs of requests that differ in one word and need the two look-alike
-  actions (extract_text / extract_tables, csv/write / datatable/write_to_file, database/query / execute / bulk_insert).
-- **Last-part emphasis**: in composed rows, the longer part goes last half the time, so the model practises
-  finishing long requests.
-- **Hinglish and casual wording** (about 8k): the same flows with mixed Hindi-English and casual phrasing
-  ("orders.csv me jinka Status Cancelled hai ..."), from templates, no AI-written text.
-- Diversity check on the result (`diversity_check.py`): distinct sequences up, no collapse onto the targets.
+Built for round 2e2 (9 Dec; tested, in `round2e2_kit.zip`; run with `make_round2e_data.py --round 2e2`):
+- **Glue drills** (10k): `training/dataflow_families/glue_drills.py`, 5 families (records_loop, collect_count,
+  records_table, name_into, excel_edit). Each join needs to_records, list/add_item + list/size, from_records,
+  file/get_name or excel/close. Test: `test_glue_drills.py`.
+- **Near-miss contrast drills** (6k): `training/dataflow_families/nearmiss_drills.py`. Both sides come from one
+  template and differ in the decisive word: extract_text / extract_tables, csv/write / write_to_file json,
+  query / execute, execute / bulk_insert. Test: `test_nearmiss_drills.py`.
+- **Last-part emphasis**: `compose_flows.py --long-last 0.15` (the 2e2 default). Without it about 42% of rows
+  already end with their longest part; 0.15 makes that about half, as planned (0.5 gives about 71%). With 0 the output is byte-identical to before.
+- **Hinglish and casual wording** (8k): `training/reword.py` rewords the 2c2 training records. The flow stays the
+  same; about 56% of rows are Hinglish, the rest casual. Each row is checked for literals, meaning words, strict
+  data flow, the checker and grounding. Test: `test_reword.py`.
+- Data step: `make_round2e_data.py --round 2e2` works in its own folder `train_data/round2e2`, with a new probe of
+  the installed model. The glue and near-miss drills come from parallel gen_dataflow parts, capped at 40 rows per
+  action sequence. It writes `compose2e2`, `fix2e2`, `glue2e`, `nearmiss2e` and `reword2e` `_train.jsonl`, plus
+  `examples.2e2.jsonl`. `--round 2e` (the default) still makes exactly the 2e data.
+- Diversity check: the laptop kit runs `diversity_check.py` after the data step. On the dry run, the new files raised
+  the number of distinct sequences from 2,954 (2d sample) to 6,872, and the top 10 sequences hold 2.2% of rows.
 
 ### Step 4. Train 2e (laptop GPU, about 2-2.5 h)
-`train_pc.py --mode refine --recipe 2e` from the installed model. Mix: targeted composed 25%, glue 10%, near-miss
-8%, fix drills 8%, Hinglish 6%, 2d composed 10%, data-flow 10%, the rest replay. Best chunk by validation, then the
-real decision by step 5.
+`train_pc.py --mode refine --recipe 2e2` from the installed model (built: `sft_setup.REFINE2E2_SHARES`, kit
+`RUN_ROUND2E2.ps1`). Mix: targeted composed 25%, glue 10%, near-miss 8%, fix drills 8%, Hinglish 6%, 2d composed
+10%, data-flow 10%. The other 23%: 2e's own files if the 2e kit ran (3%), the weak areas of earlier rounds and a
+replay. Run: 3,000 steps, 6 chunks, lr 0.08, the best chunk kept. Best chunk by validation, then the real decision
+by step 5.
 
 ### Step 5. Score and decide (laptop, 2 x 1-3 h)
 Auto mode, all 289, two seed sets, against the installed model. Install only by the pass rule in section 2.

@@ -149,6 +149,97 @@ def test_skip_key_matches_a_record_and_its_probe_row():
     assert C.skip_key(rec) != C.skip_key(dict(row, source="compose:famA+famC"))
 
 
+def _sized(n_list, src):
+    """A record whose flow has n_list real file/list steps (plus a log, which is not counted)."""
+    f = json.loads(json.dumps(A))
+    f["steps"] = [{"id": f"l{i}", "action": "ooa.file/list", "args": {"folder": "$folder"}, "out": {"files": "files"}}
+                  for i in range(n_list)] + [f["steps"][1]]
+    return {"kind": "flow", "request": f"{src} request", "flow": f, "source": f"dataflow:{src}"}
+
+
+def test_longest_last_moves_only_the_longest_part():
+    a, b, c = _sized(3, "a"), _sized(1, "b"), _sized(2, "c")
+    assert [C.part_len(r) for r in (a, b, c)] == [3, 1, 2]
+    assert C.longest_last([a, b]) == [b, a]
+    assert C.longest_last([b, a]) == [b, a]                  # already last: unchanged
+    assert C.longest_last([a, b, c]) == [b, c, a]            # the others keep their order
+    assert C.longest_last([b, a, c]) == [b, c, a]
+    d = _sized(3, "d")
+    assert C.longest_last([a, b, d]) == [a, b, d]            # a tie that includes the last part: unchanged
+    assert C.longest_last([a, d, b]) == [d, b, a]            # tie not last: the first longest goes last
+
+
+def _fake_compose(recs, rng, cat):
+    """compose() without the platform checker: the parts' order is what the test looks at."""
+    rng.choice(C.JOIN)
+    return {"kind": "flow", "request": " / ".join(r["request"] for r in recs) + ".",
+            "flow": C.join_flows([r["flow"] for r in recs]), "source": "compose:" + "+".join(C.family(r) for r in recs),
+            "_lens": [C.part_len(r) for r in recs]}
+
+
+def _run_fake(long_last=None, seed=4, n=150):
+    recs = [_sized(1 + (i % 4), f"fam{i % 24}") for i in range(96)]
+    for i, r in enumerate(recs):
+        r["request"] = f"step {i} of fam{i % 24}"
+    kw = {} if long_last is None else {"long_last": long_last}
+    real = C.compose
+    C.compose = _fake_compose
+    try:
+        return C.run(recs, n, seed, "train", 1000, {}, log=lambda *_: None, three_share=0.4, **kw)
+    finally:
+        C.compose = real
+
+
+def test_long_last_zero_is_the_default_draw_and_adds_no_field():
+    out0 = _run_fake(0.0)
+    assert out0 == _run_fake()                               # no extra random draw: the same records, same order
+    assert all("parts" not in r for r in out0)
+
+
+def test_long_last_one_puts_the_longest_part_last_and_keeps_tiers():
+    out = _run_fake(1.0)
+    assert len(out) == 150 and any(len(r["parts"]) == 3 for r in out)
+    differ = [r for r in out if max(r["parts"]) != min(r["parts"])]
+    assert differ and all(r["parts"][-1] == max(r["parts"]) for r in differ)
+    assert all(r["parts"] == r["_lens"] for r in out)        # "parts" follows the order the flow was joined in
+    for r in out:
+        fs = r["source"][len("compose:"):].split("+")
+        assert all(C.tier(x, y) is None for i, x in enumerate(fs) for y in fs[i + 1:])
+    base = _run_fake(0.0)
+    share = sum(r["_lens"][-1] == max(r["_lens"]) for r in base if max(r["_lens"]) != min(r["_lens"])) / \
+        max(1, sum(max(r["_lens"]) != min(r["_lens"]) for r in base))
+    assert share < 0.9                                       # without the option the longest part is often first
+
+
+def test_long_last_half_is_between():
+    out = _run_fake(0.5, n=300)
+    differ = [r for r in out if max(r["parts"]) != min(r["parts"])]
+    share = sum(r["parts"][-1] == max(r["parts"]) for r in differ) / len(differ)
+    assert 0.55 < share < 0.95
+
+
+def test_long_last_on_real_records_when_the_test_data_is_there():
+    """The platform checker and flow_refine on real composed rows (skipped without OOA_SCHEMA and RPA_RECORDS)."""
+    schema, src = os.environ.get("OOA_SCHEMA"), os.environ.get("RPA_RECORDS")
+    cat_p = os.path.join(HERE, "..", "data", "catalog", "catalog.jsonl")
+    if not (schema and src and os.path.exists(schema) and os.path.exists(src) and os.path.exists(cat_p)):
+        print("  (skipped: set OOA_SCHEMA and RPA_RECORDS for the real-data check)")
+        return
+    import copy
+    C.R.configure(cat_p, schema)
+    cat = C.load_cat(cat_p)
+    recs = [json.loads(l) for l in open(src, encoding="utf-8") if l.strip()][:6000]
+    out = C.run(recs, 120, 7, "train", 40, cat, log=lambda *_: None, three_share=0.4, long_last=1.0)
+    assert len(out) >= 100
+    differ = [r for r in out if max(r["parts"]) != min(r["parts"])]
+    assert sum(r["parts"][-1] == max(r["parts"]) for r in differ) >= 0.95 * len(differ)
+    for r in out:
+        text = json.dumps(r["flow"], ensure_ascii=False)
+        assert not C.R.problems(text) and not C.flow_refine.refine(copy.deepcopy(r["flow"]), cat)
+        assert len(r["flow"]["id"]) <= 64 and sum(r["parts"]) == len(C.must_of(r["flow"]))
+        assert not C._strict(cat).problems(r["request"], r["flow"], C._NoBuilder())
+
+
 if __name__ == "__main__":
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

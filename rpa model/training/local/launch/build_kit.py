@@ -3,6 +3,7 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
 
     python training/local/launch/build_kit.py OUT_DIR            round2d_kit.zip (RUN_LAUNCH.ps1, READ_ME_FIRST.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -36,7 +37,13 @@ def crlf(b):
 
 
 KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
-        "2e": ("round2e_kit", ("RUN_ROUND2E.ps1", "READ_ME_2E.txt"))}
+        "2e": ("round2e_kit", ("RUN_ROUND2E.ps1", "READ_ME_2E.txt")),
+        "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt"))}
+# modules a kit's data step runs: a kit without them would fail hours into the run
+NEEDS = {"2e2": ["training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
+                 "training/reword.py", "training/compose_flows.py", "training/local/make_round2e_data.py",
+                 "training/gen_dataflow.py", "training/gen_fix.py", "training/render_dataflow.py",
+                 "training/diversity_check.py", "training/data_engine.py"]}
 
 
 def main(argv):
@@ -53,6 +60,10 @@ def main(argv):
     out.mkdir(parents=True, exist_ok=True)
     z = out / f"{name}.zip"
     n = 0
+    put = {p.relative_to(RPA).as_posix() for p in files()}
+    missing = [f for f in NEEDS.get(rnd, []) if f not in put]
+    if missing:
+        raise SystemExit(f"the {rnd} kit needs: {', '.join(missing)}")
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         for doc in docs:                                              # Windows line endings for PowerShell / Notepad
             zf.writestr(f"{name}/{doc}", crlf((HERE / doc).read_bytes()))

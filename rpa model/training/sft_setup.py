@@ -716,6 +716,27 @@ REFINE2E_SHARES = {"compose2e_train.jsonl": 0.30, "fix2e_train.jsonl": 0.10, "co
                    "session_train.jsonl": 0.02, "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01,
                    "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
 REFINE2E_REPLAY = 0.09
+# 2e2 (train_pc --recipe 2e2, make_round2e_data.py --round 2e2; notes/ROUND_2E_PLAN.md step 4): the 2e data made
+# again (probe of the model installed then, the longest part moved last in half the draws) plus the three new kinds of
+# drill: glue steps between two parts, look-alike actions told apart by one word, Hinglish / casual wording of known
+# flows. Targeted composed 25%, glue 10%, near-miss 8%, fix drills 8%, Hinglish 6%, 2d composed 10%, data-flow 10%;
+# the rest (23%): 2e's own files when the 2e kit ran (3%), the weak areas of earlier rounds and a replay of the others
+REFINE2E2_SHARES = {"compose2e2_train.jsonl": 0.25, "glue2e_train.jsonl": 0.10, "nearmiss2e_train.jsonl": 0.08,
+                    "fix2e2_train.jsonl": 0.08, "reword2e_train.jsonl": 0.06, "compose_train.jsonl": 0.10,
+                    "dataflow_big_train.jsonl": 0.10, "compose2e_train.jsonl": 0.02, "fix2e_train.jsonl": 0.01,
+                    "decomposition_train.jsonl": 0.03, "long_train.jsonl": 0.03, "beginner_train.jsonl": 0.03,
+                    "wording_train.jsonl": 0.02, "v5_train.jsonl": 0.01, "business2_train.jsonl": 0.01,
+                    "session_train.jsonl": 0.01, "clarify_train.jsonl": 0.01}
+REFINE2E2_REPLAY = 0.05
+# files a recipe exists to train on: plan_topup moves a missing file's share to the others, which is right for the
+# optional ones (2e's files when the 2e kit did not run) but not for these (recipe_missing, train_pc --check)
+RECIPE_NEEDS = {"2e2": ("compose2e2_train.jsonl", "fix2e2_train.jsonl", "glue2e_train.jsonl", "nearmiss2e_train.jsonl",
+                        "reword2e_train.jsonl")}
+
+
+def recipe_missing(stats, recipe):
+    """The files recipe needs (RECIPE_NEEDS) that are not in stats (missing or empty)."""
+    return [n for n in RECIPE_NEEDS.get(recipe, ()) if n not in stats]
 
 
 def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
@@ -763,11 +784,18 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2D_SHARES, REFINE2D_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2e":
         views = plan_topup(stats, b, REFINE2E_SHARES, REFINE2E_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "2e2":
+        views = plan_topup(stats, b, REFINE2E2_SHARES, REFINE2E2_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:
         views = plan_topup(stats, b)
-    return views, stats, b, mixture_table(stats, views, b)
+    table = mixture_table(stats, views, b)
+    gone = recipe_missing(stats, recipe) if mode == "refine" else []
+    if gone:
+        table.append(f"! recipe {recipe} needs files that are missing in {sft_dir}: {', '.join(gone)} (their share "
+                     "went to the other files)")
+    return views, stats, b, table
 
 
 if __name__ == "__main__":
