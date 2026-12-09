@@ -125,6 +125,15 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - Composed failures (2d): needed 13.9 actions on average, wrote 19.1; missed more in the second half (510 vs 399); repeated segments (csv/read + remove_duplicates twice) and near-miss swaps (extract_text for extract_tables, csv/write for write_to_file, query for execute); most missed: list/add_item, list/size, datatable/from_records, to_records, csv/write, file/get_name, excel/close.
 - Next before 2e: score 2d and 2c2 in fast mode (`OOA_EVAL_MODE=fast`, single answer, no step builder / critic) to see whether the pipeline hides 2d's gain.
 
+## Round 2e results (9 Dec): no gain, nothing installed; 2c2 stays (step 18000 pack)
+
+- Steady scoring works: the same model with the same seeds in two kits gave 0 of 289 different answers; with other seeds 13 of 289 flipped (4.5%). Real noise is now about +-4 of 289.
+- 2d re-scored with the pipeline fixes (steady, two runs): 83 vs 83, 84 vs 84 (wins/losses 14/14, 16/16). Not installed.
+- 2e (best chunk 3 of 6; chunk 4 validation spiked 0.0185 -> 0.0673, then recovered to 0.0265): 81 vs 83 and 86 vs 84. Not installed (needs +5 in both).
+- Consistent across both rounds and both runs: composed recall in order FALLS with composed training (2c2 56% -> 2d / 2e 50%); set 2 rises (13 -> 14-15 of 15), set 1 falls (19 -> 17-18 of 20). Composed data is not teaching composition.
+- 2e probe: 13 of 400 composed processes right with 2c2. Data: 40,764 compose2e rows, 7,771 fix drills; training set 129k distinct sequences (34.7k effective), 88% of catalog actions used.
+- Next: the fast-mode diagnosis (single answer, no step builder / critic) of 2c2 vs 2d vs 2e before any more composed data (2e2 is the same direction); see notes/ROUND_2E_PLAN.md step 0.
+
 ## Round 2e data (8 Dec, built while 2d runs): data engine + guided composition + missing-step drills
 
 - `training/local/make_round2e_data.py` (laptop, resumable, folder `train_data/round2e`): 1. probe: 400 new composed processes from TRAINING family pairs only, none of 2d's (`compose_flows --as-eval --skip-requests`); 2. the installed model answers them (eval_pc run_scoring, auto mode, `--minutes`); 3. `training/data_engine.py` -> targets (missed actions, broken pairs, failing families); 4. 40k processes composed toward the targets (`compose_flows --targets --graph`, `Guide`: 60% guided, 40% uniform; target families drawn about twice as often in a test on the repo sample); 5. 8k missing-step drills (`gen_fix.py` on them); 6. render. Writes `compose2e_train.jsonl`, `fix2e_train.jsonl`, `examples.2e.jsonl`. The benchmark (eval/*.jsonl) is never used to pick data.
