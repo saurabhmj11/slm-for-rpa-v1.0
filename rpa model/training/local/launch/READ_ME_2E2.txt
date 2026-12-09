@@ -10,7 +10,7 @@ rows to a list, a table from records, a file's name, closing Excel), picked look
 table, CSV for JSON, a database read for a change) and lost the end of long requests. 2e2 adds data for exactly that:
   - glue drills (10,000): short two-part requests whose join needs a glue step
   - near-miss drills (6,000): requests that differ in one word and need the two look-alike actions
-  - long part last: in half of the composed processes the longest part is moved to the end
+  - long part last: about half of the composed processes end with their longest part (about 4 in 10 before)
   - Hinglish and casual wording (8,000): the same checked flows asked in mixed Hindi-English or casual words
 Everything is made from templates and passes the platform checker; no AI-written text.
 
@@ -19,7 +19,7 @@ What it does
      round2e_results\eval_2d_steady\done.txt); -Rescore runs it anyway.
   C. Round 2e2 data (folder train_data\round2e2, its own; the 2e data is not touched): 400 new composed processes the
      installed model answers (none from the test requests); the data engine reads its mistakes; 40,000 processes
-     composed toward them (longest part last in half the draws); 8,000 "missing step" fix drills; the glue,
+     composed toward them (about half end with the longest part); 8,000 "missing step" fix drills; the glue,
      near-miss and reworded rows above; a variety report. Then a gentle 3,000-step refine of the installed model
      (recipe 2e2, 6 chunks, the best chunk kept). Mix: targeted composed 25%, glue 10%, near-miss 8%, fix drills 8%,
      Hinglish / casual 6%, 2d composed 10%, data-flow 10%, the rest earlier data.
