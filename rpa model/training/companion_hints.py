@@ -25,6 +25,17 @@ MAILBOX = re.compile(r"\b(?:inbox|mailbox|unread|e-?mails? (?:whose|with|that|fr
 DB = re.compile(r"\b(?:database|sql|table in (?:the )?(?:db|database)|db\b|oracle|postgres|mysql|sql server)\b", _I)
 SFTP = re.compile(r"\b(?:s?ftp|file transfer)\b", _I)
 
+# near-miss guard (9 Dec, the 2d composed answers): the request names what it wants, the model picks a look-alike
+# or leaves out a glue step. Each rule kept only at 80%+ precision on the TRAINING flows (data/extra_sft, 9 Dec):
+# extract_tables 100%, bulk_insert 100%, excel/close 100%; rules for write_to_file, database/execute and
+# list/add_item, file/get_name were tried and dropped (0-16% precision)
+PDF_TABLE = re.compile(r"\b(?:table|tables|rows|columns|line items)\b[^.;]{0,60}\bpdf\b|\bpdf\b[^.;]{0,60}\b(?:table|tables|"
+                       r"rows|columns|line items)\b", _I)
+PDF_OUT = re.compile(r"\b(?:to|as|into|in(?:to)? a|make|create|export|print|save|convert)\b[^.;]{0,25}\bpdfs?\b", _I)
+DB_BULK = re.compile(r"\b(?:bulk[- ]?insert|bulk[- ]?load|load (?:it|them|the \w+|all \w+) into|insert (?:all|every|"
+                     r"them|it|the (?:rows|records|file|csv|table)))\b", _I)
+EXCEL = re.compile(r"\b(?:excel|workbook|xlsx|xls|spreadsheet)\b", _I)
+
 SESSION_USERS = {"ooa.email/connect": ("ooa.email/",), "ooa.database/connect": ("ooa.database/",),
                  "ooa.file_transfer/connect": ("ooa.file_transfer/",)}
 
@@ -53,5 +64,11 @@ def hints(request, shown_ids, cat):
         out.append("ooa.database/connect")
     if SFTP.search(text):
         out.append("ooa.file_transfer/connect")
+    if PDF_TABLE.search(text) and not PDF_OUT.search(text):        # read tables FROM a pdf, not write one to it
+        out.append("ooa.pdf/extract_tables")
+    if DB.search(text) and DB_BULK.search(text):
+        out.append("ooa.database/bulk_insert")
+    if EXCEL.search(text) and any(a in shown for a in ("ooa.excel/open", "ooa.excel/create_workbook")):
+        out.append("ooa.excel/close")
     have = set(shown)
     return [a for a in dict.fromkeys(out) if a in cat and a not in have]

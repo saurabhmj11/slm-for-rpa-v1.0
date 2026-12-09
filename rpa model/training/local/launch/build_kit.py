@@ -1,7 +1,8 @@
-"""Build round2d_kit.zip: RUN_LAUNCH.ps1 + READ_ME_FIRST.txt + the code files the laptop's v7 folder needs, under
-"rpa model/" (the script copies them over the v7 folder; the laptop keeps its own model, data and catalog).
+"""Build a laptop kit: its script + read-me + the code files the laptop's v7 folder needs, under "rpa model/" (the
+script copies them over the v7 folder; the laptop keeps its own model, data and catalog).
 
-    python training/local/launch/build_kit.py OUT_DIR
+    python training/local/launch/build_kit.py OUT_DIR            round2d_kit.zip (RUN_LAUNCH.ps1, READ_ME_FIRST.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -34,16 +35,29 @@ def crlf(b):
     return b.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
 
 
+KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
+        "2e": ("round2e_kit", ("RUN_ROUND2E.ps1", "READ_ME_2E.txt"))}
+
+
 def main(argv):
+    argv = list(argv)
+    rnd = "2d"
+    if "--round" in argv:
+        k = argv.index("--round")
+        if k + 1 >= len(argv) or argv[k + 1] not in KITS:
+            raise SystemExit(f"--round needs one of: {', '.join(KITS)}")
+        rnd = argv[k + 1]
+        del argv[k:k + 2]
+    name, docs = KITS[rnd]
     out = Path(argv[0] if argv else ".").resolve()
     out.mkdir(parents=True, exist_ok=True)
-    z = out / "round2d_kit.zip"
+    z = out / f"{name}.zip"
     n = 0
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name in ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt"):          # Windows line endings for PowerShell / Notepad
-            zf.writestr(f"round2d_kit/{name}", crlf((HERE / name).read_bytes()))
+        for doc in docs:                                              # Windows line endings for PowerShell / Notepad
+            zf.writestr(f"{name}/{doc}", crlf((HERE / doc).read_bytes()))
         for p in files():
-            zf.write(p, f"round2d_kit/rpa model/{p.relative_to(RPA).as_posix()}")
+            zf.write(p, f"{name}/rpa model/{p.relative_to(RPA).as_posix()}")
             n += 1
     print(f"{z} ({z.stat().st_size / 1e6:.1f} MB, {n} code files)")
     return 0

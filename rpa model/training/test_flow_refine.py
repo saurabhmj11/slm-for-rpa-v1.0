@@ -99,6 +99,74 @@ def test_loop_inside_a_loop_over_the_same_list_is_collapsed():
     assert acts(f["steps"]) == ["core/loop", "core/log"]
 
 
+def _read_dedupe(out_tbl):
+    return [{"id": "a", "action": "ooa.csv/read", "args": {"path": "C:\\t.csv"}, "out": {"table": "t"}},
+            {"id": "b", "action": "ooa.datatable/remove_duplicates", "args": {"table": "$t"}, "out": {"table": out_tbl}}]
+
+
+def test_a_block_written_twice_in_a_row_is_removed():
+    steps = _read_dedupe("clean") + [dict(x, id=x["id"] + "2") for x in _read_dedupe("clean")] + \
+        [{"id": "w", "action": "ooa.csv/write", "args": {"table": "$clean", "path": "C:\\o.csv"}}]
+    f = {"variables": [], "steps": steps}
+    notes = FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["ooa.csv/read", "ooa.datatable/remove_duplicates", "ooa.csv/write"]
+    assert any("written twice" in n for n in notes)
+
+
+def test_a_repeat_whose_own_output_is_used_later_is_kept():
+    steps = _read_dedupe("clean") + [dict(x, id=x["id"] + "2") for x in _read_dedupe("clean2")] + \
+        [{"id": "w", "action": "ooa.csv/write", "args": {"table": "$clean2", "path": "C:\\o.csv"}}]
+    f = {"variables": [], "steps": steps}
+    FR.refine(f, CAT)
+    assert len(acts(f["steps"])) == 5                       # removing it would break $clean2
+
+
+def test_same_action_with_other_inputs_is_not_a_repeat():
+    s1 = {"id": "a", "action": "ooa.file/copy", "args": {"source": "C:\\a.txt", "target": "D:\\"}}
+    s2 = {"id": "b", "action": "ooa.file/copy", "args": {"source": "C:\\b.txt", "target": "D:\\"}}
+    f = {"variables": [], "steps": [s1, s2]}
+    FR.refine(f, CAT)
+    assert len(f["steps"]) == 2
+
+
+def test_a_pure_repeat_inside_a_loop_is_removed_but_a_side_effect_is_kept():
+    get = {"id": "g", "action": "ooa.file/get_name", "args": {"path": "$f"}, "out": {"name": "nm"}}
+    move = {"id": "m", "action": "ooa.file/move", "args": {"source": "$f", "target": "D:\\done"}}
+    loop = {"id": "l", "action": "core/loop", "args": {"iterator": "list", "over": "$files", "as": "f"},
+            "children": [get, dict(get, id="g2"), move, dict(move, id="m2")]}
+    f = {"variables": [{"name": "files", "type": "List", "direction": "input"}], "steps": [loop]}
+    FR.refine(f, CAT)
+    assert acts(f["steps"]) == ["core/loop", "ooa.file/get_name", "ooa.file/move", "ooa.file/move"]
+
+
+def test_a_copy_writing_a_flow_output_is_kept():
+    s1 = {"id": "a", "action": "ooa.pdf/extract_text", "args": {"path": "$p"}, "out": {"text": "t"}}
+    s2 = dict(s1, id="b", out={"text": "result"})
+    f = {"variables": [{"name": "p", "type": "String", "direction": "input"},
+                       {"name": "result", "type": "String", "direction": "output"}], "steps": [s1, s2]}
+    FR.refine(f, CAT)
+    assert len(f["steps"]) == 2                              # different outputs: not a copy
+
+
+def test_counters_key_presses_and_branches_are_never_repeats():
+    inc = {"id": "i", "action": "ooa.number/increment", "args": {"value": "$n"}, "out": {"result": "n"}}
+    keys = {"id": "k", "action": "ooa.desktop/press_keys", "args": {"keys": "{DOWN}"}}
+    log = {"id": "lg", "action": "core/log", "args": {"message": "x"}}
+    if1 = {"id": "c1", "action": "core/if", "args": {"condition": "$n > 1"}, "children": [log]}
+    if2 = {"id": "c2", "action": "core/if", "args": {"condition": "$n > 1"}, "else": [dict(log, id="lg2")]}
+    for pair in ([inc, dict(inc, id="i2")], [keys, dict(keys, id="k2")], [if1, if2]):
+        f = {"variables": [{"name": "n", "type": "Number", "direction": "local"}], "steps": [dict(x) for x in pair]}
+        FR.refine(f, CAT)
+        assert len(f["steps"]) == 2, pair[0]["action"]
+
+
+def test_no_repeat_removal_inside_a_part():
+    steps = _read_dedupe("clean") + [dict(x, id=x["id"] + "2") for x in _read_dedupe("clean")]
+    f = {"variables": [], "steps": steps}
+    FR.refine(f, CAT, connects=False)                         # one part of a flow built in parts
+    assert len(f["steps"]) == 4
+
+
 if __name__ == "__main__":                  # runs without pytest too: python training/test_flow_refine.py
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

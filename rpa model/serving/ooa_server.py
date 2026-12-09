@@ -108,7 +108,20 @@ class Policy:
         logs, context) stay as they are. An unknown mode raises ValueError."""
         if mode not in MODES:
             raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
-        return replace(self, mode=mode, **MODES[mode])
+        out = replace(self, mode=mode, **MODES[mode])
+        if steady():          # limits so far away they never cut, but every code path (batched decoding, step waves)
+            out = replace(out, stop_after=0.0, time_limit=STEADY_LIMIT, step_time=STEADY_LIMIT)    # stays the app's
+        return out
+
+
+STEADY_LIMIT = 10.0 ** 6      # seconds: OOA_STEADY's time limits (about 11 days)
+
+
+def steady():
+    """OOA_STEADY=1 (scoring only, never the app): no wall-clock limits (stop_after, time_limit, step_time). With
+    them a busy CPU cuts attempts earlier and the same model gives other answers; without them an answer depends
+    only on the model, the prompt and the seeds, so two runs of one model agree."""
+    return os.environ.get("OOA_STEADY", "0") == "1"
 
 
 # The assistant's modes: Policy presets on top of the client's policy (the only place they are defined). Studio and

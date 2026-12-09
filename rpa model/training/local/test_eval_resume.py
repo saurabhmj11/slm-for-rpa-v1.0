@@ -49,3 +49,26 @@ def test_a_crash_keeps_the_scores_made_and_raises(tmp_path, monkeypatch):
     res = E.score_cached(rpa, "new model", tmp_path / "m", tmp_path / "cat", None, "context", 1, [], ["a", "b", "c"],
                          _args(), tmp_path, work)
     assert set(seen) == {"a", "b"} and set(res) == {"a", "b", "c"}
+
+
+def test_decide_needs_every_run_and_the_margin():
+    ref = "installed model"
+    run = lambda new, old: ({ref: old}, new, ["x"])
+    assert E.decide([run((90, 260), (83, 265))], ref)
+    assert not E.decide([run((90, 260), (83, 265)), run((80, 260), (83, 265))], ref)      # lost the second run
+    assert not E.decide([run((90, 260), (83, 265))], ref, margin=10)                    # +7 < +10
+    assert E.decide([run((93, 250), (83, 265)), run((95, 250), (84, 265))], ref, margin=10)
+    assert E.decide([run((83, 266), (83, 265))], ref) and not E.decide([run((83, 265), (83, 265))], ref)
+    assert not E.decide([({ref: (83, 265)}, (99, 280), [])], ref)                         # no request finished
+    assert E.decide([({}, (10, 20), ["x"])], None)                                     # nothing installed yet
+
+
+def test_steady_mode_drops_the_wall_clock_limits(monkeypatch):
+    sys.path.insert(0, str(Path(E.__file__).resolve().parent.parent.parent / "serving"))
+    import ooa_server as S
+    monkeypatch.delenv("OOA_STEADY", raising=False)
+    p = S.Policy().for_mode("ultra")
+    assert p.stop_after > 0 and p.time_limit > 0 and p.step_time > 0
+    monkeypatch.setenv("OOA_STEADY", "1")
+    q = S.Policy().for_mode("ultra")
+    assert q.stop_after == 0 and q.time_limit == q.step_time == S.STEADY_LIMIT and q.best_of == p.best_of

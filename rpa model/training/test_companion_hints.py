@@ -47,3 +47,16 @@ if __name__ == "__main__":
     for t in tests:
         t()
     print(f"ALL {len(tests)} COMPANION HINT TESTS PASSED")
+
+
+def test_near_miss_rules_offer_the_named_action():
+    cat = {a: {"outputs": []} for a in ("ooa.pdf/extract_tables", "ooa.pdf/extract_text", "ooa.database/bulk_insert",
+                                         "ooa.database/query", "ooa.excel/close", "ooa.excel/open")}
+    h = CH.hints("Extract the sales table in the PDF report on page 2", ["ooa.pdf/extract_text"], cat)
+    assert "ooa.pdf/extract_tables" in h
+    assert "ooa.pdf/extract_tables" not in CH.hints("Get the text out of a PDF", ["ooa.pdf/extract_text"], cat)
+    h = CH.hints("bulk insert the cleaned rows into the stg table in our PostgreSQL db", ["ooa.database/query"], cat)
+    assert "ooa.database/bulk_insert" in h
+    assert "ooa.excel/close" in CH.hints("Open the workbook and update the totals", ["ooa.excel/open"], cat)
+    assert "ooa.excel/close" not in CH.hints("Open the workbook and update the totals", ["ooa.excel/close",
+                                                                                    "ooa.excel/open"], cat)
