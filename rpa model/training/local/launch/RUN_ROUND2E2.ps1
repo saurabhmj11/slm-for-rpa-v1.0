@@ -211,11 +211,11 @@ if (-not $SkipTrain) {
     $State = Join-Path $RunDir "state.json"
     $st = $null
     if (Test-Path -LiteralPath $State) { $st = Get-Content -LiteralPath $State -Raw | ConvertFrom-Json }
-    # -Restart throws away a finished run once: the run it made is noted (2e2_restarted.txt), so running the same
-    # line again after a stop continues instead of training yet another one
+    # -Restart throws away a finished run once: the run it made is noted by its start time (2e2_restarted.txt; its
+    # 'finished' is only set later, by D), so running the same line again continues instead of training another one
     $RestartMark = Join-Path $Out "2e2_restarted.txt"
-    $Restarted = $st -and $st.finished -and (Test-Path -LiteralPath $RestartMark) -and
-                 ((Get-Content -LiteralPath $RestartMark -Raw).Trim() -eq "$($st.finished)")
+    $Restarted = $st -and $st.finished -and $st.started -and (Test-Path -LiteralPath $RestartMark) -and
+                 ((Get-Content -LiteralPath $RestartMark -Raw).Trim() -eq "$($st.started)")
     $Train2e2 = -not ($st -and $st.finished -and (-not $Restart -or $Restarted))
     if (-not $Train2e2) {
         if ($st.no_result) { $NoResult = $true }
@@ -243,8 +243,8 @@ if (-not $SkipTrain) {
         if ($rc -eq 3) { Write-Host "`nNo chunk beat the start model on validation: nothing to score." -ForegroundColor Yellow; $NoResult = $true }
         elseif ($rc -ne 0) { Stop-Run "training stopped (exit $rc). Run this script again to continue." }
         if ($Restart -and (Test-Path -LiteralPath $State)) {
-            $fin = (Get-Content -LiteralPath $State -Raw | ConvertFrom-Json).finished
-            if ($fin) { "$fin" | Set-Content -LiteralPath $RestartMark }
+            $began = (Get-Content -LiteralPath $State -Raw | ConvertFrom-Json).started
+            if ($began) { "$began" | Set-Content -LiteralPath $RestartMark }
         }
     }
 

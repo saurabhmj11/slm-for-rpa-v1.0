@@ -116,10 +116,11 @@ def f_pdf_text_or_table(B, rng):
                           f"all the {doc} PDFs in the folder, one by one"])
         sh = f"folder ki har {doc} PDF"
     pargs = {"path": pdf}
-    ptxt = ""
+    ptxt = ph = ""
     if page is not None:
         pargs["pages"] = str(page)
         ptxt = f" (page {page} only)" if page != "1-2" else " (pages 1-2 only)"
+        ph = f" (sirf page {page})" if page != "1-2" else " (sirf pages 1-2)"
         lits.append(str(page))
     var = "table" if table else "text"
     ext_save = "csv" if table else "txt"
@@ -186,7 +187,7 @@ def f_pdf_text_or_table(B, rng):
     flow = b.flow(f"{'Table' if table else 'Text'} from the {doc} PDF", steps, outputs)
     prep = "from" if verb.endswith(" out") else pick(rng, ["of", "from"] if verb in ("read", "get", "grab") else ["from", "out of"])
     core = f"{verb} {obj} {prep} {stxt}{ptxt} {etxt}"
-    hing = [f"{sh} se {_bare(obj)} nikaal ke {eh}", f"{sh} ka {_bare(obj)} {verb} karo aur {eh}"]
+    hing = [f"{sh}{ph} se {_bare(obj)} nikaal ke {eh}", f"{sh}{ph} ka {_bare(obj)} {verb} karo aur {eh}"]
     return _style(core, rng, hing, lits), flow
 
 
@@ -345,10 +346,11 @@ def _count_end(b, rng, d, nvar, lits):
         f"rows hon to {who} ko count email karo, warna log karo"
 
 
-def _tx(b, body):
-    """begin_transaction ... commit, rolled back in the catch when it fails."""
+def _tx(b, body, after=()):
+    """begin_transaction ... commit, rolled back in the catch when it fails. `after` (the steps that use the count) runs
+    after the commit inside the try, so a rolled-back run never reports or tests a count it did not commit."""
     return [b.try_([b.s("ooa.database/begin_transaction", "Start a transaction", {})] + body +
-                   [b.s("ooa.database/commit", "Commit the changes", {})],
+                   [b.s("ooa.database/commit", "Commit the changes", {})] + list(after),
                    [b.s("ooa.database/rollback", "Undo the changes", {}),
                     b.log("Rolled back: ${error_message}", "Log the error", "error")], "Change the rows in one transaction")]
 
@@ -414,7 +416,7 @@ def f_db_read_or_change(B, rng):
     ends, outputs, etxt, eh = _count_end(b, rng, d, "n", lits)
     trying = not tx and rng.random() < 0.3
     if tx:
-        body = pre + _tx(b, main) + ends
+        body = pre + _tx(b, main, ends)
         etxt = pick(rng, TX_P) + ", " + etxt
         eh = "ek transaction me, " + eh
     else:
@@ -430,6 +432,7 @@ def f_db_read_or_change(B, rng):
         core = f"{verb} the {d['items']} {wtxt} in {dbname}{tail} {etxt}"
     if trying:
         core += ", " + pick(rng, TRY_P)
+        eh += ", " + TRY_H
     hing = [f"{where_h} {d['items']} {wtxt}, unko {verb} karo{tail}, {eh}"]
     core, hing = core + start[0], [h + start[1] for h in hing]
     return _style(core, rng, hing, lits), flow
@@ -511,19 +514,21 @@ def f_db_insert_one_or_many(B, rng):
             flow = b.flow(f"Add one {d['one']}", steps)
             core = pick(rng, [f"{phrase} {stxt} into the {tbl} table in {dbname}, {cond}",
                               f"in {dbname}, {phrase} {stxt} into the {tbl} table, {cond}"])
+            hing = [f"{dbname} ki {tbl} table me {phrase} {stxt}, {cond}"]
             if trying:
                 core += ", " + pick(rng, TRY_P)
-            hing = [f"{dbname} ki {tbl} table me {phrase} {stxt}, {cond}"]
+                hing = [h + ", " + TRY_H for h in hing]
             core, hing = core + start[0], [h + start[1] for h in hing]
             return _style(core, rng, hing, lits), flow
         main = pre + [ins]
     ends, outputs, etxt, eh = _count_end(b, rng, d, "n", lits)
     tx = not many and rng.random() < 0.3
     if tx:
-        main = _tx(b, main)
+        body = _tx(b, main, ends)
         etxt = pick(rng, TX_P) + ", " + etxt
         eh = "ek transaction me, " + eh
-    body = main + ends
+    else:
+        body = main + ends
     trying = not tx and rng.random() < 0.3
     if trying:
         body = _try_wrap(b, body, "insert into the database")
@@ -533,6 +538,7 @@ def f_db_insert_one_or_many(B, rng):
                       f"in {dbname}, {phrase} {stxt} into the {tbl} table {etxt}"])
     if trying:
         core += ", " + pick(rng, TRY_P)
+        eh += ", " + TRY_H
     hing = [f"{dbname} ki {tbl} table me {phrase} {stxt}, {eh}"]
     core, hing = core + start[0], [h + start[1] for h in hing]
     return _style(core, rng, hing, lits), flow

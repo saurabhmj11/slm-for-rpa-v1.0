@@ -23,7 +23,7 @@ The flow is never changed. Records whose request is already Hinglish, and "clari
 Output source: the input source with ":reword" appended ("dataflow:files_age.zip_old:reword"); base_family() gives the
 family back without it.
 
-Usage: python reword.py RECORDS.jsonl OUT.jsonl [--n 8000] [--seed 7] [--hinglish-share 0.6]
+Usage: python reword.py RECORDS.jsonl OUT.jsonl [--n 8000] [--seed 7] [--hinglish-share 0.4]
        [--catalog CATALOG.jsonl] [--schema flow.v1.json] [--examples K]
 """
 import argparse
@@ -328,6 +328,12 @@ CONJ = {"and", "or", "aur", "ya"}
 # phrase rules on the masked, lowercased text (applied in order). N = a masked literal or a number; rules marked
 # numeric apply only when that literal is a number ('under 0.01', not 'under Clinic').
 N = r"(⟦\d+⟧|\d[\d,.]*)"
+# a unit right after the number goes with it ('5 lakh se zyada', not '5 se zyada lakh'); a masked unit ('KB') counts
+# only when its text is a unit (checked in hinglish())
+UNITS = r"lakhs?|crores?|thousand|million|k|kb|mb|gb|bytes?|rupees|rs|%|percent|seconds?|minutes?|mins|hours?|weeks?|" \
+        r"months?|years?|times|tries|attempts|retries|rows|records|items|files|emails|mails"
+U = r"(?: (" + UNITS + r"|⟦\d+⟧))?"
+UNIT_RX = re.compile(r"(?:" + UNITS + r")", re.I)
 PHRASES = [
     (r"\bnot (?:been )?(?:modified|changed|touched|updated) (?:in|within|during) the (?:last|past) " + N + r" days?\b",
      [r"pichhle \1 din me modify nahi hui", r"pichhle \1 din me change nahi hui"], 0),
@@ -340,13 +346,17 @@ PHRASES = [
     (r"\bolder than " + N + r" days?\b", [r"\1 din se purani", r"\1 din se zyada purani"], 0),
     (r"\bolder than " + N + r" (hours?|weeks?|months?|years?)\b", [r"\1 \2 se purani"], 0),
     (r"\b" + N + r" days? old\b", [r"\1 din purani"], 0),
-    (r"\b(?:more|greater) than " + N, [r"\1 se zyada"], 1),
-    (r"\b(?:over|above) " + N, [r"\1 se upar", r"\1 se zyada"], 1),
-    (r"\b(?:less|fewer) than " + N, [r"\1 se kam"], 1),
-    (r"\b(?:under|below) " + N, [r"\1 se kam", r"\1 se neeche"], 1),
-    (r"\bat least " + N, [r"kam se kam \1"], 1),
-    (r"\bat most " + N, [r"zyada se zyada \1"], 1),
-    (r"\bup to " + N, [r"\1 tak"], 1),
+    (r"\bin " + N + r" days? or (?:fewer|less)\b", [r"\1 din ya usse kam me"], 0),
+    (r"\b" + N + U + r" or (?:fewer|less)\b", [r"\1\2 ya usse kam"], 1),
+    (r"\b" + N + U + r" or more\b", [r"\1\2 ya usse zyada"], 1),
+    (r"\b(?:more|greater) than " + N + U, [r"\1\2 se zyada"], 1),
+    (r"\b(?:over|above) " + N + U, [r"\1\2 se upar", r"\1\2 se zyada"], 1),
+    (r"\b(?:less|fewer) than " + N + U, [r"\1\2 se kam"], 1),
+    (r"\b(?:under|below) " + N + U, [r"\1\2 se kam", r"\1\2 se neeche"], 1),
+    (r"\bat least " + N + U, [r"kam se kam \1\2"], 1),
+    (r"\bat most " + N + U, [r"zyada se zyada \1\2"], 1),
+    (r"\bup to " + N + U, [r"\1\2 tak"], 1),
+    (r"\b(?:tell|let) me (?:know )?(?:by|via|over) (?:e-?mail|mail)\b", ["mujhe email se batao", "mujhe mail karke batao"], 0),
     (r"\bif there (?:are|is) any\b", ["agar koi ho to", "agar kuch ho to"], 0),
     (r"\bif (?:it is|it's|they are|they're) empty\b", ["agar khali ho"], 0),
     (r"\bis not empty\b|\bisn't empty\b", ["khali nahi hai"], 0),
@@ -374,12 +384,18 @@ PHRASES = [
     (r"\b(it|one|a file|anything|a row|the send|the step|a step|the run|the download) fails\b",
      [r"\1 fail ho", r"\1 fail ho jaye"], 0),
     (r"\bit (is|was|has|does|doesn't|isn't|can't|cannot|fails|works)\b", [r"ye \1"], 0),
+    (r"\b(?:is|are) not there\b", ["nahi hai", "maujood nahi hai"], 0),
+    (r"\bat all\b", ["bilkul"], 0),
+    (r"\s*\band leave it alone\b|\s*,?\s*\bleave it alone\b", [", use chhod do", ", usko waise hi chhod do"], 0),
+    (r"\s*\band leave them alone\b|\s*,?\s*\bleave them alone\b", [", unhe chhod do", ", unko waise hi chhod do"], 0),
     (r"\bnot\b", ["nahi"], 0),
     (r"\bonly\b", ["sirf"], 0),
     (r"\bjust\b", ["bas", "sirf"], 0),
+    (r"\b(?:each|every) of them\b", ["har ek ko"], 0),
     (r"\bfor (?:each|every) one\b", ["har ek ke liye"], 0),
     (r"\b(?:for )?(?:each|every) of (?:the )?", ["har "], 0),
     (r"\bfor (?:each|every) (?!of\b)(\w+)\b", [r"har \1 ke liye"], 0),
+    (r"\bfor (?:each|every)\b(?=\s*(?:[,.;:!?)]|$))", ["har ek ke liye"], 0),       # '... for each.'
     (r"\b(?:each|every) one\b", ["har ek"], 0),
     (r"\beach\b|\bevery\b", ["har"], 0),
     (r"\ball (?:of )?the\b|\ball\b", ["saari", "saare", "sab"], 0),
@@ -500,6 +516,13 @@ def _postpose(toks, verb=None):
             if j > i + 1 and len(np_) <= 9 and not _participle(toks[i + 1]) and \
                     any(x not in ("the", "a", "an") for x in np_) and \
                     not (j < len(toks) and (toks[j] in CONJ or toks[j] in HIN_POST or toks[j] == "than")):
+                pp = toks[i - 2] if i > 1 else ""
+                if (w == "to" and _participle(prev)) or \
+                        (w == "with" and any(x in ("replace", "replacing", "swap", "substitute") for x in toks[:i])) or \
+                        (PH.fullmatch(prev) and PH.fullmatch(np_[0]) and pp in VALUE_OF):
+                    out.append(w)                # 'renamed to X', 'replace A with B', 'subject contains A in B': kept
+                    i += 1
+                    continue
                 post = PREPS[w]                  # ('the folder older than 90 days': 'than' belongs to the phrase)
                 if w == "to" and (verb in TO_PERSON or prev in TO_NOUN or _person_verb_typo(prev)):
                     post = "ko"
@@ -515,6 +538,10 @@ def _postpose(toks, verb=None):
         out.append(w)
         i += 1
     return out
+
+
+# a literal after one of these is a value being tested or named: 'X in Y' after it stays (postposing gives 'X Y me')
+VALUE_OF = {"contains", "contain", "containing", "is", "are", "named", "called", "equals", "matches", "like", "says"}
 
 
 SEPS = (",", ".", ";", ":", "!", "?", "(", ")", "-", "->")
@@ -591,6 +618,13 @@ def _verb_final(c, rng):
     return lead + _postpose(body, verb) + hv.split()
 
 
+# English words left stranded next to a Hindi one by the word-by-word swaps ('for har', 'at saare', '3 tak times')
+BROKEN = re.compile(r"\bfor (?:har|saari|saare|sab)\b|\bat (?:saari|saare|sab)\b|\btak (?:times|tries|attempts)\b|"
+                    r"\b(?:me|se|tak) (?:days?|hours?|weeks?|months?|lakhs?|crores?|kb|mb|gb)\b|"
+                    r"\bhar (?:them|unhe|unko|it|use|usko)\b|\bleave (?:use|usko|unhe|unko)\b|"
+                    r"\b(?:is|are) nahi\b|\b(?:use|usko|unhe|unko) (?:par|me|se|ko)\b", re.I)
+
+
 def hinglish(masked, rng, keep=()):
     """The masked request reworded into Hinglish (masked literals untouched), or None when no rule applied."""
     t = _lower_unmasked(strip_opening(masked))
@@ -599,7 +633,11 @@ def hinglish(masked, rng, keep=()):
     def numeric(m):
         g = m.group(1)
         mm = PH.fullmatch(g)
-        return bool(NUMLIT.fullmatch(keep[int(mm.group(1))] if mm else g))
+        if not NUMLIT.fullmatch(keep[int(mm.group(1))] if mm else g):
+            return False
+        u = m.group(2) if m.re.groups >= 2 else None       # a masked word after the number moves only if it is a unit
+        mu = PH.fullmatch(u) if u else None
+        return not mu or bool(UNIT_RX.fullmatch(keep[int(mu.group(1))]))
     for rx, reps, num in PHRASES:
         t = _sub(rx, reps, t, rng, ok=numeric if num else None)
     toks = TOK.findall(t)
@@ -624,6 +662,8 @@ def hinglish(masked, rng, keep=()):
     s = re.sub(r"\(\s+", "(", s)
     s = re.sub(r"\s{2,}", " ", s).strip(" ,")
     s = re.sub(r"\b(me|se|ko|aur|par|ya) \1\b", r"\1", s)                      # "me me", "aur aur"
+    if BROKEN.search(PH.sub(" X ", s)):                 # word-by-word leftovers no speaker would write
+        return None
     if not moved and len(HINDI.findall(PH.sub(" ", s))) < 4:
         return None
     s = s.rstrip(".,; ")
@@ -745,7 +785,7 @@ def reword_one(rec, mode, rng, gate, tries=3):
     return None, last
 
 
-HING_MAX_CHARS = 320            # longer requests get the casual rewording only (long Hinglish rewrites read badly)
+HING_MAX_CHARS = 200          # longer requests come out as rough word-by-word mixing: those get the casual rewrite
 
 
 def run(records, n, seed, share, gate, log=print, hing_max=HING_MAX_CHARS):
@@ -792,7 +832,7 @@ def main(argv=None):
     ap.add_argument("out")
     ap.add_argument("--n", type=int, default=8000)
     ap.add_argument("--seed", type=int, default=7)
-    ap.add_argument("--hinglish-share", type=float, default=0.6)
+    ap.add_argument("--hinglish-share", type=float, default=0.4)
     ap.add_argument("--catalog", default=str(root / "data" / "catalog" / "catalog.jsonl"))
     ap.add_argument("--schema", default=os.environ.get("OOA_SCHEMA") or
                     str(root / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))

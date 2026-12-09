@@ -63,7 +63,8 @@ Built for round 2e2 (9 Dec; tested, in `round2e2_kit.zip`; run with `make_round2
 - **Last-part emphasis**: `compose_flows.py --long-last 0.15` (the 2e2 default). Without it about 42% of rows
   already end with their longest part; 0.15 makes that about half, as planned (0.5 gives about 71%). With 0 the output is byte-identical to before.
 - **Hinglish and casual wording** (8k): `training/reword.py` rewords the 2c2 training records. The flow stays the
-  same; about 56% of rows are Hinglish, the rest casual. Each row is checked for literals, meaning words, strict
+  same; about 22% of rows are Hinglish (only requests of 200 characters or less: longer
+  rule-made Hinglish reads badly), the rest casual. Each row is checked for literals, meaning words, strict
   data flow, the checker and grounding. Test: `test_reword.py`.
 - Data step: `make_round2e_data.py --round 2e2` works in its own folder `train_data/round2e2`, with a new probe of
   the installed model. The glue and near-miss drills come from parallel gen_dataflow parts, capped at 40 rows per

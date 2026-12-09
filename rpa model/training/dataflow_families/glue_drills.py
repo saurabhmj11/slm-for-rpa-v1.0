@@ -380,7 +380,10 @@ def f_collect_count(B, rng):
         src = read_src(b, rng, d, "table")
         sh, she, shh, shl, tv = shape(b, rng, d, "table", "shaped") if rng.random() < 0.4 else ([], "", "", [], "table")
         act, ae, ah, al, _ = per_row(b, rng, d, it)
-        if rng.random() < 0.5:
+        # a pre-filter on the status column already fixes every row's status: the per-row test is then on a number
+        # (a status test there would either repeat the filter or never match)
+        status_pre = bool(sh) and sh[0]["action"] == "ooa.datatable/filter" and shl[:1] == [d["status"]]
+        if rng.random() < 0.5 and not status_pre:
             st = rng.choice(d["stats"])
             cond = f"lower({fld(it, d['status'])}) == '{st.lower()}'"
             cw, ch, cl = f"whose {d['status']} is {st}", f"jinka {d['status']} {st} hai", [d["status"], st]
