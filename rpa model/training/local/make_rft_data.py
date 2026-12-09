@@ -56,8 +56,17 @@ def pick_requests(rpa, files, n, seed, log=MB.log):
     rng.shuffle(comp)
     rng.shuffle(single)
     want_c = int(n * COMPOSED_SHARE)
-    c_ok = [r for r in comp if leak.ok(r["request"])][:max(want_c, n)]
-    s_ok = [r for r in single if leak.ok(r["request"])][:n]
+
+    def first_ok(pool, k):            # the leak check compares with every test prompt: only as many as needed
+        out_ = []
+        for r in pool:
+            if len(out_) >= k:
+                break
+            if leak.ok(r["request"]):
+                out_.append(r)
+        return out_
+    c_ok = first_ok(comp, n)
+    s_ok = first_ok(single, n)
     out = c_ok[:want_c] + s_ok[:n - want_c]
     if len(out) < n:                 # one group short: fill from the other
         out += (c_ok[want_c:] + s_ok[n - want_c:])[:n - len(out)]
@@ -113,6 +122,13 @@ def main(argv=None):
                                    str(rpa / "serving"))
 
     samples_f = work / "samples.jsonl"
+    # answers belong to one model and one request list: another installed model (or new requests) starts over
+    stamp = json.dumps([E.file_id(p) for p in sorted((Path(root) / "chatsft_checkpoints" / "d8").glob("model_*.pt"))]
+                       + [E.file_id(req_f), a.k, a.temperature])
+    stamp_f = work / "samples_stamp.json"
+    if not stamp_f.exists() or stamp_f.read_text(encoding="utf-8") != stamp:
+        samples_f.unlink(missing_ok=True)
+        stamp_f.write_text(stamp, encoding="utf-8")
     done = {r["i"] for r in MB.read_jsonl(samples_f)} if samples_f.exists() else set()
     if len(done) < len(recs):
         import torch
