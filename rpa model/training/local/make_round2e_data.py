@@ -325,8 +325,9 @@ def main(argv=None):
                 seen.add(r["request"])
                 shapes[key] = shapes.get(key, 0) + 1
                 recs.append(r)
-        MB.write_jsonl(rec_f, recs[:a.n])
-        MB.log(f"   {min(len(recs), a.n):,} targeted processes, {len(shapes):,} different action sequences")
+        recs = recs[:a.n]
+        MB.write_jsonl(rec_f, recs)
+        MB.log(f"   {len(recs):,} targeted processes, {len({MB.seq_key(r) for r in recs}):,} different action sequences")
 
     # 5. missing-step drills from the targeted processes
     fix_f = work / "fix_records.jsonl"
