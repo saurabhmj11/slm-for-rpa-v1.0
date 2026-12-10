@@ -42,3 +42,11 @@ def test_whole_ids_only():
     text = "... ooa.workload/add_items ... ooa.file/list"
     assert O.in_prompt_share(text, ["ooa.workload/add_item"]) == 0.0
     assert O.in_prompt_share(text, ["ooa.workload/add_items", "ooa.file/list"]) == 1.0
+
+
+def test_flow_actions_reads_text_and_dict():
+    import json as _j
+    flow = {"steps": [{"action": "a.x"}, {"action": "b.y"}]}
+    assert O.flow_actions(_j.dumps(flow)) == ["a.x", "b.y"]
+    assert O.flow_actions(flow) == ["a.x", "b.y"]
+    assert O.flow_actions("not json") == [] and O.flow_actions(None) == []

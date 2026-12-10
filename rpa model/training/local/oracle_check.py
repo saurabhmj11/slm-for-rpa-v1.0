@@ -77,6 +77,17 @@ def pct(xs, q):
     return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else 0
 
 
+def flow_actions(flow):
+    """The actions of the router's flow, which comes back as JSON text (sometimes as a dict); unreadable -> []."""
+    import ooa_reward as RW
+    try:
+        if isinstance(flow, str):
+            flow = json.loads(flow)
+        return RW.actions_of(flow) if isinstance(flow, dict) else []
+    except Exception:
+        return []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(HERE.parent.parent))
@@ -145,7 +156,7 @@ def main(argv=None):
                 r = router.run(row["prompt"], mode=mode)
             except Exception as ex_:
                 r = {"verified": False, "error": str(ex_)[:200]}
-            got = RW.actions_of(r["flow"]) if r.get("verified") else []
+            got = flow_actions(r.get("flow")) if r.get("verified") else []
             res[rid] = {"set": label, "right": bool(r.get("verified")) and _in_order(row["must"], got),
                         "verified": bool(r.get("verified")), "recall": round(E.recall_in_order(row["must"], got), 3),
                         "stops": [str(t.get("stop")) for t in r.get("attempts") or [] if isinstance(t, dict) and t.get("stop")],
