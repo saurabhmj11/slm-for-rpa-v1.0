@@ -54,6 +54,11 @@ def test_allowed_tokens():
     con2 = C.NameConstraint(CAT, ['":older', '":"', '"x', '",'], lock_keys=True)
     a2 = {con2.tokens[i] for i in con2.allowed(("args", "ooa.file/copy", set(), "target"), range(4))}
     assert a2 == {'":"', '",'}, a2                                          # no letters after the closing quote
+    # merged key-end tokens the tokenizer really makes: the key ends and a VALUE starts (quote, number, {, [ ...)
+    con3 = C.NameConstraint(CAT, ['":"$', '":"${', '": 5', '":{', '":[', '": true', '":older', '":"', '":x'],
+                            lock_keys=True)
+    a3 = {con3.tokens[i] for i in con3.allowed(("args", "ooa.file/copy", set(), "target"), range(9))}
+    assert a3 == {'":"$', '":"${', '": 5', '":{', '":[', '": true', '":"'}, a3
     assert con.allowed(("args", "ooa.unknown/x", set(), ""), ids) is None      # unknown action: not constrained
     assert con.allowed(("args", "core/if", set(), ""), ids) is None            # control steps: not constrained
     assert con.allowed(("args", "ooa.file/list", {"folder", "pattern"}, ""), ids) is None   # all used: free

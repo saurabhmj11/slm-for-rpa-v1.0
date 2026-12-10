@@ -72,3 +72,9 @@ def test_steady_mode_drops_the_wall_clock_limits(monkeypatch):
     monkeypatch.setenv("OOA_STEADY", "1")
     q = S.Policy().for_mode("ultra")
     assert q.stop_after == 0 and q.time_limit == q.step_time == S.STEADY_LIMIT and q.best_of == p.best_of
+
+
+def test_stop_counts():
+    res = {"a": {"stops": ["end", "max_tokens"]}, "b": {"stops": ["loop: the same 8-token stretch"]},
+           "c": {"stops": ["end"]}, "d": {}}
+    assert E.stop_counts(res, ["a", "b", "c", "d"]) == (1, 1)

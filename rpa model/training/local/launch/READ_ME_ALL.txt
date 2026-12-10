@@ -12,6 +12,8 @@ If the self-training kit or the 2e2 kit already ran part of the way, their finis
 One job at a time: stop any other kit before starting this one.
 
 Steps it runs
+  A.  Model check (a few minutes): the window, long-position decoding checked against a full forward pass, the
+      tokens the name lock must accept, and whether the loop guard cuts correct answers (model_check.txt).
   B.  2d re-scored: skipped when the 2e kit already did it.
   C1. Self-training: the installed model writes 8 answers to each of 800 requests; the platform checker keeps the best
       CORRECT answer of each (up to 4 hours, -SampleMinutes).

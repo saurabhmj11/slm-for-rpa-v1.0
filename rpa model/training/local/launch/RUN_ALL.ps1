@@ -2,6 +2,7 @@
 # One command, one job at a time, every step resumable. Each part keeps its own folder:
 #   train_data\rft (self-training answers), train_data\round2e2 (2e2 data), local_run\refine2e2rft (the training run),
 #   local_run\oracle (the cheat test), all_results (logs and scores to upload).
+#   A. model check (a few minutes): config, long-position decoding, lock tokens, repetition guard
 #   B. 2d re-scored, SKIPPED when the 2e kit already did it
 #   C1. self-training: the installed model writes 8 answers to each of -Requests requests; the checker keeps the best
 #       correct one of each (make_rft_data.py)
@@ -166,6 +167,15 @@ function Eval-Args([string]$state) {
     return ,$a
 }
 $Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a score-only run never stands for an install
+
+# model check (a few minutes, never stops the run): config, long-position decoding against a full forward pass,
+# tokens the name lock must accept, the repetition guard on correct training answers (training/local/model_check.py)
+if (-not (Test-Path -LiteralPath (Join-Path $Out "model_check.txt"))) {
+    Write-Step "model check (a few minutes)"
+    & $Py training\local\model_check.py 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "model_check.txt")
+    $p = Join-Path $Rpa "local_run\model_check.json"
+    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $Out "model_check.json") -Force }
+}
 
 # 3. B: 2d with the pipeline fixes, steady, twice; the 2e kit did this already when its B finished (its marker: an
 #    install run's done.txt, or done_noinstall.txt when this run installs nothing either)

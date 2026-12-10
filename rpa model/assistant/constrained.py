@@ -102,6 +102,9 @@ class JsonTracker:
 
 
 _STRUCTURAL = re.compile(r'^[\s:,{}\[\]"]*$')
+# a token that closes a key and goes on into its value ('":"$', '":"${', '": 5'): the tokenizer merges the closing
+# quote, the colon and the value's start when they are common, so the lock must accept them as a key's end
+_KEY_THEN_VALUE = re.compile(r'^\s*:\s*(?:$|["{\[\-\d]|true\b|false\b|null\b|t$|tr$|tru$|f$|fa$|fal$|fals$|n$|nu$|nul$)')
 
 
 class NameConstraint:
@@ -147,8 +150,9 @@ class NameConstraint:
         cand = prefix + part
         if q < 0:
             return self._has_prefix(names, cand)
-        if not _STRUCTURAL.match(tok_text[q + 1:]):
-            return False                                     # after the closing quote only JSON punctuation may follow
+        rest = tok_text[q + 1:]
+        if not (_STRUCTURAL.match(rest) or _KEY_THEN_VALUE.match(rest)):
+            return False                                     # after the closing quote: JSON punctuation, or ':' and the value
         i = bisect.bisect_left(names, cand)
         return i < len(names) and names[i] == cand          # the name ends here and must be complete
 

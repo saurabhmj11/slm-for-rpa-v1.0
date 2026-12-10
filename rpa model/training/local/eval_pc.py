@@ -162,6 +162,8 @@ def score_main(a):
         out[rid] = {"set": label, "right": right, "verified": bool(res.get("verified")), "outcome": outcome,
                     "seconds": round(time.time() - t0, 1), "actions": got,
                     "calls": len(res.get("attempts") or []), "mode": res.get("mode"), "recall": rec,
+                    # why each generation stopped: "end", "max_tokens" (cut by the window's answer budget), "loop: ..."
+                    "stops": [str(t.get("stop")) for t in res.get("attempts") or [] if isinstance(t, dict) and t.get("stop")],
                     "question": (res.get("question") or "")[:120]}
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
@@ -222,6 +224,14 @@ def _read_scores(p):
         return json.loads(Path(p).read_text(encoding="utf-8")) if Path(p).exists() else {}
     except ValueError:                # a file cut off by a crash
         return {}
+
+
+def stop_counts(res, ids):
+    """(answers with a generation cut at the token budget, answers with a generation stopped as a loop) among ids;
+    rows scored before stops were recorded count as neither."""
+    cut = sum(1 for i in ids if any(s == "max_tokens" for s in res[i].get("stops") or []))
+    loop = sum(1 for i in ids if any(s.startswith("loop") for s in res[i].get("stops") or []))
+    return cut, loop
 
 
 def summarize(res, ids):
@@ -459,6 +469,10 @@ def compare_main(a):
             print("  installed model: none")
         n_right, n_ver, n_text = summarize(new, both)
         print(f"  new model (step {nstep}): {n_right}/{len(both)} right, {n_ver} verified | {n_text}")
+        for label, sc in list(scores.items()) + [("new model", new)]:
+            cut, loop = stop_counts(sc, both)
+            if cut or loop:
+                print(f"    {label}: {cut} answer(s) cut at the token budget, {loop} stopped as a loop")
         return sums, (n_right, n_ver), both
 
     if a.steady:

@@ -148,6 +148,7 @@ def main(argv=None):
             got = RW.actions_of(r["flow"]) if r.get("verified") else []
             res[rid] = {"set": label, "right": bool(r.get("verified")) and _in_order(row["must"], got),
                         "verified": bool(r.get("verified")), "recall": round(E.recall_in_order(row["must"], got), 3),
+                        "stops": [str(t.get("stop")) for t in r.get("attempts") or [] if isinstance(t, dict) and t.get("stop")],
                         "seconds": round(time.time() - t0, 1)}
             tmp = out_f.with_suffix(".tmp")
             tmp.write_text(json.dumps(res), encoding="utf-8")
@@ -171,7 +172,10 @@ def main(argv=None):
         report["sets"][label] = line
         print(f"  {label}: retrieval puts {line['retrieval_recall']:.0%} of the needed actions in the prompt")
         for c in conds:
-            print(f"    {c:9s} {line[c]['right']:3d}/{line[c]['of']:<3d} right | {line[c]['recall']:.0%} of needed actions")
+            cut, loop = E.stop_counts(results[c], sid)
+            line[c].update(cut=cut, loop=loop)
+            print(f"    {c:9s} {line[c]['right']:3d}/{line[c]['of']:<3d} right | {line[c]['recall']:.0%} of needed actions"
+                  f" | {cut} cut at the token budget, {loop} stopped as a loop")
     test_len = [len(must_ids(row)) for _, label, row in rows]
     train_len = lengths(rpa)
     if train_len:
