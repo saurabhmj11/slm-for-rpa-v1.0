@@ -349,6 +349,10 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
         parts += ["mode", MODE, content_id(Path(rpa) / "serving" / "step_builder.py")]
+    # the decoding code (catalog / name lock, guards): a changed lock changes every answer
+    dec = [Path(rpa) / "assistant" / "constrained.py", Path(rpa) / "assistant" / "model_backend.py"]
+    if all(p.exists() for p in dec):
+        parts += ["decode"] + [content_id(p) for p in dec]
     # the test requests themselves: ids are positions in their files, so a changed file never reuses old scores
     parts += ["sets"] + [content_id(Path(rpa) / "eval" / f) for f, _ in SETS]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
