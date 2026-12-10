@@ -197,7 +197,12 @@ def main(argv=None):
                 scored = []
                 for t, st in zip(texts, stats):
                     ended = str((st or {}).get("stop", "end")) == "end"
-                    scored.append((RL.reward(gold, t, ended=ended, tokens=(st or {}).get("tokens") or 0), t))
+                    try:
+                        sc = RL.reward(gold, t, ended=ended, tokens=(st or {}).get("tokens") or 0)
+                    except Exception as ex:          # one answer the checker cannot read is a wrong answer, never a stop
+                        sc = {"kind": "error", "valid": False, "solved": False, "recall": 0.0, "total": 0.0,
+                              "error": str(ex)[:120]}
+                    scored.append((sc, t))
                 fo.write(json.dumps({"i": i, "user": user, "source": r.get("source", ""), "gold": gold["actions"],
                                      "scores": [sc for sc, _ in scored], "texts": [t for _, t in scored]},
                                     ensure_ascii=False) + "\n")

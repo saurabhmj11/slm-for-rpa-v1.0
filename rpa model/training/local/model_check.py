@@ -3,9 +3,9 @@
     python training/local/model_check.py [--rows 3000] [--steps 160]
 
 1. config   the served window, attention windows, rotary table, tied table, assigned vocabulary slots
-2. decode   long positions: greedy answers from the batched decoder (2 rows of different lengths, prompts of about
-            2,600 and 3,300 tokens) checked against a full forward pass over prompt + answer: every generated token
-            must be the forward pass's top token (a tie within 1e-3 counts as agreeing)
+2. decode   long positions, on the CPU in float32 as served: greedy answers from the batched decoder (2 rows of
+            different lengths, prompts of about 2,600 and 3,300 tokens) checked against a full forward pass over
+            prompt + answer: every generated token must be the forward pass's top token (a tie within 1e-3 agrees)
 3. tokens   vocabulary tokens that close a JSON key and carry value text (like '":"$'): the name lock now accepts them
 4. guard    the repetition guard over correct training answers tokenized with this model's tokenizer: how many it
             would stop as "looping" (it was tuned on the old tokenizer, which needed about 3x more tokens per step)
@@ -36,7 +36,9 @@ def main(argv=None):
     from model_backend import NanochatLocal, RepetitionGuard
     torch.set_num_threads(os.cpu_count() or 4)
     root, cat, ex, fmt = E.current_pack(rpa)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # on the CPU in float32, as the app serves: on a GPU in bfloat16 the batched decoder and the full forward pass
+    # round differently (gaps up to about 0.5 in the logits), which hides a real mismatch among rounding noise
+    dev = "cpu"
     local = NanochatLocal(root, str(rpa / "nanochat"), source="sft", device=dev, catalog=str(cat))
     m, tok = local.model, local.tok
     rep = {"device": dev, "step": local.info.get("step")}

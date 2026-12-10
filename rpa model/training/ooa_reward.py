@@ -158,7 +158,7 @@ def score(text, gold=None, request=None, index=None):
         if refs(args) - declared:
             vars_ok = False
         for v in out.values():
-            if v not in declared:
+            if not isinstance(v, str) or v not in declared:     # an output must name ONE declared variable
                 vars_ok = False
     p["args_ok"] = 1.0 if ok else 0.0
     p["vars_ok"] = 1.0 if vars_ok else 0.0
@@ -222,7 +222,9 @@ def problems(text, limit=8):
                 out.append(f"{a} is missing required input {k!r}.")
         for v in sorted(refs(args) - declared):
             out.append(f"Variable {v!r} is used but not declared in variables.")
-        for v in o.values():
-            if v not in declared:
+        for k, v in o.items():
+            if not isinstance(v, str):
+                out.append(f"{a} output {k!r} must name one variable (a text name), not {type(v).__name__} {v!r}."[:200])
+            elif v not in declared:
                 out.append(f"Output variable {v!r} is not declared in variables.")
     return list(dict.fromkeys(out))[:limit]

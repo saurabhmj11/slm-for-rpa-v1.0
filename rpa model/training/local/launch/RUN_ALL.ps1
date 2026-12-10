@@ -170,7 +170,8 @@ $Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a sco
 
 # model check (a few minutes, never stops the run): config, long-position decoding against a full forward pass,
 # tokens the name lock must accept, the repetition guard on correct training answers (training/local/model_check.py)
-if (-not (Test-Path -LiteralPath (Join-Path $Out "model_check.txt"))) {
+$MC = Join-Path $Out "model_check.txt"
+if (-not (Test-Path -LiteralPath $MC) -or -not (Select-String -LiteralPath $MC -Pattern "all OK" -Quiet)) {
     Write-Step "model check (a few minutes)"
     & $Py training\local\model_check.py 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "model_check.txt")
     $p = Join-Path $Rpa "local_run\model_check.json"

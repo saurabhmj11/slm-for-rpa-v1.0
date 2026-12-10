@@ -75,4 +75,10 @@ ts = D.test_stats(D.TrainIndex(seqs), test)
 assert ts["requests"] == 4 and ts["seen_whole"] == 2 and ts["novel"] == 2, ts      # b via its second alternative
 assert ts["unseen_actions"] == {"ooa.zip/never": 1}, ts
 assert D.is_subsequence(["a", "c"], ["a", "b", "c"]) and not D.is_subsequence(["c", "a"], ["a", "b", "c"])
+# a model can write a list where an output must name one variable: the checker reports it, never crashes (9 Dec:
+# TypeError "unhashable type: 'list'" stopped the self-training step at request 625 of 800)
+bad = json.dumps({"variables": [{"name": "files", "type": "List", "direction": "local"}],
+                  "steps": [{"id": "s1", "action": "ooa.file/list", "args": {"folder": "C:\\x"}, "out": {"files": ["a", "b"]}}]})
+assert R.score(bad)["vars_ok"] == 0.0 and not R.score(bad)["valid"]
+assert any("must name one variable" in p for p in R.problems(bad))
 print("coverage + diversity tests passed")
