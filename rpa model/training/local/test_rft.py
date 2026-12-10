@@ -47,3 +47,19 @@ def test_rft_recipe_is_gentle_and_replays():
     v = T.plan_topup(stats, T.budget(r["steps"], P.TOKENS_PER_STEP), T.REFINE_RFT_SHARES, T.REFINE_RFT_REPLAY,
                      max_views=T.REFINE2B_MAX_VIEWS)
     assert v["rft_train.jsonl"] <= 2.0 + 1e-9 and v["v5_train.jsonl"] > 0
+
+
+def test_all_in_one_recipe_is_2e2_plus_self_training():
+    assert abs(sum(T.REFINE2E2RFT_SHARES.values()) + T.REFINE2E2RFT_REPLAY - 1.0) < 1e-6
+    assert T.REFINE2E2RFT_SHARES["rft_train.jsonl"] == 0.10
+    for k, v in T.REFINE2E2_SHARES.items():
+        assert abs(T.REFINE2E2RFT_SHARES[k] - 0.9 * v) < 1e-9
+    assert T.RECIPE_NEEDS["2e2rft"] == T.RECIPE_NEEDS["2e2"]                   # rft_train.jsonl stays optional
+    r = P.RECIPES["2e2rft"]
+    assert r["keep_best"] and r["lr"] < P.RECIPES["2e2"]["lr"] and r["steps"] % r["chunks"] == 0
+    stats = {n: (20000, 2500) for n in T.RECIPE_NEEDS["2e2"]}
+    stats.update({"rft_train.jsonl": (500, 2500), "compose_train.jsonl": (60000, 2600), "v5_train.jsonl": (50000, 2000)})
+    v = T.plan_for_local.__globals__["plan_topup"](stats, T.budget(r["steps"], P.TOKENS_PER_STEP),
+                                                  T.REFINE2E2RFT_SHARES, T.REFINE2E2RFT_REPLAY,
+                                                  max_views=T.REFINE2B_MAX_VIEWS)
+    assert v["rft_train.jsonl"] > 0 and v["glue2e_train.jsonl"] > 0

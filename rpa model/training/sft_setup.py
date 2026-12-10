@@ -733,10 +733,16 @@ REFINE2E2_SHARES = {"compose2e2_train.jsonl": 0.25, "glue2e_train.jsonl": 0.10, 
                     "wording_train.jsonl": 0.02, "v5_train.jsonl": 0.01, "business2_train.jsonl": 0.01,
                     "session_train.jsonl": 0.01, "clarify_train.jsonl": 0.01}
 REFINE2E2_REPLAY = 0.05
+# 2e2rft (the all-in-one kit): 2e2's mix at 90% and the self-training answers (make_rft_data.py, train_data/rft ->
+# rft_train.jsonl) at 10%. rft_train.jsonl is optional: when the self-training step kept nothing, its share goes to
+# the others (plan_topup)
+REFINE2E2RFT_SHARES = dict({k: round(v * 0.9, 6) for k, v in REFINE2E2_SHARES.items()}, **{"rft_train.jsonl": 0.10})
+REFINE2E2RFT_REPLAY = round(REFINE2E2_REPLAY * 0.9, 6)
 # files a recipe exists to train on: plan_topup moves a missing file's share to the others, which is right for the
 # optional ones (2e's files when the 2e kit did not run) but not for these (recipe_missing, train_pc --check)
 RECIPE_NEEDS = {"2e2": ("compose2e2_train.jsonl", "fix2e2_train.jsonl", "glue2e_train.jsonl", "nearmiss2e_train.jsonl",
                         "reword2e_train.jsonl")}
+RECIPE_NEEDS["2e2rft"] = RECIPE_NEEDS["2e2"]
 
 
 def recipe_missing(stats, recipe):
@@ -793,6 +799,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2E_SHARES, REFINE2E_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2e2":
         views = plan_topup(stats, b, REFINE2E2_SHARES, REFINE2E2_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "2e2rft":
+        views = plan_topup(stats, b, REFINE2E2RFT_SHARES, REFINE2E2RFT_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

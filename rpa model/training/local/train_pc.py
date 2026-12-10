@@ -112,7 +112,10 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            "rft": {"steps": 1500, "chunks": 6, "lr": 0.04, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
            # 2e2: 2e's data made again with the longest part last, plus glue, near-miss and Hinglish / casual drills
            # (make_round2e_data.py --round 2e2); the same run shape as 2e, from the model installed then
-           "2e2": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+           "2e2": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 2e2rft: the all-in-one kit, 2e2's data plus the self-training answers, one run (2e's chunk 4 spiked at
+           # lr 0.08: 0.06 here)
+           "2e2rft": {"steps": 3000, "chunks": 6, "lr": 0.06, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
