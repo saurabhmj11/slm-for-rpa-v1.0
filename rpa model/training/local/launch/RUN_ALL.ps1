@@ -7,7 +7,8 @@
 #       correct one of each (make_rft_data.py)
 #   C2. round 2e2 data: probe, data engine, composed toward the failures (longest part last in half), missing-step,
 #       glue and near-miss drills, Hinglish / casual rewordings
-#   C3. ONE 3,000-step refine on both (recipe 2e2rft: 2e2's mix 90%, the self-training answers 10%; best chunk kept)
+#   C3. ONE 3,000-step refine on both (recipe 2e2rft: 2e2's mix + the self-training answers, each read up to 4 times,
+#       about 4-8% of the round; best chunk kept)
 #   D. the new model against the installed one, steady, twice; installed only when it wins both runs by -Margin
 #   F. the cheat test on the model installed at the end (-OracleLimit requests per long set; -SkipOracle skips it)
 #   E. a small results zip to upload (logs, scores, per-request answers, data reports; no model)
@@ -76,7 +77,7 @@ $missing = @($need.GetEnumerator() | Where-Object { -not (Test-Path -LiteralPath
              ForEach-Object { "  $($_.Key): $($_.Value)" })
 if ($missing.Count) {
     Stop-Run ("not found:`n" + ($missing -join "`n") +
-              "`nIf the v7 folder is somewhere else, run: powershell -ExecutionPolicy Bypass -File .\RUN_ROUND2E2.ps1 -Kit `"<folder that holds rpa model>`"" +
+              "`nIf the v7 folder is somewhere else, run: powershell -ExecutionPolicy Bypass -File .\RUN_ALL.ps1 -Kit `"<folder that holds rpa model>`"" +
               "`nThe 2d items come from the 2d kit (round2d_kit.zip): run that one first.")
 }
 if (-not (Get-ChildItem -LiteralPath $D8 -Filter "model_*.pt" -ErrorAction SilentlyContinue)) { Stop-Run "no model_*.pt in $D8" }
@@ -170,10 +171,13 @@ $Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a sco
 #    install run's done.txt, or done_noinstall.txt when this run installs nothing either)
 $State2d = Join-Path $Rpa "local_run\refine2d\state.json"
 $DoneB = Join-Path $Out "eval_2d_steady\$Mark"
+$Out2e2 = Join-Path (Split-Path -Parent $Kit) "round2e2_results"         # the 2e2 kit's results, when it ran
 $Ran2e = (Test-Path -LiteralPath (Join-Path $Out2e "eval_2d_steady\done.txt")) -or
-         (Test-Path -LiteralPath (Join-Path $Out2e "eval_2d_steady\$Mark"))
+         (Test-Path -LiteralPath (Join-Path $Out2e "eval_2d_steady\$Mark")) -or
+         (Test-Path -LiteralPath (Join-Path $Out2e2 "eval_2d_steady\done.txt")) -or
+         (Test-Path -LiteralPath (Join-Path $Out2e2 "eval_2d_steady\$Mark"))
 if ($SkipRescore) { Write-Host "3/8 B: skipped (-SkipRescore)" }
-elseif ($Ran2e -and -not $Rescore) { Write-Host "3/8 B: skipped: the 2e kit already ran on this laptop (add -Rescore to score 2d again)" }
+elseif ($Ran2e -and -not $Rescore) { Write-Host "3/8 B: skipped: the 2e or 2e2 kit already ran it on this laptop (add -Rescore to score 2d again)" }
 elseif (-not (Test-Path -LiteralPath $State2d)) { Write-Host "3/8 B: no 2d run on this laptop: skipped" -ForegroundColor Yellow }
 elseif (Test-Path -LiteralPath $DoneB) { Write-Host "3/8 B: already scored ($DoneB)" }
 else {
@@ -198,12 +202,19 @@ $RunDir = Join-Path $Rpa "local_run\refine2e2rft"
 $NoResult = $false
 if (-not $SkipTrain) {
     # 4a. C1: self-training answers (folder train_data\rft), made by the model installed NOW; optional for the mix:
-    #     when it keeps nothing, the training still runs on the 2e2 data
-    Cool 60
-    Write-Step "4/8 C1: self-training: the installed model answers $Requests requests 8 times; the checker keeps the correct ones (up to $SampleMinutes min)"
-    & $Py training\local\make_rft_data.py --n $Requests --minutes $SampleMinutes 2>&1 |
-        ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "data_rft.txt") -Append
-    if ($LASTEXITCODE -ne 0) { Write-Host "self-training kept no answer or stopped: the training goes on with the 2e2 data (run again to retry it)" -ForegroundColor Yellow }
+    #     when it keeps nothing, the training still runs on the 2e2 data. Only BEFORE the training starts (no run
+    #     yet, or -Restart): once a run exists its data stays as it is, and a rerun after D (a new model installed)
+    #     must not sample again
+    $RunState = Join-Path $RunDir "state.json"
+    if ((Test-Path -LiteralPath $RunState) -and -not $Restart) {
+        Write-Host "4/8 C1: the training run already started: self-training answers kept as they are"
+    } else {
+        Cool 60
+        Write-Step "4/8 C1: self-training: the installed model answers $Requests requests 8 times; the checker keeps the correct ones (up to $SampleMinutes min)"
+        & $Py training\local\make_rft_data.py --n $Requests --minutes $SampleMinutes 2>&1 |
+            ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "data_rft.txt") -Append
+        if ($LASTEXITCODE -ne 0) { Write-Host "self-training kept no answer or stopped: the training goes on with the 2e2 data (run again to retry it)" -ForegroundColor Yellow }
+    }
     $p = Join-Path $Rpa "train_data\rft\report.json"
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $Out "rft_report.json") -Force }
 
@@ -230,7 +241,7 @@ if (-not $SkipTrain) {
     $State = Join-Path $RunDir "state.json"
     $st = $null
     if (Test-Path -LiteralPath $State) { $st = Get-Content -LiteralPath $State -Raw | ConvertFrom-Json }
-    # -Restart throws away a finished run once: the run it made is noted by its start time (2e2_restarted.txt; its
+    # -Restart throws away a finished run once: the run it made is noted by its start time (all_restarted.txt; its
     # 'finished' is only set later, by D), so running the same line again continues instead of training another one
     $RestartMark = Join-Path $Out "all_restarted.txt"
     $Restarted = $st -and $st.finished -and $st.started -and (Test-Path -LiteralPath $RestartMark) -and
@@ -292,9 +303,9 @@ if (-not $SkipTrain) {
 # 8. F: the cheat test on the model installed now (its own folder local_run\oracle)
 if (-not $SkipOracle) {
     Cool 60
-    Write-Step "8/8 F: the cheat test, $OracleLimit requests per long set, 4 ways (about 1-2 hours)"
+    Write-Step "8/8 F: the cheat test, $OracleLimit requests per long set, 4 ways (at most 30 min per way)"
     Remove-Item Env:OOA_EVAL_MODE -ErrorAction SilentlyContinue
-    & $Py training\local\oracle_check.py --minutes 90 --limit $OracleLimit --threads "$([Math]::Max(2, $Workers))" 2>&1 |
+    & $Py training\local\oracle_check.py --minutes 30 --limit $OracleLimit --threads "$([Math]::Max(2, $Workers))" 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "oracle.txt") -Append
     if ($LASTEXITCODE -ne 0) { Write-Host "the cheat test stopped (exit $LASTEXITCODE): run this script again to continue it" -ForegroundColor Yellow }
     $W = Join-Path $Rpa "local_run\oracle"

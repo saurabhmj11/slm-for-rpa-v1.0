@@ -46,7 +46,8 @@ def test_rft_recipe_is_gentle_and_replays():
              "compose_train.jsonl": (60000, 2600)}                     # the laptop's mix is far bigger than the budget
     v = T.plan_topup(stats, T.budget(r["steps"], P.TOKENS_PER_STEP), T.REFINE_RFT_SHARES, T.REFINE_RFT_REPLAY,
                      max_views=T.REFINE2B_MAX_VIEWS)
-    assert v["rft_train.jsonl"] <= 2.0 + 1e-9 and v["v5_train.jsonl"] > 0
+    assert v["rft_train.jsonl"] <= T.FILE_MAX_VIEWS["rft_train.jsonl"] + 1e-9 and v["v5_train.jsonl"] > 0
+    assert v["rft_train.jsonl"] > 2.0                    # its own cap (4), not the recipe's 2
 
 
 def test_all_in_one_recipe_is_2e2_plus_self_training():
@@ -62,4 +63,15 @@ def test_all_in_one_recipe_is_2e2_plus_self_training():
     v = T.plan_for_local.__globals__["plan_topup"](stats, T.budget(r["steps"], P.TOKENS_PER_STEP),
                                                   T.REFINE2E2RFT_SHARES, T.REFINE2E2RFT_REPLAY,
                                                   max_views=T.REFINE2B_MAX_VIEWS)
-    assert v["rft_train.jsonl"] > 0 and v["glue2e_train.jsonl"] > 0
+    assert v["rft_train.jsonl"] > 2.0 and v["glue2e_train.jsonl"] > 0
+    tok = {n: v[n] * stats[n][0] * stats[n][1] for n in v}
+    share = tok["rft_train.jsonl"] / sum(tok.values())
+    assert 0.002 < share < 0.10                          # what the round really gives (stated in READ_ME_ALL)
+
+
+def test_a_line_cut_by_a_crash_is_skipped_and_the_next_row_starts_clean(tmp_path):
+    f = tmp_path / "samples.jsonl"
+    f.write_text('{"i": 0, "scores": []}\n{"i": 1, "scores": [', encoding="utf-8")       # the second line was cut off
+    assert [r["i"] for r in M.read_rows(f)] == [0] and not M._ends_with_newline(f)
+    f.write_text('{"i": 0}\n', encoding="utf-8")
+    assert M._ends_with_newline(f) and M.read_rows(tmp_path / "missing.jsonl") == []

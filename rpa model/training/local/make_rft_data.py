@@ -37,6 +37,23 @@ import make_big_dataflow as MB    # noqa: E402  (log, read_jsonl, write_jsonl, c
 COMPOSED_SHARE = 0.7
 
 
+def read_rows(path):
+    """JSONL rows; a line cut off by a crash (window closed, power) is skipped, so a rerun redoes that request."""
+    out = []
+    if not Path(path).exists():
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
 def pick_requests(rpa, files, n, seed, log=MB.log):
     """Up to n records with a flow, COMPOSED_SHARE of them composed ("compose:" source), test-close ones out."""
     import rl_setup as RL
@@ -71,7 +88,21 @@ def pick_requests(rpa, files, n, seed, log=MB.log):
     if len(out) < n:                 # one group short: fill from the other
         out += (c_ok[want_c:] + s_ok[n - want_c:])[:n - len(out)]
     rng.shuffle(out)
-    return out[:n]
+    out = out[:n]
+    nc = sum(1 for r in out if str(r.get("source", "")).startswith("compose:"))
+    log(f"   {len(out)} requests: {nc} composed (long), {len(out) - nc} single"
+        + (" -- no composed records found: run the 2d or 2e data step first" if not nc else ""))
+    return out
+
+
+def _ends_with_newline(path):
+    """False when the file's last line was cut off (a crash mid-write): the next row then starts on a new line."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        if fh.tell() == 0:
+            return True
+        fh.seek(-1, 2)
+        return fh.read(1) == b"\n"
 
 
 def keep_best(scored, k):
@@ -101,7 +132,8 @@ def main(argv=None):
     work = rpa / "train_data" / "rft"
     work.mkdir(parents=True, exist_ok=True)
     sft = rpa / "train_data" / "sft_render"
-    files = a.records or [str(rpa / "train_data" / "round2e" / "records.jsonl"),
+    files = a.records or [str(rpa / "train_data" / "round2e" / "records.jsonl"),          # 2e's composed (if run)
+                          str(rpa / "train_data" / "compose" / "records.jsonl"),          # 2d's composed
                           str(rpa / "train_data" / "dataflow_big" / "train_records.jsonl")]
     for p in (rpa / "training", rpa / "serving", rpa / "assistant"):
         sys.path.insert(0, str(p))
@@ -114,10 +146,15 @@ def main(argv=None):
     cat = {json.loads(l)["id"]: json.loads(l) for l in open(cat_path, encoding="utf-8") if l.strip()}
 
     req_f = work / "requests.jsonl"
+    meta_f = work / "requests_meta.json"
+    meta = json.dumps({"n": a.n, "seed": a.seed, "records": [str(f) for f in files]})
+    if req_f.exists() and (not meta_f.exists() or meta_f.read_text(encoding="utf-8") != meta):
+        req_f.unlink()                    # another --n or other record files: pick again (old answers go too)
     if not req_f.exists():
         MB.log(f"[1/3] picking {a.n} requests (70% composed, none close to a test prompt)")
         MB.write_jsonl(req_f, pick_requests(rpa, files, a.n, a.seed))
-    recs = MB.read_jsonl(req_f)
+        meta_f.write_text(meta, encoding="utf-8")
+    recs = read_rows(req_f)
     prompt_fn = RL.router_prompter(str(cat_path), str(rpa / "platform"), str(ex_path) if ex_path else None,
                                    str(rpa / "serving"))
 
@@ -129,7 +166,7 @@ def main(argv=None):
     if not stamp_f.exists() or stamp_f.read_text(encoding="utf-8") != stamp:
         samples_f.unlink(missing_ok=True)
         stamp_f.write_text(stamp, encoding="utf-8")
-    done = {r["i"] for r in MB.read_jsonl(samples_f)} if samples_f.exists() else set()
+    done = {r["i"] for r in read_rows(samples_f) if "i" in r}
     if len(done) < len(recs):
         import torch
         from model_backend import NanochatLocal
@@ -138,7 +175,10 @@ def main(argv=None):
         MB.log(f"[2/3] the installed model (step {local.info.get('step')}, {dev}) writes {a.k} answers to "
                f"{len(recs) - len(done)} requests (at most {a.minutes:g} min)")
         end = t0 + a.minutes * 60
+        cut = samples_f.exists() and not _ends_with_newline(samples_f)
         with open(samples_f, "a", encoding="utf-8") as fo:
+            if cut:                       # a line cut off by a crash: the next row starts on its own line
+                fo.write("\n")
             for i, r in enumerate(recs):
                 if i in done:
                     continue
@@ -167,7 +207,7 @@ def main(argv=None):
 
     MB.log("[3/3] keeping the best correct answer of each request")
     rows, hard, easy, n_req, any_right, first_right = [], [], [], 0, 0, 0
-    for s in MB.read_jsonl(samples_f):
+    for s in read_rows(samples_f):
         if "scores" not in s:
             continue
         n_req += 1

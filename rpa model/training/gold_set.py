@@ -89,6 +89,8 @@ def build(folder, out, catalog, schema):
                 flow = as_flow(json.loads(p.read_text(encoding="utf-8-sig")))
             except FileNotFoundError:
                 why = f"no flow file {p.name}"
+            except OSError as ex:
+                why = f"cannot read {p.name} ({ex.strerror or ex})"
             except ValueError as ex:
                 why = f"{p.name} is not valid JSON ({ex})"
             if why is None and flow is None:
@@ -100,8 +102,11 @@ def build(folder, out, catalog, schema):
         if why:
             problems.append(f"{rid} (line {n}): {why}")
             continue
-        seen.add(req.lower())
         must = [a for a in R.actions_of(flow) if isinstance(a, str) and not a.startswith("core/")]
+        if not must:
+            problems.append(f"{rid} (line {n}): the flow has only core steps (log, set, loop ...): nothing to check")
+            continue
+        seen.add(req.lower())
         kept.append({"prompt": req, "must": must, "flow": flow, "id": rid, "checked_by": row.get("checked_by", ""),
                      "source": "gold"})
     Path(out).parent.mkdir(parents=True, exist_ok=True)

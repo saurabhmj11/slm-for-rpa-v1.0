@@ -91,6 +91,11 @@ def file_stats(folder, names=None, chars_per_token=CHARS_PER_TOKEN):
     return out
 
 
+# files with their own view cap, whatever the recipe's max_views: the self-training answers are few (hundreds) and
+# checker-proven, so they may be read up to 4 times (with the usual cap of 2 they reach only about 2% of a round)
+FILE_MAX_VIEWS = {"rft_train.jsonl": 4.0}
+
+
 def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS,
                  process_cap=PROCESS_CAP):
     """Views per row for each file so the whole list fills budget_tokens (the tokens the SFT steps will read).
@@ -100,6 +105,8 @@ def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min
     want = dict(WANT, **(want or {}))
 
     def cap(n, maxv):
+        if n in FILE_MAX_VIEWS:
+            return FILE_MAX_VIEWS[n]
         if n in PROCESS_FILES:
             return max(long_cap, process_cap)
         return long_cap if n in LONG_FILES else maxv
@@ -717,8 +724,8 @@ REFINE2E_SHARES = {"compose2e_train.jsonl": 0.30, "fix2e_train.jsonl": 0.10, "co
                    "targeted_train.jsonl": 0.01, "fix_train.jsonl": 0.01, "feedback_train.jsonl": 0.01}
 REFINE2E_REPLAY = 0.09
 # rft (train_pc --recipe rft, make_rft_data.py): the installed model's own answers that the checker proved correct
-# (best of 8 per request, hard requests first); a third of the budget, the rest replays everything so the model keeps
-# what it knows
+# (best of 8 per request, hard requests first), asked for 35%; the 4-view cap (FILE_MAX_VIEWS) gives about 8-15% of
+# the round for 400-800 kept answers; the rest replays everything so the model keeps what it knows
 REFINE_RFT_SHARES = {"rft_train.jsonl": 0.35}
 REFINE_RFT_REPLAY = 0.65
 # 2e2 (train_pc --recipe 2e2, make_round2e_data.py --round 2e2; notes/ROUND_2E_PLAN.md step 4): the 2e data made
@@ -734,8 +741,9 @@ REFINE2E2_SHARES = {"compose2e2_train.jsonl": 0.25, "glue2e_train.jsonl": 0.10, 
                     "session_train.jsonl": 0.01, "clarify_train.jsonl": 0.01}
 REFINE2E2_REPLAY = 0.05
 # 2e2rft (the all-in-one kit): 2e2's mix at 90% and the self-training answers (make_rft_data.py, train_data/rft ->
-# rft_train.jsonl) at 10%. rft_train.jsonl is optional: when the self-training step kept nothing, its share goes to
-# the others (plan_topup)
+# rft_train.jsonl) asked for 10%. They are few, so the 4-view cap (FILE_MAX_VIEWS) decides: 400-800 kept answers give
+# about 3-6% of the round's tokens. rft_train.jsonl is optional: when the self-training step kept nothing, its share
+# goes to the others (plan_topup)
 REFINE2E2RFT_SHARES = dict({k: round(v * 0.9, 6) for k, v in REFINE2E2_SHARES.items()}, **{"rft_train.jsonl": 0.10})
 REFINE2E2RFT_REPLAY = round(REFINE2E2_REPLAY * 0.9, 6)
 # files a recipe exists to train on: plan_topup moves a missing file's share to the others, which is right for the

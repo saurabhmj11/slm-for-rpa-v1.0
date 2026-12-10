@@ -17,8 +17,8 @@ Steps it runs
       CORRECT answer of each (up to 4 hours, -SampleMinutes).
   C2. 2e2 data: probe, data engine, composed processes toward the failures (longest part last in half), missing-step,
       glue and look-alike drills, Hinglish / casual rewordings (about 3-5 hours).
-  C3. ONE training on both (3,000 steps, about 2-2.5 hours; recipe 2e2rft: the 2e2 mix 90%, self-training answers 10%,
-      the best chunk kept).
+  C3. ONE training on both (3,000 steps, about 2-2.5 hours; recipe 2e2rft: the 2e2 mix, plus the self-training
+      answers read up to 4 times each, which makes about 4-8% of the round for 400-800 kept answers; best chunk kept).
   D.  The new model against the installed one: steady scoring, 289 requests, twice. Installed only when it wins BOTH
       runs by 5 or more right answers (-Margin).
   F.  The cheat test on the model installed at the end: 25 requests per long set, 4 ways (about 1-2 hours;

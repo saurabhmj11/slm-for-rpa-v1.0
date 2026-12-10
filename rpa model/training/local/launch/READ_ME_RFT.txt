@@ -8,8 +8,8 @@ What it does
   C. The installed model writes 8 answers to each of 800 requests (70% long composed processes, none close to a test
      request). The checker scores every answer; the best CORRECT answer of each request is kept (valid flow, every
      needed action in order). Requests where the model is sometimes right teach the most; easy ones are capped.
-     Then a gentle 1,500-step refine on those answers, mixed with the usual data so nothing is forgotten (6 chunks,
-     the best chunk kept).
+     Then a gentle 1,500-step refine on those answers (each read up to 4 times: about 8-15% of the round), mixed with
+     the usual data so nothing is forgotten (6 chunks, the best chunk kept).
   D. The new model against the installed one: steady scoring, 289 requests, twice. Installed only when it wins BOTH
      runs by 5 or more right answers (-Margin).
   E. Packs logs, scores and the sampling report into rft_results.zip (a few MB, no model).

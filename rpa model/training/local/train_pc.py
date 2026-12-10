@@ -626,7 +626,7 @@ def main(argv=None):
         _gone = T.recipe_missing(stats, a.recipe) if refine and stats else []
         if _gone:                              # the plan would spread their share over the other files
             problems.append(f"recipe {a.recipe} trains on {T.short_list(_gone)}, missing in {data}: make that data "
-                            f"(make_round2e_data.py --round {a.recipe}, every step on) and put it in place first")
+                            f"(make_round2e_data.py --round {a.recipe[:3]}, every step on) and put it in place first")
     done =state.get("done", 0) if state or not colab else int(c_st.get("done", 0) or 0)
     if a.measure:
         done = 0

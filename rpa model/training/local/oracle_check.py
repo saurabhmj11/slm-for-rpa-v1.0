@@ -51,7 +51,9 @@ def gold_prompt(orig):
 
 
 def in_prompt_share(text, ids):
-    return sum(1 for a in ids if a in text) / len(ids) if ids else 1.0
+    """Share of ids that appear as WHOLE ids in text (ooa.workload/add_item is not found in ...add_items)."""
+    import re
+    return sum(1 for a in ids if re.search(re.escape(a) + r"(?![\w/])", text)) / len(ids) if ids else 1.0
 
 
 def lengths(rpa):
@@ -126,7 +128,7 @@ def main(argv=None):
     results = {}
     for cond in conds:
         out_f = work / f"{cond}.json"
-        res = json.loads(out_f.read_text(encoding="utf-8")) if out_f.exists() else {}
+        res = E._read_scores(out_f)                       # a file cut off by a crash reads as empty, not an error
         gp, gstate = gold_prompt(plain_prompt)
         router.prompt = gp if cond.endswith("_gold") else plain_prompt
         mode = "fast" if cond.startswith("fast") else "auto"
@@ -147,7 +149,9 @@ def main(argv=None):
             res[rid] = {"set": label, "right": bool(r.get("verified")) and _in_order(row["must"], got),
                         "verified": bool(r.get("verified")), "recall": round(E.recall_in_order(row["must"], got), 3),
                         "seconds": round(time.time() - t0, 1)}
-            out_f.write_text(json.dumps(res), encoding="utf-8")
+            tmp = out_f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(res), encoding="utf-8")
+            os.replace(tmp, out_f)
             print(f"  {cond:9s} {'OK   ' if res[rid]['right'] else ('VALID' if r.get('verified') else 'FAIL ')} "
                   f"{res[rid]['seconds']:>6}s {label:8s} {row['prompt'][:60]}", flush=True)
         results[cond] = res

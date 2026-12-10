@@ -34,3 +34,14 @@ def test_gold_prompts_are_protected_from_training():
     sys.path.insert(0, str(HERE.parent / "eval"))
     import beginner_score as B
     assert any(p.startswith("gold_requests") for p in B.EVAL_SETS)
+
+
+def test_core_only_flows_are_left_out(tmp_path, capsys):
+    schema = tmp_path / "s.json"
+    schema.write_text('{"type": "object"}')
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    (inbox / "requests.csv").write_text("id,request,flow_file,checked_by,notes\ng1,Just log hello,g1.flow.json,me,\n")
+    (inbox / "g1.flow.json").write_text(json.dumps({"steps": [{"id": "s1", "action": "core/log", "args": {"message": "hi"}}]}))
+    assert G.build(inbox, tmp_path / "o.jsonl", CAT, schema) == 1
+    assert "only core steps" in capsys.readouterr().out

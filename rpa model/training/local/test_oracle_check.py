@@ -36,3 +36,9 @@ def test_gold_prompt_offers_every_needed_action(tmp_path):
 def test_must_ids_and_percentiles():
     assert O.must_ids({"must": ["a/b", ["c/d", "e/f"], ""]}) == ["a/b", "c/d"]
     assert O.pct([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.5) == 6 and O.pct([], 0.9) == 0
+
+
+def test_whole_ids_only():
+    text = "... ooa.workload/add_items ... ooa.file/list"
+    assert O.in_prompt_share(text, ["ooa.workload/add_item"]) == 0.0
+    assert O.in_prompt_share(text, ["ooa.workload/add_items", "ooa.file/list"]) == 1.0
