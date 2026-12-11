@@ -4,6 +4,7 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
     python training/local/launch/build_kit.py OUT_DIR            round2d_kit.zip (RUN_LAUNCH.ps1, READ_ME_FIRST.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round split split_kit.zip (RUN_SPLIT.ps1, READ_ME_SPLIT.txt)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -41,7 +42,8 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "rft": ("rft_kit", ("RUN_RFT.ps1", "READ_ME_RFT.txt")),
         "oracle": ("oracle_kit", ("RUN_ORACLE.ps1", "READ_ME_ORACLE.txt")),
         "all": ("all_kit", ("RUN_ALL.ps1", "READ_ME_ALL.txt")),
-        "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt"))}
+        "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt")),
+        "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
@@ -54,6 +56,9 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                  "training/diversity_check.py", "training/data_engine.py"],
          "oracle": ["training/local/oracle_check.py", "training/local/eval_pc.py", "serving/ooa_server.py",
                     "assistant/model_backend.py", "eval/beginner_score.py", "eval/compose_requests.jsonl"],
+         "split": ["training/local/score_split.py", "serving/request_split.py", "training/local/eval_pc.py",
+                   "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
+                   "eval/compose_requests.jsonl"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 

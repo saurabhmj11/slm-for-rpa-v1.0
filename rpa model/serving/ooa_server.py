@@ -40,6 +40,7 @@ import step_builder as SB
 import companion_hints as CH
 import action_graph as AG
 import flow_graph as FG
+import request_split as RS
 
 
 @dataclass
@@ -97,6 +98,9 @@ class Policy:
     step_time: float = 60.0              # seconds the step builder may take: its generations are cut then and no
                                          # second wave starts after STEP_WAVE_SHARE of it, so the single answer
                                          # always has the rest of the mode's time (0: only the mode's own limits)
+    split_request: bool = False          # a long request that names its jobs one after another ("... . Then ...")
+                                         # is answered job by job and the answers joined (request_split.py,
+                                         # Router._split_run); OOA_SPLIT=1 / 0 overrides it (scoring A/B)
 
     @classmethod
     def load(cls, path=None):
@@ -122,6 +126,12 @@ def steady():
     them a busy CPU cuts attempts earlier and the same model gives other answers; without them an answer depends
     only on the model, the prompt and the seeds, so two runs of one model agree."""
     return os.environ.get("OOA_STEADY", "0") == "1"
+
+
+def split_on(policy):
+    """Whether long requests are answered job by job: OOA_SPLIT=1 / 0 when set, else Policy.split_request."""
+    env = os.environ.get("OOA_SPLIT", "")
+    return env == "1" if env in ("0", "1") else bool(policy.split_request)
 
 
 # The assistant's modes: Policy presets on top of the client's policy (the only place they are defined). Studio and
@@ -346,6 +356,7 @@ class Router:
     the request only and answers with flow JSON; that path works as before."""
 
     _plan_only = False                 # _team_answer: a plan that stops for parts is not built (_steps_then_single)
+    _in_split = False                  # a job of a split request (Router._split_run): never split again
 
     def __init__(self, catalog, platform, policy, local=None, cloud=None, examples=None, prompt_format=None, mode=None):
         """mode: the mode a request runs in when it names none (auto | fast | smart | ultra; None: the policy's own
@@ -1242,6 +1253,12 @@ class Router:
         requests in different modes never share settings; auto picks the mode (choose_mode). The result says which
         mode ran ("mode", "mode_asked", "mode_reason") and which agents ran, with their times ("agents")."""
         mode = mode or self.default_mode
+        if mode and not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
+            jobs = RS.split_request(request)
+            if len(jobs) >= 2:
+                res = self._split_run(request, jobs, assistant, existing, deadline, mode)
+                if res is not None:
+                    return res
         if mode:
             if mode not in MODE_NAMES:
                 raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
@@ -1252,6 +1269,42 @@ class Router:
             r._mode = {"mode": chosen, "asked": mode, "why": why}
             return r._run(request, system, assistant, existing, full_user, deadline)
         return self._run(request, system, assistant, existing, full_user, deadline)
+
+    def _split_run(self, request, jobs, assistant, existing, deadline, mode):
+        """A long request answered job by job (request_split.split_request): each job is a request of its own in the
+        same mode (auto picks per job), with the variables of the jobs before it given as the open agent's variables,
+        so it reads what they made; the answers are linked (a job's input named like what an earlier job made is that
+        variable: ooa_format.link_part_variables), joined in order (ooa_format.merge_flows) and checked as one flow.
+        None when a job gets no verified flow or the joined flow fails the checker: the request is then answered
+        whole, as before."""
+        t0 = time.time()
+        sub = copy.copy(self)
+        sub._in_split = True
+        have = [dict(v) for v in existing or [] if isinstance(v, dict)]
+        flows, tried, plan = [], [], []
+        for n, job in enumerate(jobs, 1):
+            r = sub.run(job, assistant=False, existing=have, deadline=deadline, mode=mode)
+            tried += [dict(t, job=n) if isinstance(t, dict) else t for t in r.get("attempts") or []]
+            if not r.get("verified"):
+                return None
+            try:
+                flow = json.loads(r["flow"])
+            except Exception:
+                return None
+            flows.append(flow)
+            plan += list(r.get("plan") or [])
+            names = {v.get("name") for v in have}
+            have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name") not in names]
+        parts, links = F.link_part_variables(flows, existing or ())
+        merged = F.merge_flows(parts, request)
+        flow, info = self.verify(F.compact(merged), existing, None, request)
+        tried.append({"source": "split", "ok": flow is not None, "jobs": len(jobs), "links": len(links)})
+        if flow is None:
+            return None
+        res = self.done(request, flow, "local", tried, list(info) + [f"built as {len(jobs)} jobs"], t0, assistant,
+                        existing, plan=plan, parts=True)
+        res["split"] = jobs
+        return res
 
     def _run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None):
         """The request loop as a control-flow graph (REQUEST_GRAPH below; serving/flow_graph.py): every request

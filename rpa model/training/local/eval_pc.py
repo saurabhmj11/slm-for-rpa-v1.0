@@ -164,7 +164,8 @@ def score_main(a):
                     "calls": len(res.get("attempts") or []), "mode": res.get("mode"), "recall": rec,
                     # why each generation stopped: "end", "max_tokens" (cut by the window's answer budget), "loop: ..."
                     "stops": [str(t.get("stop")) for t in res.get("attempts") or [] if isinstance(t, dict) and t.get("stop")],
-                    "question": (res.get("question") or "")[:120]}
+                    "question": (res.get("question") or "")[:120],
+                    "split": len(res.get("split") or [])}        # jobs the request was answered as (0: whole)
         Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
               f"{label:8s} {row['prompt'][:60]}", flush=True)
@@ -345,6 +346,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
     if os.environ.get("OOA_STEADY", "0") == "1" or os.environ.get("OOA_SEED_OFFSET", "0") not in ("", "0"):
         parts += ["steady", os.environ.get("OOA_STEADY", "0"), "seed", os.environ.get("OOA_SEED_OFFSET", "0")]
+    if os.environ.get("OOA_SPLIT", "") in ("0", "1"):    # job-by-job answers (serving/request_split.py) on / off
+        parts += ["split", os.environ["OOA_SPLIT"], content_id(Path(rpa) / "serving" / "request_split.py")]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores

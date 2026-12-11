@@ -156,6 +156,16 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - `assistant/tests/test_quantize.py` (needs torch; not run here: this container has no PyTorch).
 - Quantization-aware training only if int8 loses score: not built.
 
+## All-in-one run (10-11 Dec): 2e2 + self-training not better; job-by-job answers built
+
+- RUN_ALL on the laptop: self-training (RFT) data, 2e2 data, recipe `2e2rft` (3,000 steps). Steady scoring x2 on 289: new 83 / 86 vs installed 83 / 84 (needs +5 in both). Not installed; 2c2 (step 18000) stays.
+- New model: set 2 15/15 (was 13), composed 0/150 (was 1-3), composed recall 47-50% (was 56-57%), loops 25-29 per run (was 7-8). No answer was cut at the token budget.
+- Fixed during the run: `ooa_reward.score` crashed on a list where an output must name one variable; `model_check` now decodes on CPU float32 (GPU bf16 near-ties showed as 5 of 320 tokens); `oracle_check` read the router's flow text as a dict (the cheat test crashed on its first answer). The cheat test is being run again by hand.
+- Diagnosis: short requests about 90% right, long ones about 1%. One miss in 10-15 steps fails the whole answer, retrieval puts about 73% of needed actions in the prompt, and six refine rounds all landed at 83 +- 3.
+- Built (11 Dec): **long requests answered job by job, no training.** `serving/request_split.py` cuts a request only at a new sentence that starts with a sequence word (Then / After that / Next, / Finally / phir / uske baad ...); a job that points back ("move it ...", "uska ...") or only logs ("Finally log the count") stays with the job before it; at most 4 jobs. `Router._split_run`: each job is answered in the same mode (its own retrieval and plan), with the earlier jobs' variables given as the open agent's variables; then `link_part_variables` + `merge_flows` + the checker. A job without a checked answer: the request is answered whole, as before. Off by default (`Policy.split_request`); `OOA_SPLIT=1/0` switches it (in the eval cache key). It splits all 150 composed test requests (142 into the parts they were made of), 3 of 24 in set 3 and 0 of 24 in complex_requests; real requests rarely use sequence words, so the gain may be mostly on the composed set.
+- Test: `training/local/score_split.py` (installed model, the 153 requests that split, whole vs split, steady) and kit `RUN_SPLIT.ps1` / `READ_ME_SPLIT.txt` (`build_kit.py --round split`). Tests: `serving/test_request_split.py` (in local_check).
+- Not built yet: a model-trained splitter for requests without sequence words (training data could come from compose_flows, which knows every composed request's parts), and a time budget across jobs for the app (Studio waits 180 s).
+
 ## Plan
 
 Round 2e plan from the 2d results: `rpa model/notes/ROUND_2E_PLAN.md`. Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
