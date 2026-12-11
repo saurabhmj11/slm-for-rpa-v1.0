@@ -333,6 +333,27 @@ def test_refresh_renders_earlier_rounds_again_in_the_base_layout_once():
         finally:
             M.MB.run_parallel = real
         assert M.sample_evenly(list(range(10)), 4) == [0, 2, 5, 7] and M.sample_evenly([1, 2], 5) == [1, 2]
+        # an earlier kit's data step puts its old ctx-v1 rows back: the next run writes the file again, no render
+        (sft / "compose_train.jsonl").write_text('{"old": 1}\n', encoding="utf-8")
+        M.MB.run_parallel = lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered again"))
+        try:
+            assert M.refresh(rpa, sft, work, F.CONTEXT_V2, common, sft / "examples.jsonl", empty, 1) == out
+        finally:
+            M.MB.run_parallel = real
+        again = [json.loads(l) for l in (sft / "compose_train.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert again == rows
+        assert (sft / M.BACKUP / "compose_train.jsonl").read_text(encoding="utf-8") == '{"old": 1}\n'
+
+
+def test_render_counts_weight_the_average_and_keep_the_maximum():
+    with tempfile.TemporaryDirectory() as t:
+        w = Path(t)
+        (w / "shards").mkdir()
+        for i, (n, avg, mx) in enumerate([(3000, 900, 4000), (1000, 500, 6000)]):
+            (w / "shards" / f"render_jobs_{i:03d}.log").write_text(
+                f'x\n{{"written": {n}, "part": 0, "max_chars": {mx}, "avg_chars": {avg}}} 3s -> out\n', encoding="utf-8")
+        c = M.render_counts(w, "jobs")
+        assert c["written"] == 4000 and c["max_chars"] == 6000 and c["avg_chars"] == 800, c
 
 
 if __name__ == "__main__":

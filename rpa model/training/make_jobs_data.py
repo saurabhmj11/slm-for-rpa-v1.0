@@ -63,10 +63,32 @@ def read_jsonl(path):
         return [json.loads(l) for l in f if l.strip()]
 
 
+def _well_formed(flow):
+    """A flow the joins can work on: steps a non-empty list of dicts (any depth), variables a list of dicts with a text
+    name. A hand-edited or foreign records file can hold anything; such a record is skipped, never a crash."""
+    def steps_ok(steps):
+        if not isinstance(steps, list):
+            return False
+        for st in steps:
+            if not isinstance(st, dict):
+                return False
+            for k in ("steps", "body", "then", "else", "catch", "finally", "branches"):
+                v = st.get(k)
+                if isinstance(v, list) and v and isinstance(v[0], dict) and "action" in v[0] and not steps_ok(v):
+                    return False
+        return True
+    vs = flow.get("variables", [])
+    return (steps_ok(flow.get("steps")) and bool(flow.get("steps")) and isinstance(vs, list)
+            and all(isinstance(v, dict) and isinstance(v.get("name"), str) and v["name"] for v in vs))
+
+
 def usable(rec):
-    """A generator flow record (a composed one is already a join and is not used as a part)."""
+    """A generator flow record (a composed one is already a join and is not used as a part), well formed."""
+    if not isinstance(rec, dict):
+        return False
     src = str(rec.get("source") or "")
-    return rec.get("kind", "flow") == "flow" and isinstance(rec.get("flow"), dict) and rec.get("request") \
+    return rec.get("kind", "flow") == "flow" and isinstance(rec.get("flow"), dict) \
+        and isinstance(rec.get("request"), str) and rec["request"].strip() and _well_formed(rec["flow"]) \
         and base_family(rec) and not src.startswith("compose")
 
 

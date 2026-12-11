@@ -11,7 +11,10 @@ sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent / "training"))
 import ooa_server as S, ooa_format as F
 from model_backend import FakeModel
 
-PLATFORM = next((a for a in sys.argv[1:] if os.path.isdir(a)), None) or os.environ.get("OOA_PLATFORM", "")
+# the platform repo: a command-line folder that holds the flow schema (pytest's own folder arguments do not), else
+# OOA_PLATFORM
+PLATFORM = next((a for a in sys.argv[1:] if os.path.isfile(os.path.join(a, "contracts", "flow-schema", "flow.v1.json"))),
+                None) or os.environ.get("OOA_PLATFORM", "")
 CATALOG = str(HERE.parent / "data/catalog/catalog.jsonl")
 CAT = {e["id"]: e for e in (json.loads(l) for l in open(CATALOG, encoding="utf-8"))}
 CSV_TO_EXCEL = FakeModel.FLOWS["read a csv file into a table, then write the table to an excel sheet"]

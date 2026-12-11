@@ -18,7 +18,7 @@ How to read it:
                                      (RL with partial credit, copy-and-edit exemplars, a bigger model)
   fast better than app            -> the pipeline (step builder / critic / parts) hurts: fix the pipeline
   long requests longer than nearly all training flows -> length is part of the failure
-Steady (no wall-clock limits) and resumable: answers go to local_run/oracle/<condition>.json as they finish.
+Whole answers (OOA_SPLIT=0), steady (no wall-clock limits) and resumable: answers go to local_run/oracle/<condition>.json as they finish.
 These are TEST requests: nothing here is ever used for training."""
 import argparse
 import json
@@ -101,6 +101,9 @@ def main(argv=None):
     for p in (rpa / "training", rpa / "serving", rpa / "assistant", rpa / "eval"):
         sys.path.insert(0, str(p))
     os.environ["OOA_STEADY"] = "1"                       # the same answers on every run (no wall-clock limits)
+    os.environ["OOA_SPLIT"] = "0"     # whole answers: the conditions measure one answer per request (job by job is on in
+                                      # the app since 11 Dec; its effect is score_split.py's test), and a split would
+                                      # put the whole request's gold actions into every job's prompt
     import torch
     import eval_pc as E
     import ooa_server as S
@@ -117,7 +120,8 @@ def main(argv=None):
     work.mkdir(parents=True, exist_ok=True)
     root, cat, ex, fmt = E.current_pack(rpa)
     stamp = json.dumps([E.file_id(p) for p in sorted((Path(root) / "chatsft_checkpoints" / "d8").glob("model_*.pt"))]
-                       + [E.file_id(cat), E.file_id(ex) if ex else "-"])
+                       + [E.file_id(cat), E.file_id(ex) if ex else "-", "split 0",
+                          E.content_id(rpa / "serving" / "ooa_server.py")])   # other serving code: start over
     sf = work / "stamp.json"
     if not sf.exists() or sf.read_text(encoding="utf-8") != stamp:        # another model: start over
         for c in CONDITIONS:

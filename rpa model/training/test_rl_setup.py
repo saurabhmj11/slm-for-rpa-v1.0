@@ -358,6 +358,10 @@ def test_patch_and_command():
     assert "--best-floor=-1" in T.rl_args("t", "v", 5, best_floor=-1)
     assert T.rl_command("x", "y", 3).startswith("python -m scripts.chat_rl --train-path=x")
     assert T.t4_minutes_per_100_steps(8, 8) > T.t4_minutes_per_100_steps(4, 8) > 0
+    # an RL result of a 3jobs model keeps its split mark (eval_pc.model_splits), in the periodic and the keep-best save
+    assert "_OOA_CARRY = " in T.LOAD_NEW and '"ooa_local": _OOA_CARRY' in T.SAVE_NEW
+    saves = [v for k, v in vars(T).items() if isinstance(v, str) and '"kept_by": "heldout_join"' in v]
+    assert saves and all('"ooa_local": _OOA_CARRY' in v for v in saves)
     if not NANOCHAT:
         print("  (patch against chat_rl.py skipped: no NANOCHAT_DIR)")
         return

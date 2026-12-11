@@ -210,3 +210,17 @@ if __name__ == "__main__":
                 fails += 1
                 print("FAIL", name, repr(ex))
     sys.exit(1 if fails else 0)
+
+
+def test_answers_built_job_by_job_are_skipped_unless_asked():
+    """eval_pc 'split' > 0: the joins are the server's merge, not the model's own long answer."""
+    res = {"composed:1": {"set": "composed", "actions": A + B, "verified": True, "right": True, "split": 2},
+           "composed:2": {"set": "composed", "actions": A + B, "verified": True, "right": True}}
+    rows = {k: row(A + B) for k in res}
+    out = F.analyse("x", res, rows, {}, None, None, Args(), {})
+    assert sum(v for k, v in out["skipped"].items() if "job by job" in k) == 1
+
+    class WithSplit(Args):
+        include_split = True
+    out2 = F.analyse("x", res, rows, {}, None, None, WithSplit(), {})
+    assert not any("job by job" in k for k in out2["skipped"])

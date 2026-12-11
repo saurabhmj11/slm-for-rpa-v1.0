@@ -82,7 +82,7 @@ if (-not $gpu) { Stop-Run "no NVIDIA GPU found (nvidia-smi). Plug in the charger
 Write-Host "GPU: $gpu"
 Write-Host "folder: $Rpa"
 $busy = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -match "train_pc\.py|eval_pc\.py|score_layers\.py|score_split\.py|make_big_dataflow\.py|make_compose_data\.py|make_round2e_data\.py|make_round3_data\.py|make_jobs_data\.py|make_rft_data\.py|oracle_check\.py|bench_int8\.py|assistant.app\.py" }
+        Where-Object { $_.CommandLine -match "train_pc\.py|eval_pc\.py|score_layers\.py|score_split\.py|make_big_dataflow\.py|make_compose_data\.py|make_round2e_data\.py|make_round3_data\.py|make_jobs_data\.py|make_rft_data\.py|oracle_check\.py|bench_int8\.py|rl_pc\.py|rl_probe\.py|action_tf_probe\.py|score_trainfit\.py|round3_gate\.py|replay_forensics\.py|make_heldout\.py|assistant.app\.py" }
 if ($busy) { Stop-Run "training, scoring, a data step or the assistant is still running in another window. Close it first (one job at a time)." }
 $free = (Get-PSDrive -Name (Split-Path -Qualifier $Rpa).TrimEnd(":")).Free
 if (-not $SkipTrain -and $free -lt 3GB -and -not (Test-Path -LiteralPath (Join-Path $Rpa "train_data\round3\manifest.json"))) {

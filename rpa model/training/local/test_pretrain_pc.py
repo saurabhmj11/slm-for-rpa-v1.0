@@ -258,8 +258,9 @@ def test_a_model_is_only_paired_with_its_own_tokenizer():
         import rl_setup as RL
         expr = RL.SAVE_NEW[RL.SAVE_NEW.index("{"):RL.SAVE_NEW.index("}\n") + 1]
         env = dict(step=1, model_config_kwargs={}, WINDOW=4096, SFT_ID={}, user_config={}, mean_reward=0.0,
-                   _last_eval=None)
+                   _last_eval=None, _OOA_CARRY={"split_task": True})
         rl_v6 = eval(expr, dict(env, _sft_meta=dict(v6)))          # noqa: S307 (our own source text)
+        assert rl_v6["ooa_local"] == {"split_task": True}          # a 3jobs start model's split mark is kept
         assert rl_v6["tokenizer_sha1"] == v6["tokenizer_sha1"] and MB.tokenizer_problem(rl_v6, new) is None
         rl_old = eval(expr, dict(env, _sft_meta={}))               # noqa: S307
         assert MB.tokenizer_problem(rl_old, old) is None and "before tokenizers" in MB.tokenizer_problem(rl_old, new)

@@ -416,8 +416,13 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
                   os.environ.get("OOA_HINTS", "1"), os.environ.get("OOA_GRAPH", "1")]
     if os.environ.get("OOA_STEADY", "0") == "1" or os.environ.get("OOA_SEED_OFFSET", "0") not in ("", "0"):
         parts += ["steady", os.environ.get("OOA_STEADY", "0"), "seed", os.environ.get("OOA_SEED_OFFSET", "0")]
-    if os.environ.get("OOA_SPLIT", "") in ("0", "1"):    # job-by-job answers (serving/request_split.py) on / off
-        parts += ["split", os.environ["OOA_SPLIT"], content_id(Path(rpa) / "serving" / "request_split.py")]
+    split = os.environ.get("OOA_SPLIT", "")
+    if split not in ("0", "1"):           # unset: the server's own default (Policy.split_request, on since 11 Dec)
+        split = "default"
+    if split != "0":                      # job by job: the splitter's code changes answers (ooa_server.py is keyed above)
+        parts += ["split", split, content_id(Path(rpa) / "serving" / "request_split.py")]
+    else:
+        parts += ["split", "0"]
     if pack_splits(ex):              # the model splits requests itself: never mixed with its scores without that
         parts += ["split_task", "1"]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores

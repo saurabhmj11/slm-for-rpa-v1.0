@@ -238,6 +238,19 @@ def test_same_seed_same_files():
     assert run(4)["split_records.jsonl"] != one["split_records.jsonl"]
 
 
+def test_malformed_records_are_skipped_not_a_crash():
+    good = {"kind": "flow", "request": "List the files in a folder", "source": "dataflow:files.list",
+            "flow": {"variables": [{"name": "folder", "type": "String"}], "steps": [{"action": "ooa.file/list"}]}}
+    assert M.usable(good)
+    bad = [dict(good, request=5), dict(good, request="  "), dict(good, flow={"variables": []}),
+           dict(good, flow={"steps": None}), dict(good, flow=dict(good["flow"], variables={"a": 1})),
+           dict(good, flow=dict(good["flow"], variables=["folder"])),
+           dict(good, flow=dict(good["flow"], variables=[{"type": "String"}])),
+           dict(good, flow=dict(good["flow"], steps=["ooa.file/list"])), "not a record", None]
+    for b in bad:
+        assert not M.usable(b), b
+
+
 def test_on_real_records_when_the_test_data_is_there():
     """The platform checker on real job rows (skipped without OOA_SCHEMA and RPA_RECORDS)."""
     schema, src = os.environ.get("OOA_SCHEMA"), os.environ.get("RPA_RECORDS")

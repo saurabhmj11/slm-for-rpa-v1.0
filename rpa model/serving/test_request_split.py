@@ -34,6 +34,25 @@ def test_back_references_and_closing_logs_stay_with_their_job():
                     "Zip the Reports folder into Backup.zip. Finally log the total row count."]
 
 
+
+def test_dependent_hinglish_quoted_and_listed_pieces():
+    """Pieces that go on with the job before it stay with it (conditions on its result, 'for each one', 'how many',
+    Hinglish back-references and closing logs); nothing is cut inside quotes or after '; then'; list numbers go."""
+    whole = ["Bills folder ki saari PDFs ko Archive folder me move karo. End me total count log kar do.",
+             "Sales report ko PDF me save karo. Phir is file ko manager ko mail karo.",
+             "Read invoices.csv and keep the unpaid ones. Then, for each one, send a reminder to the contact.",
+             "Read invoices.csv and keep Unpaid rows. Then, if there are none, log a warning and stop the flow.",
+             "Read the failed payments from the bank csv. Then email the QA lead how many failed today.",
+             'Read the sheet "Q1. Then Q2" from book.xlsx and save it as out.csv in Reports.',
+             "Read the rejected payments from pay.csv and keep the rejected ones; then email AP the list of them."]
+    for w in whole:
+        assert RS.split_request(w) == [w], w
+    assert RS.split_request("1. Read orders.csv and keep Paid rows. 2. Then email the paid rows to finance@x.com.") \
+        == ["Read orders.csv and keep Paid rows.", "Email the paid rows to finance@x.com."]
+    assert RS.split_request("Zip the Logs folder into Old.zip right now. Then for every one of the unread emails in "
+                            "Leads, reply thanks.")[1] == "For every one of the unread emails in Leads, reply thanks."
+
+
 def test_at_most_four_jobs():
     req = " ".join(f"{'Then ' if i else ''}copy file{i}.txt to the Backup folder." for i in range(6))
     jobs = RS.split_request(req)
@@ -62,7 +81,8 @@ def test_long_request_answered_job_by_job(monkeypatch):
     assert [F.request_of(p).rstrip(".") for p in m.prompts] == [TL.CSV_REQ, "List the files in a folder"]
     # the second job is shown the variables the first one made, as the open agent's variables
     assert "Variables:" in m.prompts[1] and "Variables:" not in m.prompts[0]
-    assert res["attempts"][-1]["source"] == "split" and res["attempts"][-1]["ok"]
+    assert res["split_tries"][-1]["source"] == "split" and res["split_tries"][-1]["ok"]
+    assert all(t.get("source") != "split" for t in res["attempts"])        # the join is not a model call
 
 
 def test_split_off_and_failed_job_answer_whole(monkeypatch):
@@ -152,7 +172,8 @@ def test_model_split_used_for_a_long_request_the_rules_cannot_cut(monkeypatch):
     assert [F.request_of(p) for p in m.prompts] == PLAIN_JOBS              # the jobs only, never the whole request
     first = res["attempts"][0]
     assert first["source"] == "split_model" and first["ok"] and first["jobs"] == 2, res["attempts"]
-    assert res["attempts"][-1]["source"] == "split" and res["attempts"][-1]["ok"]
+    assert res["split_tries"][-1]["source"] == "split" and res["split_tries"][-1]["ok"]
+    assert all(t.get("source") != "split" for t in res["attempts"])        # the join is not a model call
 
 
 def test_model_split_only_when_supported_long_and_the_rules_failed(monkeypatch):
@@ -328,7 +349,8 @@ def test_split_call_is_cut_at_the_requests_time(monkeypatch):
 
 def test_a_failed_split_adds_no_attempt_in_steady_scoring(monkeypatch):
     """A rule split whose job fails leaves the whole answer's attempts as they were without the split (eval_pc
-    counts them as model calls); the failed split is reported under "split_tries"."""
+    counts them as model calls); the failed split, with the generations its jobs made (tagged by job), is reported
+    under "split_tries"."""
     monkeypatch.setenv("OOA_STEADY", "1")
     monkeypatch.setenv("OOA_SPLIT", "1")
     whole = F.merge_flows([TL.CSV_TO_EXCEL, LIST], LONG)
@@ -342,7 +364,51 @@ def test_a_failed_split_adds_no_attempt_in_steady_scoring(monkeypatch):
     res = r.run(LONG, mode="fast")
     assert res["verified"] and "split" not in res
     assert [t["source"] for t in res["attempts"]] == ["local"], res["attempts"]
-    assert res["split_tries"] == [{"source": "split", "ok": False, "jobs": 2, "split_by": "rule"}], res
+    assert res["split_tries"][-1] == {"source": "split", "ok": False, "jobs": 2, "job": 2, "split_by": "rule"}, res
+    assert [(t["source"], t["job"]) for t in res["split_tries"][:-1]] == [("local", 1), ("local", 2)]
+
+
+
+def _two_job_answer(req, prompt, attempt):
+    r = req.lower().rstrip(".")
+    return plan_answer(TL.CSV_TO_EXCEL if r.startswith("read a csv") else LIST)
+
+
+def test_split_answer_keeps_the_mode_report_and_agents_and_never_relinks(monkeypatch):
+    """A split answer reports the whole request's mode, the reporter's summary and the jobs' agents (Studio's notes
+    end with that report); the jobs are joined as written, never relinked by a shared word or type."""
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.setattr(F, "link_part_variables", lambda *a, **k: (_ for _ in ()).throw(AssertionError("relinked")))
+    for mode in ("fast", "smart", "auto"):
+        m, r = _router(_two_job_answer)
+        res = r.run(LONG, mode=mode)
+        assert res["verified"] and res.get("split"), (mode, res)
+        assert res["mode"] in ("fast", "smart", "ultra") and res["mode_asked"] == mode, res
+        assert "answered as 2 jobs" in res["mode_reason"] and res["report"], res
+        assert res["agents"] and all("job" in a for a in res["agents"] if a.get("agent") != "reporter"), res
+
+
+def test_jobs_never_escalate_and_are_not_logged_as_requests(monkeypatch, tmp_path=None):
+    """A job that fails is never sent to the cloud model (the split fails and the whole request is answered, which may
+    escalate once with the platform's prompt), and only the user's request is logged, not its jobs."""
+    import tempfile
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    whole = F.merge_flows([TL.CSV_TO_EXCEL, LIST], LONG)
+
+    def answer(req, prompt, attempt):
+        r = req.lower().rstrip(".")
+        if r == LONG.lower().rstrip("."):
+            return plan_answer(whole)
+        return plan_answer(TL.CSV_TO_EXCEL) if r.startswith("read a csv") else "{not json"
+    cloud = TL.Cloud([F.compact(LIST)])
+    d = tempfile.mkdtemp()
+    m = TL.Scripted(answer)
+    r = S.Router(TL.CATALOG, TL.PLATFORM, S.Policy(allow_escalation=True, store_logs=True, log_dir=d), m, cloud, None,
+                 "context")
+    res = r.run(LONG, mode="fast")
+    assert res["verified"] and "split" not in res and res["source"] == "local" and cloud.seen == [], res
+    logged = [json.loads(l) for l in (Path(d) / "requests.jsonl").read_text(encoding="utf-8").splitlines() if l]
+    assert len(logged) == 1, logged
 
 
 if __name__ == "__main__":

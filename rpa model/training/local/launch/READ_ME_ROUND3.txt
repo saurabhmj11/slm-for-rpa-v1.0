@@ -1,5 +1,5 @@
-Round 3 kit on the laptop (RTX 4060): one command, about 7-11 hours in all (start it in the evening)
-=====================================================================================================
+Round 3 kit on the laptop (RTX 4060): one command, about 8-14 hours in all (6-10 with -SkipSplitTest; start it in the evening)
+==========================================================================================================================
 
 Run this AFTER the 2e2 kit or the all-in-one kit (it needs their code and the 2c2 data of the launch kit).
 One job at a time: the script stops if training, scoring, a data step or the assistant is running in another window.
@@ -13,8 +13,8 @@ never trained on such job requests, and it cannot cut a long request that has no
   - job rows (12,000): one job of a longer request, with ALL the earlier jobs' variables shown, exactly as the
     assistant asks it
   - split rows (12,000): a long request -> its jobs in order ("Jobs: 1. ... 2. ..."), or "Jobs: one"
-  - a real replay of the original training mix (40%), so short requests are not forgotten (earlier rounds lost set-1
-    points), and a little of the earlier rounds' data (16%)
+  - a real replay of the original training mix (44%), so short requests are not forgotten (earlier rounds lost set-1
+    points), and a little of the earlier rounds' data (17.5%)
 Everything is made by code from the checked processes of earlier rounds; no AI-written text.
 
 What it does
@@ -29,7 +29,7 @@ What it does
      train_data\sft_render\ctxv1_backup. (This adds up to about an hour.)
   4. Trains recipe 3jobs: 2,000 steps from the installed model in 4 chunks, a gentle learning rate, the chunk with the
      best validation kept (validation includes held-out job and split rows). Mix: job rows 25%, split rows 8%, the
-     original mix 40%, earlier rounds 16%, the rest 11%.
+     original mix 44%, earlier rounds 17.5%, the rest 5.5%.
   5. Scores the new model against the installed one, steady, twice; BOTH answer long requests job by job; only the
      new model may also cut a request itself. Installed only when it wins BOTH runs by -Margin (default 5) or more
      right answers. A model of this recipe is installed with "split": true in sft\render_report.json; that is how
@@ -37,7 +37,8 @@ What it does
   6. The split test on the model installed at that point: the long requests whole, then job by job.
   7. Packs logs, scores, per-request answers and the data report into round3_results.zip (a few MB, no model).
 
-Time: data about 1-2 hours, training about 1.5-2 hours, scoring about 3-5 hours, split test up to 4 hours.
+Time: data about 1-2 hours (+ up to 1 hour to render the earlier rounds' files again), training about 1.5-2 hours,
+scoring about 3-5 hours, split test up to 4 hours.
 Disk: about 3 GB free.
 Backup: d8_backup_before_round3 (backup_done.txt in it marks a whole copy); an install also keeps the old model, its
 catalog, examples and render settings in nanochat_base\old_model_<date>.

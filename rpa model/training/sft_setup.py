@@ -768,19 +768,24 @@ RECIPE_NEEDS["2e2rft"] = RECIPE_NEEDS["2e2"]
 # -> "Jobs: 1. .. 2. .." or "Jobs: one"). Earlier rounds lost set-1 points (short requests): their replay was 5-9% of
 # the tokens, spread by WANT x tokens, so the 1.5 lakh data-flow rows took most of it and the base SFT files (the short
 # single requests, catalog wording, chat) got almost nothing. Here the base SFT mixture has its own explicit shares
-# (REFINE3_BASE, 40%): every file of the original SFT, in about its proportions in that mix; the rounds' files keep a
-# little (16%) so composing is not traded away, and REFINE3_REPLAY covers whatever else is in the folder.
+# (REFINE3_BASE, 44%): every file of the original SFT, in about its proportions in that mix; the rounds' files keep a
+# little (17.5%) so composing is not traded away, and REFINE3_REPLAY (5.5%) covers whatever else is in the folder.
 REFINE3_BASE = {"synth_train.jsonl": 0.05, "natural_train.jsonl": 0.04, "core_train.jsonl": 0.03,
                 "chains_train.jsonl": 0.03, "combos_train.jsonl": 0.03, "tools_train.jsonl": 0.02,
                 "notask_train.jsonl": 0.02, "scenarios_train.jsonl": 0.02, "targeted_train.jsonl": 0.02,
                 "v5_train.jsonl": 0.04, "beginner_train.jsonl": 0.04, "session_train.jsonl": 0.02,
-                "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01, "fix_train.jsonl": 0.01}
+                "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01, "fix_train.jsonl": 0.01,
+                # the platform's real flows, catalog questions and pattern flows (the 11 Dec recheck: left to the
+                # replay they got 0.1-0.5% of the tokens)
+                "train_flows.jsonl": 0.02, "train_catalog.jsonl": 0.01, "synth_pattern.jsonl": 0.01}
 REFINE3_ROUNDS = {"dataflow_big_train.jsonl": 0.04, "compose2e2_train.jsonl": 0.02, "compose_train.jsonl": 0.02,
                   "glue2e_train.jsonl": 0.01, "nearmiss2e_train.jsonl": 0.01, "reword2e_train.jsonl": 0.01,
                   "fix2e2_train.jsonl": 0.01, "decomposition_train.jsonl": 0.02, "long_train.jsonl": 0.01,
-                  "business2_train.jsonl": 0.01}
+                  "business2_train.jsonl": 0.01, "compose2e_train.jsonl": 0.01, "fix2e_train.jsonl": 0.005}
 REFINE3_SHARES = dict({"jobs_train.jsonl": 0.25, "split_train.jsonl": 0.08}, **REFINE3_BASE, **REFINE3_ROUNDS)
-REFINE3_REPLAY = 0.11
+# what is left for files no share names (rft_train, older round files ...), spread by WANT x tokens: small on purpose,
+# so it cannot pull the mix back to the big old round files
+REFINE3_REPLAY = 0.055
 RECIPE_NEEDS["3jobs"] = ("jobs_train.jsonl", "split_train.jsonl")
 # recipes whose model learned the split task: train_pc marks such a model (meta ooa_local.split_task), and eval_pc
 # writes settings.split into the render_report.json of the pack it scores / installs (Router.supports_split)

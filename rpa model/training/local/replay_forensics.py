@@ -507,6 +507,10 @@ def analyse(label, results, rows_map, bench, corpus, records, a, cache):
         if not isinstance(res.get("actions"), list):
             skipped["no actions recorded"] += 1
             continue
+        if res.get("split") and not getattr(a, "include_split", False):
+            # answered job by job (eval_pc "split": jobs): its joins are the server's merge, not the model's own
+            skipped["answered job by job (--include-split to read them)"] += 1
+            continue
         row = rows_map.get(rid) or bench.get(rid)
         if not isinstance(row, dict) or not isinstance(row.get("must"), list) or not row["must"]:
             skipped["no gold"] += 1
@@ -578,6 +582,8 @@ def table(report):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("inputs", nargs="+", help="answer files (eval_pc <label>.json), folders or results zips")
+    ap.add_argument("--include-split", action="store_true", help="also read answers built job by job (eval_pc "
+                    "'split' > 0; skipped by default: their joins are the server's, not the model's)")
     ap.add_argument("--eval-dir", default=str(RPA / "eval"), help="benchmark files, for ids without a .rows.json")
     ap.add_argument("--corpus", action="append", default=[],
                     help="jsonl of example / training rows (actions, must, flow or messages); repeatable")

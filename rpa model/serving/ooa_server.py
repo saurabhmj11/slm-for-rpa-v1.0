@@ -1383,7 +1383,7 @@ class Router:
         calls, notes, end = [], [], None
         if not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
             end = self.split_budget(chosen, deadline, t0)
-            res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes)
+            res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes, (chosen, why))
             if res is not None:
                 return res
         r = copy.copy(self)
@@ -1398,7 +1398,7 @@ class Router:
             res["split_tries"] = notes
         return res
 
-    def _try_split(self, request, assistant, existing, deadline, mode, end, t0, calls, notes):
+    def _try_split(self, request, assistant, existing, deadline, mode, end, t0, calls, notes, moded=None):
         """The split path of run: the rule splitter first (request_split.py: sequence words, no model); a long request
         it cannot cut goes to the model splitter when the model was trained for it (supports_split,
         wants_model_split). The jobs are answered by _split_run within SPLIT_SHARE of the time left to `end`. The
@@ -1429,7 +1429,7 @@ class Router:
             if jobs is None:
                 return None
             by = "model"
-        res = self._split_run(request, jobs, assistant, existing, deadline, mode, until=until, log=notes)
+        res = self._split_run(request, jobs, assistant, existing, deadline, mode, until=until, log=notes, moded=moded)
         if res is None:
             if not notes or notes[-1].get("source") != "split":     # (an out-of-time stop is logged already)
                 notes.append({"source": "split", "ok": False, "jobs": len(jobs)})
@@ -1439,21 +1439,27 @@ class Router:
         res["attempts"] = calls + list(res.get("attempts") or [])
         return res
 
-    def _split_run(self, request, jobs, assistant, existing, deadline, mode, until=None, log=None):
+    def _split_run(self, request, jobs, assistant, existing, deadline, mode, until=None, log=None, moded=None):
         """A long request answered job by job (request_split.split_request): each job is a request of its own in the
         same mode (auto picks per job), with the variables of the jobs before it given as the open agent's variables,
-        so it reads what they made; the answers are linked (a job's input named like what an earlier job made is that
-        variable: ooa_format.link_part_variables), joined in order (ooa_format.merge_flows) and checked as one flow.
-        None when a job gets no verified flow or the joined flow fails the checker: the request is then answered
-        whole, as before.
+        so it reads what they made by their own names; the answers are joined in order (ooa_format.merge_flows) and
+        checked as one flow. They are NOT relinked (link_part_variables): a job saw every earlier variable, so an input
+        it declares itself is a new one the user gives (a recipient, an output file), and relinking it by a shared word
+        or type wired real inputs to unrelated earlier variables (12% of trained processes in the 11 Dec recheck).
+        Jobs never escalate: a split that fails is answered whole, and that answer may escalate once, with the
+        platform's own prompt. None when a job gets no verified flow or the joined flow fails the checker: the request
+        is then answered whole, as before; the failed split's generations go to log (split_tries), tagged with their
+        job. moded: (chosen mode, why) of the whole request: the result says it (mode, report, agents) as a whole
+        answer does.
         until: time.time() by which all jobs must be done (None: no limit, OOA_STEADY). Each job may start new
         attempts for an even share of what is left and is cut at the latest when only MIN_JOB_SECONDS per later job
         remain; a share under MIN_JOB_SECONDS ends the split (None, and log gets a "split" entry "out of time")."""
         t0 = time.time()
         sub = copy.copy(self)
         sub._in_split = True
+        sub.policy = replace(self.policy, allow_escalation=False)
         have = [dict(v) for v in existing or [] if isinstance(v, dict)]
-        flows, tried, plan = [], [], []
+        flows, tried, plan, agents = [], [], [], []
         for n, job in enumerate(jobs, 1):
             one = sub
             if until is not None:
@@ -1461,31 +1467,45 @@ class Router:
                 share = (until - now) / left
                 if share < MIN_JOB_SECONDS:
                     if log is not None:
+                        log.extend(tried)
                         log.append({"source": "split", "ok": False, "jobs": len(jobs), "job": n, "why": "out of time"})
                     return None
                 one = copy.copy(sub)
                 one._job_deadline, one._job_hard = now + share, until - MIN_JOB_SECONDS * (left - 1)
             r = one.run(job, assistant=False, existing=have, deadline=deadline, mode=mode)
             tried += [dict(t, job=n) if isinstance(t, dict) else t for t in r.get("attempts") or []]
-            if not r.get("verified"):
-                return None
+            agents += [dict(a, job=n) for a in r.get("agents") or [] if isinstance(a, dict)]
             try:
-                flow = json.loads(r["flow"])
+                flow = json.loads(r["flow"]) if r.get("verified") else None
             except Exception:
+                flow = None
+            if not isinstance(flow, dict):
+                if log is not None:
+                    log.extend(tried)
+                    log.append({"source": "split", "ok": False, "jobs": len(jobs), "job": n})
                 return None
             flows.append(flow)
             plan += list(r.get("plan") or [])
             names = {v.get("name") for v in have}
             have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name") not in names]
-        parts, links = F.link_part_variables(flows, existing or ())
-        merged = F.merge_flows(parts, request)
+        merged = F.merge_flows(flows, request)
         flow, info = self.verify(F.compact(merged), existing, None, request)
-        tried.append({"source": "split", "ok": flow is not None, "jobs": len(jobs), "links": len(links)})
+        mark = {"source": "split", "ok": flow is not None, "jobs": len(jobs)}
         if flow is None:
+            if log is not None:
+                log.extend(tried)
+                log.append(dict(mark, why=(info or ["the joined flow failed the checker"])[0][:200]))
             return None
-        res = self.done(request, flow, "local", tried, list(info) + [f"built as {len(jobs)} jobs"], t0, assistant,
-                        existing, plan=plan, parts=True)
+        r = self
+        if moded:                               # the whole request's mode: mode, report and agents, as a whole answer
+            chosen, why = moded
+            r = copy.copy(self)
+            r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, agents
+            r._mode = {"mode": chosen, "asked": mode, "why": f"{why}; answered as {len(jobs)} jobs"}
+        res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(jobs)} jobs"], t0, assistant,
+                     existing, plan=plan, parts=True)
         res["split"] = jobs
+        res["split_tries"] = list(res.get("split_tries") or []) + [mark]    # not a generation: never in "attempts"
         return res
 
     def _run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None):
@@ -1655,7 +1675,7 @@ class Router:
             res["question"] = question
         if reason:
             res["reason"] = reason
-        if self.policy.store_logs:
+        if self.policy.store_logs and not self._in_split:     # a job of a split request is not a user's request
             self.log("requests.jsonl", {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "request": mask(request),
                                         "source": source, "verified": res["verified"], "flow": text,
                                         "question": question, "training_ok": self.policy.allow_training_on_data,

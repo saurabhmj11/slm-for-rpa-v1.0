@@ -937,6 +937,9 @@ _sft_step = args.model_step if args.model_step is not None else _last_step(os.pa
 with open(os.path.join(_sft_root, _sft_tag, f"meta_{_sft_step:06d}.json"), encoding="utf-8") as _f:
     _sft_meta = _json.load(_f)
 SFT_ID = {"tag": _sft_tag, "step": _sft_step, "val_bpb": _sft_meta.get("val_bpb")}
+# OOA: what the start model learned that the pack must keep saying (train_pc.mark_split_task: a 3jobs model can split a
+# request; eval_pc reads ooa_local.split_task when it scores and installs this RL result)
+_OOA_CARRY = {_k: _v for _k, _v in (_sft_meta.get("ooa_local") or {}).items() if _k in ("split_task", "recipe")}
 _rl_root = os.path.join(get_base_dir(), "chatrl_checkpoints")
 _rl_dir = os.path.join(_rl_root, _sft_tag)
 start_step, _resume_meta = 0, None
@@ -1159,7 +1162,7 @@ def ooa_keep_best(step, ev):
         save_checkpoint(BEST_DIR, step, model.state_dict(), None, {
             "step": step, "model_config": model.config.__dict__, "trained_window": WINDOW, "sft": SFT_ID,
             "tokenizer_sha1": _sft_meta.get("tokenizer_sha1"), "user_config": user_config, "eval": ev,
-            "updates": step, "kept_by": "heldout_join"})
+            "updates": step, "kept_by": "heldout_join", "ooa_local": _OOA_CARRY})
         st["best"] = dict(now, saved=True)
         print0(f"Step {step} | best so far: held-out join {score:.3f} (short solved {now['short_solved']}, floor {floor})"
                f" -> {BEST_DIR}")
@@ -1279,6 +1282,7 @@ SAVE_NEW = '''        save_checkpoint(
                 "user_config": user_config,
                 "rl_reward": mean_reward,
                 "eval": _last_eval,
+                "ooa_local": _OOA_CARRY, # OOA: the start model's split_task / recipe (eval_pc.model_splits)
             }
         )
         # keep the newest --keep-checkpoints model files and only the newest optimizer state

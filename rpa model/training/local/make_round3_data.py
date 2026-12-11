@@ -229,9 +229,17 @@ def render_counts(work, name):
                 except ValueError:
                     break
                 for k, v in c.items():
-                    if isinstance(v, int) and k != "max_chars":
+                    if k == "max_chars":
+                        tot[k] = max(tot.get(k, 0), v if isinstance(v, int) else 0)
+                    elif k == "avg_chars":                 # a mean: weighted by the shard's rows, not added up
+                        w = c.get("written", 0) if isinstance(c.get("written"), int) else 0
+                        tot["_chars"] = tot.get("_chars", 0) + (v if isinstance(v, (int, float)) else 0) * w
+                    elif isinstance(v, int):
                         tot[k] = tot.get(k, 0) + v
                 break
+    chars = tot.pop("_chars", None)
+    if chars is not None:
+        tot["avg_chars"] = round(chars / tot["written"]) if tot.get("written") else 0
     return tot
 
 
@@ -272,8 +280,14 @@ def refresh(rpa, sft, work, ctx, common, base_ex, empty_ix, workers, most=REFRES
         key = name
         d = base / name.replace(".jsonl", "")
         if stamps.get(key, {}).get("sig") == sig and stamps[key].get("done"):
-            out[name] = stamps[key].get("rows", 0)
-            continue
+            if stamps[key].get("out") == file_hash(sft / name):
+                out[name] = stamps[key].get("rows", 0)
+                continue
+            # the file was put back by an earlier kit's data step (its own old ctx-v1 shards): written again from the
+            # rows rendered here, no new render needed
+            MB.log(f"   {name}: changed since it was rendered in {ctx} (an earlier kit put its old rows back): "
+                   "writing it again")
+            stamps[key]["done"] = False
         if stamps.get(key, {}).get("sig") != sig:
             shutil.rmtree(d, ignore_errors=True)
             stamps[key] = {"sig": sig, "done": False}
@@ -316,7 +330,7 @@ def refresh(rpa, sft, work, ctx, common, base_ex, empty_ix, workers, most=REFRES
         with open(tmp, "w", encoding="utf-8") as fo:
             fo.writelines(lines)
         tmp.replace(sft / name)
-        stamps[name].update(done=True, rows=len(lines))
+        stamps[name].update(done=True, rows=len(lines), out=file_hash(sft / name))
         st_f.write_text(json.dumps(stamps, indent=1), encoding="utf-8")
         out[name] = len(lines)
         MB.log(f"   {name}: {len(lines):,} rows in {ctx} (the old file: {BACKUP}/{name})")

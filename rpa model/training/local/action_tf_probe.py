@@ -425,8 +425,17 @@ def main(argv=None, probe=None):
     a = ap.parse_args(argv)
     rpa = Path(a.rpa).resolve()
     data = Path(a.data) if a.data else rpa / "train_data" / "sft_render"
-    files = {"trained": [Path(p) for p in a.trained] or [data / "compose_train.jsonl"],
-             "heldout": [Path(p) for p in a.heldout] or [data / "val_compose.jsonl"]}
+    def trained_as(name):
+        """The rows as the checkpoint was trained on them: make_round3_data.py's refresh renders the earlier rounds'
+        files again in the base render's layout and keeps the originals in sft_render/ctxv1_backup/."""
+        old = data / "ctxv1_backup" / name
+        if old.exists():
+            print(f"note: {name} was rendered again by the round-3 data step; reading the original it was trained on "
+                  f"({old})", flush=True)
+            return old
+        return data / name
+    files = {"trained": [Path(p) for p in a.trained] or [trained_as("compose_train.jsonl")],
+             "heldout": [Path(p) for p in a.heldout] or [trained_as("val_compose.jsonl")]}
     sets = {}
     for name, fs in files.items():
         missing = [str(f) for f in fs if not f.exists()]
