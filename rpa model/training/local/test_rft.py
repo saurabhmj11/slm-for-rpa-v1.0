@@ -75,3 +75,36 @@ def test_a_line_cut_by_a_crash_is_skipped_and_the_next_row_starts_clean(tmp_path
     assert [r["i"] for r in M.read_rows(f)] == [0] and not M._ends_with_newline(f)
     f.write_text('{"i": 0}\n', encoding="utf-8")
     assert M._ends_with_newline(f) and M.read_rows(tmp_path / "missing.jsonl") == []
+
+
+def test_keep_best_prefers_no_duplicate_segments():
+    """Round 3 reward: of two answers that both have every needed action (neither exact), the one that writes a job a
+    second time loses to the one with a single extra step (rl_setup duplicate-segment penalty)."""
+    import os
+    import pytest
+    schema = os.environ.get("OOA_SCHEMA")
+    if not schema or not os.path.exists(schema):
+        pytest.skip("set OOA_SCHEMA (the platform's flow.v1.json)")
+    import rl_setup as RL
+    import ooa_format as F
+    import ooa_reward as R
+    import gen_flows as G
+    cat = RL.configure(str(HERE.parent.parent / "data/catalog/catalog.jsonl"), schema)
+    platform = str(Path(schema).parents[2])
+    req, flow = next((q, f) for q, f, _ in G.generate(list(cat.values()), platform, 120, 5)
+                     if len(RL.counted_actions(R.actions_of(f))) >= 3 and len(set(R.actions_of(f))) == len(R.actions_of(f))
+                     and all(not s["action"].startswith("core/") for s in f["steps"]))
+    gold, _ = RL.gold_of({"kind": "flow", "request": req, "flow": flow}, cat)
+    import repair
+    flow = json.loads(json.dumps(flow))
+    repair.session_fix(flow, cat)                    # as gold_of: the gold is the session-fixed flow
+    dup = json.loads(json.dumps(flow))
+    dup["steps"] = dup["steps"] + [dict(s, id=f"d{i}") for i, s in enumerate(json.loads(json.dumps(flow["steps"])))]
+    extra = json.loads(json.dumps(flow))
+    extra["steps"] = extra["steps"] + [dict(flow["steps"][0], id="x1")]
+    scored = [(RL.reward(gold, F.render_flow_answer(f, cat, F.ANSWER_COMPACT), True, gold["tokens"]), name)
+              for f, name in ((dup, "dup"), (extra, "extra"))]
+    assert all(sc["recall"] == 1.0 and not sc["solved"] for sc, _ in scored), [sc for sc, _ in scored]
+    assert scored[0][0]["duplicates"] >= 3 and scored[1][0]["duplicates"] == 0
+    best, n = M.keep_best(scored, 2)
+    assert best is not None and best[1] == "extra", scored

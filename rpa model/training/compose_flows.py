@@ -22,6 +22,12 @@ Last-part emphasis (round 2e, --long-last SHARE): with probability SHARE the par
 to the end of the process (2 or 3 parts; the others keep their order), because 2d's model missed more actions in the
 second half of long requests. Such runs also write "parts" (real actions per part, in order) on each record; with
 SHARE 0 (the default) the output is exactly what it was before, byte for byte.
+
+Gold parts (round 3): every composed record also carries "gold": {"parts": [[real actions of part 1], [part 2], ...]}
+(gold_parts(): each part's actions in the order it was joined, core/* left out, so the lists add up to the record's
+eval "must"). RL's join term (rl_setup.reward: the lowest recall over the parts) reads it. It is the last key of the
+record and adds no random draw: with it removed the output is byte for byte what it was before. Eval rows (--split
+test, --as-eval) stay as they were unless --eval-gold is given.
 """
 import argparse, copy, hashlib, json, os, random, re, sys
 from collections import Counter, defaultdict
@@ -177,6 +183,11 @@ def _strict(cat):
     return _STRICT[id(cat)]
 
 
+def gold_parts(recs):
+    """The real actions of each part, in the order the parts were joined (core/* left out, as eval rows' "must")."""
+    return [[a for a in must_of(r["flow"]) if not a.startswith("core/")] for r in recs]
+
+
 def part_len(rec):
     """A part's size for last-part emphasis: its real actions (log / set / comment / delay not counted)."""
     return len(must_of(rec["flow"]))
@@ -300,7 +311,8 @@ def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=No
     """split: "train" (pairs held out for neither), "val" or "test" (every pair of the process in that tier).
     targets / graph: round 2e's guided draw (Guide); three_share: share of three-part processes (train only).
     long_last: share of processes whose longest part is moved last (0: no extra random draw, the output as before);
-    when above 0 every record carries "parts" (real actions per part, in order)."""
+    when above 0 every record carries "parts" (real actions per part, in order). Every record carries
+    "gold": {"parts": [...]} (gold_parts) as its last key."""
     rng = random.Random(seed)
     by_fam = defaultdict(list)
     for r in records:
@@ -323,6 +335,8 @@ def run(records, n, seed, split, per_seq, cat, log=print, targets=None, graph=No
         rec = compose(parts, rng, cat)
         if rec is not None and long_last > 0:
             rec["parts"] = [part_len(r) for r in parts]
+        if rec is not None:                  # no random draw: the rest of the output is unchanged
+            rec["gold"] = {"parts": gold_parts(parts)}
         if rec is None or rec["request"] in seen_req:
             continue
         shape = tuple(must_of(rec["flow"]))
@@ -356,6 +370,8 @@ def main(argv=None):
                     help="round 2e: share of processes whose part with the most actions is placed last (0: as before)")
     ap.add_argument("--as-eval", action="store_true",
                     help="write eval rows (prompt, must, source) whatever the split: round 2e's probe set")
+    ap.add_argument("--eval-gold", action="store_true",
+                    help="eval rows (--split test / --as-eval) also carry the record's gold parts (off: as before)")
     ap.add_argument("--skip-requests", default=None,
                     help="a JSONL of records whose requests must not be made again (a probe set made from training "
                          "pairs stays out of the data trained on)")
@@ -381,6 +397,8 @@ def main(argv=None):
             row = ({"prompt": r["request"], "must": [x for x in must_of(r["flow"]) if not x.startswith("core/")],
                     "area": "composed", "source": r["source"]}
                    if a.split == "test" or a.as_eval else r)
+            if row is not r and a.eval_gold and r.get("gold"):
+                row["gold"] = r["gold"]
             fo.write(json.dumps(row, ensure_ascii=False) + "\n")
     os.replace(tmp, a.out)
     return 0

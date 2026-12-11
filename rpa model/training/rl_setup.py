@@ -14,6 +14,12 @@ notebook's MODE "rl" (training/local/rl_pc.py); tested on a CPU by test_rl_setup
    eval/beginner_score.too_close(prompt, request)[0]). Each request's user turn is built by the caller's prompt
    function: the serving Router.prompt (ooa_format.context_actions + build_user with the example index of sft_render),
    so the model learns on exactly the prompts it gets in use.
+   Round 3 (prepare(mix="tiers"), notes/ROUND_3_PLAN.md step 2): rows carry a tier in their gold (pick_tiers:
+   depth-2 joins 45%, depth-3 joins / whole long processes 25%, short anchors 30%; REWORD_SHARE of each tier
+   reworded by reword.py), about PLAIN_JOIN_SHARE of the joins have no sequence word, composed processes
+   (composed_records: compose_flows records with gold parts) join the pool, and a held-out family pair
+   (compose_flows.tier "test" / "val") is never joined. The leak check is the same. heldout_rows turns
+   eval/composed_heldout.jsonl into the evaluation rows the patched chat_rl keeps its best checkpoint on.
 2. The reward (reward): the answer is read like serving reads it (ooa_format.parse_answer(expand=True): a compact
    flow is expanded into the full flow) and the expanded flow is scored by the platform checker (ooa_reward.score).
    See REWARD_DOC.
@@ -23,6 +29,9 @@ notebook's MODE "rl" (training/local/rl_pc.py); tested on a CPU by test_rl_setup
    carry no signal; requests every answer solves are not sampled again), fp16 loss scaling (T4), our evaluation
    (mean reward / valid / solved on the held-out RL rows), resumable checkpoints (model + optimizer every
    --save-every steps; a new SFT model starts a new RL run and the old one is kept aside).
+   Round 3: --tier2-from (depth-3 rows from that step), per-tier evaluation (join, solved, actions written vs needed,
+   second-half miss share), keep-best by held-out join with a short-set floor (--best-floor; chatrl_best/<tag>,
+   rl_best.json; never by bpb) and the reward-hacking watch (--watch-every) in rl_log.jsonl.
 """
 import json
 import os
@@ -37,27 +46,46 @@ if HERE not in sys.path:
 import ooa_format as F   # noqa: E402
 import ooa_reward as R   # noqa: E402
 
-REWARD_DOC = """Reward (0..1) for one sampled answer, from the platform checker on the EXPANDED flow:
+REWARD_DOC = """Reward (0..1) for one sampled answer, from the platform checker on the EXPANDED flow (round 3 weights):
   flow prompt (the gold answer is a flow), answer is a flow:
     0.25 valid      the checker's rule parts (JSON, schema, actions exist, inputs / outputs, variables), weighted as
                     in ooa_reward.W without its sequence part, scaled to 0..1
-    0.25 recall     gold actions present in order: longest common subsequence with the gold sequence / gold length
+    0.15 recall     gold actions present in order: longest common subsequence with the gold sequence / gold length
+    0.15 join       the LOWEST recall over the request's parts (gold "parts": the real actions of each joined job; a
+                    request with one part: the recall of its real actions), so one job written well and the other
+                    dropped earns little
     0.10 precision  the same subsequence / the answer's length (no padding with extra steps)
-    0.10 plan       the plan names the gold actions in order (same measure on the plan's action ids)
-    0.10 coverage   the plan is there and every catalog action it names is in the flow (ooa_format.plan_coverage)
-    0.10 ended      the model ended the answer itself (not cut at the token cap)
+    0.05 loops      loop-count precision, capped at 1: 1 when the answer has no more core/loop steps than the gold,
+                    else (gold loops + 1) / (answer loops + 1)
+    0.05 plan       the plan names the gold actions in order (same measure on the plan's action ids)
+    0.10 coverage   the plan is there and every catalog action it names is in the flow (ooa_format.plan_coverage;
+                    serving parses the Plan and its "(id)" lines)
+    0.05 ended      the model ended the answer itself (not cut at the token cap)
     0.10 solved     valid and the exact gold action sequence
+    - up to 0.15 for duplicate segments: answer actions inside a run of 3+ actions written again later that the gold
+                 does not repeat as often (log / set / comment / delay not counted); full at half the gold's length
     - up to 0.20 for repetition (the same plan line / step written again and again)
     - up to 0.10 for length past 2 x the gold answer + 128 tokens
   flow prompt, answer is a question or a chat reply: 0 (questions earn only on clarify prompts)
   clarify prompt (the gold answer is a question): a question 0.8 (+0.2 when it ended on its own, -0.3 when it is over
     300 characters); a flow or a reply 0 (a flow built on a guess is the failure the beginner set measures)
-Clipped to 0..1. solved / valid are reported for evaluation."""
+Clipped to 0..1. solved / valid / join are reported for evaluation, with the reward-hacking watch: real actions
+written (actions) vs needed (gold_actions), and the gold actions missed in the first / second half of the gold
+(miss_first / miss_second). Before round 3: valid 0.25, recall 0.25, precision 0.10, plan 0.10, coverage 0.10,
+ended 0.10, solved 0.10, no join / loops / duplicate terms (W_FLOW_V1)."""
 
-W_FLOW = {"valid": 0.25, "recall": 0.25, "precision": 0.10, "plan": 0.10, "coverage": 0.10, "ended": 0.10,
-          "solved": 0.10}
+W_FLOW = {"valid": 0.25, "recall": 0.15, "join": 0.15, "precision": 0.10, "loops": 0.05, "plan": 0.05,
+          "coverage": 0.10, "ended": 0.05, "solved": 0.10}
+W_FLOW_V1 = {"valid": 0.25, "recall": 0.25, "precision": 0.10, "plan": 0.10, "coverage": 0.10, "ended": 0.10,
+             "solved": 0.10}
 REPEAT_PENALTY = 0.20
 LENGTH_PENALTY = 0.10
+DUP_PENALTY = 0.15             # duplicate segments: up to this much off
+DUP_MIN_RUN = 3                # a repeated run of at least this many actions
+DUP_FULL_SHARE = 0.5           # duplicated actions = this share of the gold's real actions: the full penalty
+DUP_MAX_ACTIONS = 160          # longer answers are measured on their first 160 actions (cost)
+LOOP_ACTION = "core/loop"
+NOT_COUNTED = ("core/log", "core/set", "core/comment", "core/delay")      # compose_flows.SKIP
 QUESTION_MAX_CHARS = 300
 _RULE_PARTS = [k for k in R.W if k != "match"]
 
@@ -90,6 +118,93 @@ def lcs(a, b):
             cur.append(prev[j] + 1 if x == y else max(prev[j + 1], cur[j]))
         prev = cur
     return prev[-1]
+
+
+def lcs_matched(a, b):
+    """Indices of b inside one longest common subsequence of a and b (which gold actions were written in order)."""
+    if not a or not b:
+        return set()
+    n, m = len(a), len(b)
+    t = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            t[i][j] = t[i + 1][j + 1] + 1 if a[i] == b[j] else max(t[i + 1][j], t[i][j + 1])
+    i = j = 0
+    out = set()
+    while i < n and j < m:
+        if a[i] == b[j]:
+            out.add(j)
+            i, j = i + 1, j + 1
+        elif t[i + 1][j] >= t[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
+def real_actions(acts):
+    """Actions a request needs, as eval rows' "must" and gold parts list them: core/* left out."""
+    return [a for a in acts if isinstance(a, str) and not a.startswith("core/")]
+
+
+def counted_actions(acts):
+    """Actions the duplicate check looks at: everything but log / set / comment / delay."""
+    return [a for a in acts if isinstance(a, str) and a not in NOT_COUNTED]
+
+
+def _count_runs(seq, seg):
+    """Non-overlapping occurrences of seg in seq."""
+    n, k, i, c = len(seq), len(seg), 0, 0
+    while i + k <= n:
+        if tuple(seq[i:i + k]) == seg:
+            c += 1
+            i += k
+        else:
+            i += 1
+    return c
+
+
+def duplicate_actions(acts, gold_acts, min_run=DUP_MIN_RUN, cap=DUP_MAX_ACTIONS):
+    """How many answer actions sit in a repeated segment: at each position the longest run of min_run+ actions that
+    was already written before it (not overlapping); counted when the answer has that run more often than the gold
+    (a gold that repeats a run itself, e.g. two similar jobs, allows it as often as it does)."""
+    a = list(acts)[:cap]
+    n = len(a)
+    covered = set()
+    for j in range(1, n):
+        best = 0
+        for i in range(j):
+            if a[i] != a[j]:
+                continue
+            k = 0
+            while j + k < n and i + k < j and a[i + k] == a[j + k]:
+                k += 1
+            best = max(best, k)
+        if best >= min_run and not all(x in covered for x in range(j, j + best)):
+            seg = tuple(a[j:j + best])
+            if _count_runs(a, seg) > _count_runs(list(gold_acts), seg):
+                covered.update(range(j, j + best))
+    return len(covered)
+
+
+def join_recall(acts, parts):
+    """The lowest recall over the parts (each part: its real actions in order; empty parts are skipped)."""
+    rec = [lcs(acts, p) / len(p) for p in parts or () if p]
+    return min(rec) if rec else None
+
+
+def loop_precision(acts, gold_acts):
+    """1 when the answer has no more core/loop steps than the gold, else (gold loops + 1) / (answer loops + 1)."""
+    a, g = sum(x == LOOP_ACTION for x in acts), sum(x == LOOP_ACTION for x in gold_acts)
+    return 1.0 if a <= g else (g + 1) / (a + 1)
+
+
+def missed_halves(acts, gold_real):
+    """(gold actions missed in the first half, in the second half) of the gold's real actions, by one alignment."""
+    hit = lcs_matched(real_actions(acts), gold_real)
+    half = len(gold_real) / 2.0
+    first = sum(1 for j in range(len(gold_real)) if j not in hit and j < half)
+    return first, len(gold_real) - len(hit) - first
 
 
 _NUM = re.compile(r"^\s*(?:\d+[.)]\s*)?")
@@ -129,7 +244,8 @@ def _penalties(ans, flow, tokens, gold_tokens):
 
 def reward(gold, text, ended=True, tokens=0):
     """Score one sampled answer. gold: {"kind": "flow"|"question", "actions": [gold action sequence], "request": str,
-    "tokens": tokens of the gold answer}. text: the model's answer (decoded, without the end token); ended: it ended on
+    "tokens": tokens of the gold answer, optional "parts": [[real actions of each joined job]], optional "reward":
+    "v1" for the weights before round 3}. text: the model's answer (decoded, without the end token); ended: it ended on
     its own; tokens: how many tokens it wrote. Returns {"total", "kind" (of the answer), "valid", "solved", parts}."""
     if _CAT is None:
         configure()
@@ -152,20 +268,33 @@ def reward(gold, text, ended=True, tokens=0):
     sc = R.score(ans["flow_text"], gold_acts) if ans.get("flow_text") else {k: 0.0 for k in R.W}
     acts = R.actions_of(flow) if isinstance(flow, dict) else []
     plan_acts = F.plan_actions(ans.get("plan"))
+    gold_real = real_actions(gold_acts)
     p = {"valid": sum(R.W[k] * sc.get(k, 0.0) for k in _RULE_PARTS) / sum(R.W[k] for k in _RULE_PARTS)}
     common = lcs(acts, gold_acts)
     p["recall"] = common / len(gold_acts) if gold_acts else 0.0
     p["precision"] = common / len(acts) if acts else 0.0
+    parts = gold.get("parts") or ([gold_real] if gold_real else [])
+    j = join_recall(acts, parts)
+    p["join"] = p["recall"] if j is None else j
+    p["loops"] = loop_precision(acts, gold_acts)
     p["plan"] = lcs(plan_acts, gold_acts) / len(gold_acts) if gold_acts else 0.0
     p["coverage"] = 1.0 if ans.get("plan") and isinstance(flow, dict) and not F.plan_coverage(
         ans["plan"], flow, _CAT) else 0.0
     p["ended"] = 1.0 if ended else 0.0
     p["solved"] = 1.0 if sc.get("solved") else 0.0
     pen_rep, pen_len, rep = _penalties(ans, flow, tokens, gold.get("tokens"))
-    total = sum(W_FLOW[k] * p[k] for k in W_FLOW) - pen_rep - pen_len
+    v1 = gold.get("reward") == "v1"                 # a pool made before round 3 keeps its old reward
+    dup = duplicate_actions(counted_actions(acts), counted_actions(gold_acts))
+    pen_dup = 0.0 if v1 or not dup else DUP_PENALTY * min(
+        1.0, dup / max(DUP_MIN_RUN, DUP_FULL_SHARE * len(counted_actions(gold_acts))))
+    weights = W_FLOW_V1 if v1 else W_FLOW
+    total = sum(weights[k] * p[k] for k in weights) - pen_rep - pen_len - pen_dup
+    m1, m2 = missed_halves(acts, gold_real)
     out.update({k: round(v, 4) for k, v in p.items()})
     out.update(valid=bool(sc.get("valid")), solved=bool(sc.get("solved")), repetition=round(rep, 3),
-               penalty=round(pen_rep + pen_len, 4), total=round(max(0.0, min(1.0, total)), 4))
+               duplicates=dup, penalty=round(pen_rep + pen_len + pen_dup, 4),
+               actions=len(real_actions(acts)), gold_actions=len(gold_real), miss_first=m1, miss_second=m2,
+               depth=len([x for x in parts if x]) or 1, total=round(max(0.0, min(1.0, total)), 4))
     return out
 
 
@@ -180,6 +309,15 @@ BEGINNER_SHARE = 0.20          # flow records reworded the way beginners write (
 QUESTION_SHARE = 0.13          # clarify prompts (the right answer is a question), of n
 JOIN_WORDS = ["After that, ", "Then ", "Also ", "Once that is done, ", "And after that ", "Next, ", "phir "]
 N_VAL = 40                     # held-out RL rows: the evaluation every --eval-every steps
+# Round 3 pool ("tiers" mix, notes/ROUND_3_PLAN.md step 2): depth-2 joins lead, depth-3 joins and whole long processes
+# come in later (the chat_rl patch's --tier2-from), and short single requests anchor what the model already does right
+# (chat_rl has no KL term: nothing else holds the model near its start). The tier of a row is in its gold ("tier").
+TIER_SHARES = {"depth2": 0.45, "depth3": 0.25, "short": 0.30}
+REWORD_SHARE = 0.15            # of every tier: requests reworded by training/reword.py (Hinglish / casual, same flow)
+PLAIN_JOIN_SHARE = 0.60        # joins written without a sequence word ("Then", "After that", ...): real requests
+                               # rarely use them (request_split finds them in 0 of 24 complex requests)
+PLAIN_JOINS = [". ", ". ", "; ", ", and "]
+HELD_TIERS = ("test", "val")   # compose_flows.tier of family pairs never joined for RL (benchmark / held-out sets)
 SEED = 1123                    # new seeds: the SFT data used gen_targeted 11, gen_long 23, gen_clarify 31, gen_flows 1/2
 
 
@@ -323,6 +461,8 @@ def beginner_records(records, n, seed=SEED):
         for tags, text in vs:
             out.append({"kind": "flow", "request": text, "flow": r["flow"],
                         "source": "beginner:" + "+".join(tags) + ":" + str(r.get("source", ""))})
+            if r.get("gold"):
+                out[-1]["gold"] = r["gold"]
     return out
 
 
@@ -330,11 +470,31 @@ def _lower_first(t):
     return t[:1].lower() + t[1:] if t[:2] != t[:2].upper() else t
 
 
-def joined_records(records, n, seed=SEED):
+def _family(rec):
+    """compose_flows.family of a record (its source after the first ":"), without a reword suffix."""
+    src = str(rec.get("source") or "")
+    if src.endswith(":reword"):
+        src = src[:-len(":reword")]
+    return src.split(":", 1)[1] if ":" in src else src
+
+
+def held_out_pair(families):
+    """True when any two of the families form a held-out pair (compose_flows.tier "test" or "val"): such a join is
+    a benchmark / held-out process and never enters the RL pool."""
+    import compose_flows as C
+    fs = [f for f in families if f]
+    return any(C.tier(x, y) in HELD_TIERS for i, x in enumerate(fs) for y in fs[i + 1:])
+
+
+def joined_records(records, n, seed=SEED, plain_share=0.0):
     """n requests that ask for two jobs in one message: two flow records (not two long processes) joined as
     "<first>. After that, <second>", gold = the first flow's steps, then the second's (ooa_format.merge_flows; a
     variable name both use is renamed in the second, so the two jobs keep their own folders / files). Kept only when
-    the joined flow passes the checker (ooa_reward.problems)."""
+    the joined flow passes the checker (ooa_reward.problems). Round 3: plain_share of them are joined without a
+    sequence word (". ", "; ", ", and "; the second request's own opening dropped, compose_flows.tail_request);
+    every record carries "gold": {"parts": [real actions of each job]}; a held-out family pair is never joined
+    (held_out_pair). plain_share 0 draws exactly what it drew before round 3."""
+    import compose_flows as C
     rng = random.Random(seed + 11)
     flows = [r for r in records if r.get("kind") == "flow" and isinstance(r.get("flow"), dict)
              and str(r.get("source", "")).split(":")[0] in ("targeted", "long", "clarify_counter")]
@@ -352,12 +512,120 @@ def joined_records(records, n, seed=SEED):
                 fb = F.rename_variable(fb, nm, nm + "_2")
         merged = F.merge_flows([fa, fb])
         ra, rb = " ".join(str(a["request"]).split()).rstrip(" .!"), " ".join(str(b["request"]).split())
-        req = ra + ". " + rng.choice(JOIN_WORDS) + _lower_first(rb)
+        if plain_share > 0 and rng.random() < plain_share:
+            glue, tail = rng.choice(PLAIN_JOINS), C.tail_request(rb)
+            req = ra + glue + (tail[:1].upper() + tail[1:] if glue == ". " else tail) + "."
+        else:
+            req = ra + ". " + rng.choice(JOIN_WORDS) + _lower_first(rb)
         merged["description"] = req
         if R.problems(F.compact(merged)):
             continue
+        if held_out_pair([_family(a), _family(b)]):
+            continue
         out.append({"kind": "flow", "request": req, "flow": merged,
-                    "source": "joined:" + str(a.get("source", "")).split(":")[0] + "+" + str(b.get("source", "")).split(":")[0]})
+                    "source": "joined:" + str(a.get("source", "")).split(":")[0] + "+" + str(b.get("source", "")).split(":")[0],
+                    "gold": {"parts": [real_actions(R.actions_of(fa)), real_actions(R.actions_of(fb))]}})
+    return out
+
+
+SEQ_WORDS = None
+
+
+def _seq_join_re():
+    """A join of compose_flows (". Then ", ". After that, ", ". Finally, " ...) inside a composed request."""
+    global SEQ_WORDS
+    if SEQ_WORDS is None:
+        import compose_flows as C
+        words = sorted({g[2:].strip() for g in C.JOIN + C.JOIN3}, key=len, reverse=True)
+        SEQ_WORDS = re.compile(r"\. (?:" + "|".join(re.escape(w) for w in words) + r")\s+(\S)")
+    return SEQ_WORDS
+
+
+def plain_join(request):
+    """A composed request with its sequence words dropped: ". Then email ..." -> ". Email ..."."""
+    return _seq_join_re().sub(lambda m: ". " + m.group(1).upper(), request)
+
+
+def has_sequence_word(request):
+    """True when the request has a join serving's request_split would cut at (a sentence opening with Then / After
+    that / Next, / Finally / phir ...)."""
+    sd = os.path.join(os.path.dirname(HERE), "serving")
+    if sd not in sys.path:
+        sys.path.insert(0, sd)
+    import request_split as RS
+    return bool(RS._CUT.search(str(request)))
+
+
+def parts_of_record(rec):
+    """The real actions of each part of a joined / composed record: its "gold" parts (compose_flows, joined_records),
+    else compose_flows' "parts" lengths (--long-last runs) cut out of the flow's actions; None when unknown or when the
+    parts do not add up to the flow's real actions."""
+    import compose_flows as C
+    flow = rec.get("flow")
+    if not isinstance(flow, dict):
+        return None
+    whole = real_actions(R.actions_of(flow))
+    parts = (rec.get("gold") or {}).get("parts") if isinstance(rec.get("gold"), dict) else None
+    if not parts and isinstance(rec.get("parts"), list) and all(isinstance(x, int) for x in rec["parts"]):
+        must, parts, i = C.must_of(flow), [], 0
+        if sum(rec["parts"]) != len(must):
+            return None
+        for k in rec["parts"]:
+            parts.append(real_actions(must[i:i + k]))
+            i += k
+    if not parts or not all(isinstance(p, list) for p in parts):
+        return None
+    flat = [a for p in parts for a in p]
+    return [list(p) for p in parts] if flat == whole or lcs(flat, whole) == len(flat) else None
+
+
+def composed_records(paths, n=None, plain_share=PLAIN_JOIN_SHARE, seed=SEED, log=print):
+    """Composed processes (compose_flows train-split records, e.g. train_data/round2e2/compose2e2_train records or
+    Step 4's wired ones) for the RL pool: depth 2 or 3 from the source's families, gold parts from parts_of_record,
+    plain_share of them without their sequence words (plain_join). Held-out family pairs (held_out_pair) are dropped
+    here; the LeakCheck of build_pool drops requests in or close to the benchmark / held-out sets."""
+    rng = random.Random(seed + 17)
+    out, held, no_parts = [], 0, 0
+    for p in paths or ():
+        if not p or not os.path.exists(p):
+            continue
+        for r in _read_records(p):
+            if r.get("kind", "flow") != "flow" or not isinstance(r.get("flow"), dict) or not r.get("request"):
+                continue
+            src = str(r.get("source") or "")
+            fams = _family(r).split("+")
+            if held_out_pair(fams):
+                held += 1
+                continue
+            parts = parts_of_record(r)
+            no_parts += parts is None
+            req = r["request"]
+            if plain_share > 0 and rng.random() < plain_share:
+                req = plain_join(req)
+            rec = {"kind": "flow", "request": req, "flow": r["flow"], "source": src or "compose:?"}
+            rec["gold"] = {"parts": parts} if parts else {"depth": len(fams)}
+            out.append(rec)
+    rng.shuffle(out)
+    if n is not None:
+        out = out[:n]
+    log(f"  composed: {len(out)} records ({held} of held-out family pairs dropped, {no_parts} without gold parts)")
+    return out
+
+
+def reworded_records(records, n, catalog_path, schema_path, seed=SEED, log=print):
+    """n records reworded by training/reword.py (Hinglish / casual, the flow unchanged, its own checks and test-leak
+    guard), each keeping its record's gold parts; their source ends in ":reword"."""
+    import reword as RW
+    if n <= 0:
+        return []
+    src = [r for r in records if r.get("kind") == "flow" and isinstance(r.get("flow"), dict)
+           and not str(r.get("source", "")).endswith(":reword")]
+    gold = {id(r["flow"]): r.get("gold") for r in src}
+    out, rep_ = RW.run(src, n, seed + 23, 0.4, RW.Gate(catalog_path, schema_path), log=lambda *a: None)
+    for r in out:
+        if gold.get(id(r["flow"])):
+            r["gold"] = gold[id(r["flow"])]
+    log(f"  reworded: {len(out)} records ({rep_.get('made')})")
     return out
 
 
@@ -369,7 +637,7 @@ def gold_of(record, catalog):
         if not q:
             return None, None
         return {"kind": "question", "actions": [], "request": record["request"], "tokens": F.approx_tokens(q) + 2,
-                "source": record.get("source", "")}, F.QUESTION_HEAD + " " + q
+                "source": record.get("source", ""), "tier": "short"}, F.QUESTION_HEAD + " " + q
     flow = record.get("flow")
     if isinstance(flow, str):
         try:
@@ -388,15 +656,37 @@ def gold_of(record, catalog):
     if not acts:
         return None, None
     answer = F.render_flow_answer(flow, catalog, F.ANSWER_COMPACT)
-    return {"kind": "flow", "actions": acts, "request": record["request"], "tokens": F.approx_tokens(answer),
-            "source": record.get("source", "")}, answer
+    gold = {"kind": "flow", "actions": acts, "request": record["request"], "tokens": F.approx_tokens(answer),
+            "source": record.get("source", "")}
+    parts = parts_of_record(dict(record, flow=flow))     # after session_fix: the parts must still be in the flow
+    if parts and len(parts) > 1:
+        gold["parts"] = parts
+    gold["depth"] = len(parts) if parts else int((record.get("gold") or {}).get("depth") or 1)
+    gold["tier"] = tier_of(gold)
+    return gold, answer
+
+
+def tier_of(gold):
+    """The round 3 pool tier of a gold: "depth2" (two jobs joined), "depth3" (three or more, or one whole long
+    process), "short" (one job, or a question)."""
+    if gold.get("kind") == "question":
+        return "short"
+    depth = int(gold.get("depth") or len(gold.get("parts") or ()) or 1)
+    src = str(gold.get("source", ""))
+    if src.startswith("beginner:"):
+        src = src.split(":", 2)[-1]
+    if depth >= 3 or (depth == 1 and src.startswith("long")):
+        return "depth3"
+    return "depth2" if depth == 2 else "short"
 
 
 def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_WINDOW, min_new=256, seed=SEED,
-               log=print):
+               log=print, mix="legacy", reward_version=None):
     """(train rows, val rows, report). records: neutral records; prompt_fn(request) -> the user turn (the serving
     Router.prompt); leak: LeakCheck. A row is kept when its prompt plus its gold answer (+30%, + min_new spare) fits
-    the window by ooa_format.approx_tokens. Row: {"messages": [user, assistant (gold answer)], "gold": {...}}."""
+    the window by ooa_format.approx_tokens. Row: {"messages": [user, assistant (gold answer)], "gold": {...}}.
+    mix "legacy": the shares before round 3 (pick_shares); "tiers": round 3 (pick_tiers: TIER_SHARES with
+    REWORD_SHARE reworded in each tier). reward_version "v1": the rows are scored with the reward before round 3."""
     rng = random.Random(seed)
     seen, rows = set(), []
     stats = {"records": len(records), "no_gold": 0, "leak": 0, "duplicate": 0, "too_long": 0}
@@ -423,9 +713,11 @@ def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_
         if need > window:
             stats["too_long"] += 1
             continue
+        if reward_version:
+            gold["reward"] = reward_version
         rows.append({"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}],
                      "gold": gold})
-    keep = pick_shares(rows, n + n_val)
+    keep = pick_tiers(rows, n + n_val) if mix == "tiers" else pick_shares(rows, n + n_val)
     rng.shuffle(keep)
     val, train = keep[:n_val], keep[n_val:]
     stats.update(train=len(train), val=len(val), questions=sum(x["gold"]["kind"] == "question" for x in keep),
@@ -435,7 +727,57 @@ def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_
         g = source_group(x["gold"])
         by[g] = by.get(g, 0) + 1
     stats["sources"] = by
+    if mix == "tiers":
+        tiers, rw = {}, 0
+        joins = [x for x in keep if x["gold"].get("tier") in ("depth2", "depth3") and x["gold"].get("depth", 1) > 1]
+        for x in keep:
+            tiers[x["gold"].get("tier")] = tiers.get(x["gold"].get("tier"), 0) + 1
+            rw += is_reworded(x["gold"])
+        stats.update(mix="tiers", tiers=tiers, reworded=rw,
+                     joins_without_sequence_words=sum(not has_sequence_word(x["gold"]["request"]) for x in joins),
+                     joins=len(joins))
     return train, val, stats
+
+
+def is_reworded(gold):
+    """A request reworded from another (reword.py's ":reword", or a beginner version)."""
+    src = str(gold.get("source", ""))
+    return src.endswith(":reword") or src.startswith("beginner:")
+
+
+def _pick(groups, weights, total):
+    """Up to total rows from groups ({key: rows}) in proportion to weights ({key: w}); a group with too few rows leaves
+    its places to the others, in proportion to theirs."""
+    taken = {g: 0 for g in groups}
+    left = total
+    while left > 0:
+        open_ = [g for g in groups if taken[g] < len(groups[g])]
+        if not open_:
+            break
+        w = {g: weights.get(g, 0.01) for g in open_}
+        ws = sum(w.values())
+        got = 0
+        for g in open_:
+            q = min(len(groups[g]) - taken[g], max(1, int(left * w[g] / ws)))
+            q = min(q, left - got)
+            taken[g] += q
+            got += q
+            if got >= left:
+                break
+        left -= got
+    return [x for g in groups for x in groups[g][:taken[g]]]
+
+
+def pick_tiers(rows, total, shares=None, reword_share=REWORD_SHARE):
+    """Up to total rows in the round 3 tiers (TIER_SHARES by gold "tier"), reword_share of each tier reworded."""
+    shares = shares or TIER_SHARES
+    groups, weights = {}, {}
+    for x in rows:
+        t = x["gold"].get("tier") or tier_of(x["gold"])
+        k = (t, is_reworded(x["gold"]))
+        groups.setdefault(k, []).append(x)
+        weights[k] = shares.get(t, 0.0) * (reword_share if k[1] else 1.0 - reword_share) or 0.001
+    return _pick(groups, weights, total)
 
 
 def source_group(gold):
@@ -457,24 +799,52 @@ def pick_shares(rows, total):
     groups = {}
     for x in rows:
         groups.setdefault(source_group(x["gold"]), []).append(x)
-    taken = {g: 0 for g in groups}
-    left = total
-    while left > 0:
-        open_ = [g for g in groups if taken[g] < len(groups[g])]
-        if not open_:
-            break
-        w = {g: shares.get(g, 0.01) for g in open_}
-        ws = sum(w.values())
-        got = 0
-        for g in open_:
-            q = min(len(groups[g]) - taken[g], max(1, int(left * w[g] / ws)))
-            q = min(q, left - got)
-            taken[g] += q
-            got += q
-            if got >= left:
-                break
-        left -= got
-    return [x for g in groups for x in groups[g][:taken[g]]]
+    return _pick(groups, {g: shares.get(g, 0.01) for g in groups}, total)
+
+
+HELDOUT_SHORT_AREAS = ("short_heldout",)
+
+
+def heldout_rows(rows, prompt_fn, catalog, window=F.LONG_WINDOW, min_new=256, log=print):
+    """(val rows, report) for RL's keep-best from held-out eval rows (eval/composed_heldout.jsonl, written by
+    training/local/make_heldout.py: prompt, must, area, depth, gold {flow, parts}). A row with a gold flow gets
+    gold_of's gold (its parts kept); a row with only "must" is scored on those actions. Tier: "short" for the short
+    set (area short_heldout, or depth 1), else depth2 / depth3 by its parts. Rows that do not fit the window are left
+    out. Rows keep their file order."""
+    out, stats = [], {"rows": len(rows), "no_gold": 0, "too_long": 0}
+    for r in rows:
+        req = " ".join(str(r.get("prompt") or r.get("request") or "").split())
+        g0 = r.get("gold") if isinstance(r.get("gold"), dict) else {}
+        flow = g0.get("flow") if isinstance(g0.get("flow"), dict) else r.get("flow")
+        parts = [list(p) for p in g0.get("parts") or () if isinstance(p, list)] or None
+        depth = int(r.get("depth") or (len(parts) if parts else 1))
+        answer = ""
+        gold = None
+        if req and isinstance(flow, dict):
+            gold, answer = gold_of({"kind": "flow", "request": req, "flow": flow, "source": r.get("source", ""),
+                                    "gold": {"parts": parts} if parts else {"depth": depth}}, catalog)
+        elif req and r.get("must"):
+            must = [a for a in r["must"] if isinstance(a, str)]
+            gold = {"kind": "flow", "actions": must, "request": req, "tokens": 24 * len(must) + 40,
+                    "source": r.get("source", ""), "depth": depth}
+            if parts and len(parts) > 1 and [a for p in parts for a in p] == real_actions(must):
+                gold["parts"] = parts
+        if gold is None:
+            stats["no_gold"] += 1
+            continue
+        gold["tier"] = "short" if r.get("area") in HELDOUT_SHORT_AREAS or depth <= 1 else \
+            ("depth2" if depth == 2 else "depth3")
+        user = prompt_fn(req)
+        if F.approx_tokens(user) + 8 + max(min_new, int(gold["tokens"] * 1.3) + 32) > window:
+            stats["too_long"] += 1
+            continue
+        out.append({"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}],
+                    "gold": gold})
+    tiers = {}
+    for x in out:
+        tiers[x["gold"]["tier"]] = tiers.get(x["gold"]["tier"], 0) + 1
+    stats.update(kept=len(out), tiers=tiers)
+    return out, stats
 
 
 def write_rows(path, rows):
@@ -496,23 +866,37 @@ def router_prompter(catalog_path, platform, examples_path, serving_dir=None):
 
 
 def prepare(out_dir, catalog_path, schema_path, platform, examples_path, n, train_files=(), eval_files=(),
-            seed=SEED, n_val=None, window=F.LONG_WINDOW, python=None, eval_dir=None, log=print):
-    """Everything cell 9 needs before training: fresh records -> beginner rewordings -> leak filter -> prompts ->
-    out_dir/rl_train.jsonl + rl_val.jsonl + rl_pool_report.json. Returns the report."""
+            seed=SEED, n_val=None, window=F.LONG_WINDOW, python=None, eval_dir=None, log=print, mix="legacy",
+            composed_files=(), reward_version=None):
+    """Everything cell 9 needs before training: fresh records -> joins / rewordings -> leak filter -> prompts ->
+    out_dir/rl_train.jsonl + rl_val.jsonl + rl_pool_report.json. Returns the report.
+    mix "legacy": joined requests with sequence words and beginner rewordings in the shares before round 3.
+    mix "tiers" (round 3): joined requests (PLAIN_JOIN_SHARE without sequence words), composed processes from
+    composed_files (compose_flows train-split records; held-out family pairs dropped), reword.py rewordings, picked in
+    TIER_SHARES (pick_tiers)."""
     cat = configure(catalog_path, schema_path)
     n_val = min(N_VAL, max(4, n // 10)) if n_val is None else n_val
     work = os.path.join(out_dir, "rl_records")
     log(f"generating fresh records (seed {seed}) ...")
     recs = generate_records(catalog_path, schema_path, work, n + n_val, seed, platform, python, log)
-    recs += joined_records(recs, int(round((n + n_val) * POOL_SHARES["joined"] * 1.5)), seed)
-    recs += beginner_records(recs, int(round((n + n_val) * BEGINNER_SHARE * 1.5)), seed)
+    total = n + n_val
+    if mix == "tiers":
+        recs += joined_records(recs, int(round(total * TIER_SHARES["depth2"] * 1.5)), seed,
+                               plain_share=PLAIN_JOIN_SHARE)
+        recs += composed_records(composed_files, int(round(total * (TIER_SHARES["depth2"] + TIER_SHARES["depth3"])
+                                                                * 1.5)), seed=seed, log=log)
+        recs += reworded_records(recs, int(round(total * REWORD_SHARE * 1.5)), catalog_path, schema_path, seed, log)
+    else:
+        recs += joined_records(recs, int(round(total * POOL_SHARES["joined"] * 1.5)), seed)
+        recs += beginner_records(recs, int(round(total * BEGINNER_SHARE * 1.5)), seed)
     leak = LeakCheck(training_requests([examples_path] + list(train_files)), eval_prompts(eval_dir, eval_files))
     log(f"leak check: {len(leak.train)} training requests, {len(leak.prompts)} test prompts")
     prompt_fn = router_prompter(catalog_path, platform, examples_path)
-    train, val, rep = build_pool(recs, prompt_fn, cat, leak, n, n_val, window, seed=seed, log=log)
+    train, val, rep = build_pool(recs, prompt_fn, cat, leak, n, n_val, window, seed=seed, log=log, mix=mix,
+                                 reward_version=reward_version)
     write_rows(os.path.join(out_dir, "rl_train.jsonl"), train)
     write_rows(os.path.join(out_dir, "rl_val.jsonl"), val)
-    rep.update(seed=seed, examples=examples_path, window=window)
+    rep.update(seed=seed, examples=examples_path, window=window, composed_files=[str(x) for x in composed_files or ()])
     with open(os.path.join(out_dir, "rl_pool_report.json"), "w", encoding="utf-8") as f:
         json.dump(rep, f, indent=1)
     return rep
@@ -535,6 +919,12 @@ parser.add_argument("--skip-same", type=int, default=1, help="1: a request whose
                     "nothing (advantage 0): sample the next one instead (requests all answers solve are not tried again)")
 parser.add_argument("--max-skips", type=int, default=0, help="skips in a row before such a group is used anyway "
                     "(0: 3 x --examples-per-step), so a step's time stays bounded")
+parser.add_argument("--tier2-from", type=int, default=0, help="round 3: depth-3 / long-process requests (gold tier "
+                    "'depth3') are sampled only from this step on (0: from the start)")
+parser.add_argument("--best-floor", type=int, default=2, help="round 3 keep-best: the held-out short set may lose at "
+                    "most this many solved requests against the start model (-1: no keep-best)")
+parser.add_argument("--watch-every", type=int, default=0, help="round 3: log actions per answer and the second-half "
+                    "miss share of the sampled answers every N steps (0: --eval-every)")
 '''
 LOAD_OLD = ('model, tokenizer, meta = load_model("sft", device, phase="eval", model_tag=args.model_tag, '
             'step=args.model_step)\nengine = Engine(model, tokenizer) # for sampling rollouts\n')
@@ -559,6 +949,8 @@ if args.resume and _glob.glob(os.path.join(_rl_dir, "model_*.pt")):
     elif master_process:      # an RL run of another SFT model: keep it aside, start a new run
         _keep = _rl_root + "_before_" + _time.strftime("%Y%m%d_%H%M%S")
         _shutil.move(_rl_root, _keep)
+        if os.path.isdir(os.path.join(get_base_dir(), "chatrl_best")):       # its best checkpoint goes with it
+            _shutil.move(os.path.join(get_base_dir(), "chatrl_best"), _keep + "_best")
         print0(f"RL checkpoints of another SFT model moved to {_keep}")
 if _resume_meta is not None:
     model, tokenizer, meta = load_model("rl", device, phase="eval", model_tag=_sft_tag, step=start_step - 1)
@@ -589,8 +981,15 @@ num_steps = args.num_steps if args.num_steps > 0 else (len(train_task) // args.e
 BATCH_START = "@torch.no_grad()\ndef get_batch():\n"
 BATCH_END = "# -----------------------------------------------------------------------------\n# Simple evaluation loop"
 BATCH_NEW = '''RL_STATS = {"answers": 0, "ended": 0, "valid": 0, "solved": 0, "skipped_long": 0, "tokens": 0, "groups": 0,
-            "no_signal": 0}
+            "no_signal": 0, "actions": 0, "gold_actions": 0, "miss_first": 0, "miss_second": 0, "join": 0.0,
+            "flows": 0, "tier2_held": 0}
+WATCH = {k: 0 for k in ("answers", "flows", "actions", "gold_actions", "miss_first", "miss_second", "join", "solved",
+                        "steps", "seconds")}
 MASTERED = set()                  # requests every answer solved: not sampled again in this run
+EVAL_TIERS = ("all", "depth2", "depth3", "short", "other")
+EVAL_FIELDS = ("n", "reward", "valid", "solved", "ended", "join", "actions", "gold_actions", "miss_first", "miss_second")
+BEST_DIR = os.path.join(get_base_dir(), "chatrl_best", _sft_tag)       # round 3: the best checkpoint by held-out join
+BEST_STATE = os.path.join(_rl_dir, "rl_best.json")
 
 
 def ooa_prompt_tokens(conversation):
@@ -621,6 +1020,10 @@ def get_batch(start=0):
                 MASTERED.clear()
             continue
         conversation = train_task[example_idx]
+        if args.tier2_from > 0 and step < args.tier2_from and (conversation.get("gold") or {}).get("tier") == "depth3":
+            RL_STATS["tier2_held"] += 1           # round 3: tier 2 (depth 3 / long processes) is switched on later
+            if RL_STATS["tier2_held"] <= 10 * len(rank_indices):
+                continue
         tokens = ooa_prompt_tokens(conversation)
         prefix_length = len(tokens)
         max_new = min(args.max_new_tokens, WINDOW - prefix_length)
@@ -657,6 +1060,10 @@ def get_batch(start=0):
             RL_STATS["valid"] += int(info.get("valid", False))
             RL_STATS["solved"] += int(info.get("solved", False))
             RL_STATS["tokens"] += len(generated_tokens)
+            if "actions" in info:                 # a flow answer: the reward-hacking watch
+                RL_STATS["flows"] += 1
+                for _k in ("actions", "gold_actions", "miss_first", "miss_second", "join"):
+                    RL_STATS[_k] += info.get(_k, 0)
         RL_STATS["groups"] += 1
         if args.skip_same and len(rewards) > 1 and max(rewards) - min(rewards) < 1e-6 and skips < max_skips:
             RL_STATS["no_signal"] += 1           # every answer scored the same: advantage 0, nothing to learn
@@ -680,10 +1087,12 @@ def get_batch(start=0):
 
 @torch.no_grad()
 def ooa_eval(max_examples):
-    """Mean reward, valid, solved and ended on the held-out RL rows (one answer each, --eval-temperature)."""
+    """Mean reward, valid, solved and ended on the held-out RL rows (one answer each, --eval-temperature), overall and
+    per gold tier (depth2 / depth3 / short): join (lowest recall over a request's parts), solved count, actions written
+    vs needed and the gold actions missed in the first / second half."""
     model.eval()
     n = min(max_examples, len(val_task))
-    agg = torch.zeros(5, device=device)
+    agg = torch.zeros(len(EVAL_TIERS), len(EVAL_FIELDS), device=device)
     for idx in range(ddp_rank, n, ddp_world_size):
         conversation = val_task[idx]
         tokens = ooa_prompt_tokens(conversation)
@@ -694,13 +1103,73 @@ def ooa_eval(max_examples):
                                         top_k=args.top_k, seed=idx)
         gen = seqs[0][len(tokens):]
         info = val_task.score(conversation, tokenizer.decode(gen), ended=len(gen) < max_new, tokens=len(gen))
-        agg += torch.tensor([1.0, info["total"], float(info.get("valid", False)), float(info.get("solved", False)),
-                             float(len(gen) < max_new)], device=device)
+        tier = (conversation.get("gold") or {}).get("tier")
+        row = torch.tensor([1.0, info["total"], float(info.get("valid", False)), float(info.get("solved", False)),
+                            float(len(gen) < max_new), float(info.get("join", 0.0)), float(info.get("actions", 0)),
+                            float(info.get("gold_actions", 0)), float(info.get("miss_first", 0)),
+                            float(info.get("miss_second", 0))], device=device)
+        agg[0] += row
+        agg[EVAL_TIERS.index(tier) if tier in EVAL_TIERS else EVAL_TIERS.index("other")] += row
     if ddp:
         dist.all_reduce(agg, op=dist.ReduceOp.SUM)
-    k = max(1.0, agg[0].item())
-    return {"examples": int(agg[0].item()), "reward": agg[1].item() / k, "valid": agg[2].item() / k,
-            "solved": agg[3].item() / k, "ended": agg[4].item() / k}
+    out = {}
+    for ti, t in enumerate(EVAL_TIERS):
+        v = dict(zip(EVAL_FIELDS, agg[ti].tolist()))
+        k = max(1.0, v["n"])
+        missed = v["miss_first"] + v["miss_second"]
+        out[t] = {"n": int(v["n"]), "reward": v["reward"] / k, "valid": v["valid"] / k, "solved": v["solved"] / k,
+                  "solved_n": int(round(v["solved"])), "ended": v["ended"] / k, "join": v["join"] / k,
+                  "actions_per_answer": v["actions"] / k, "needed_per_answer": v["gold_actions"] / k,
+                  "second_half_miss_share": v["miss_second"] / missed if missed else 0.0}
+    a = out.pop("all")
+    res = {"examples": a["n"], "reward": a["reward"], "valid": a["valid"], "solved": a["solved"], "ended": a["ended"],
+           "join": a["join"], "actions_per_answer": a["actions_per_answer"],
+           "needed_per_answer": a["needed_per_answer"], "second_half_miss_share": a["second_half_miss_share"],
+           "tiers": {t: v for t, v in out.items() if v["n"]}}
+    comp = [out[t] for t in ("depth2", "depth3") if out[t]["n"]]
+    res["heldout_join"] = (sum(v["join"] * v["n"] for v in comp) / sum(v["n"] for v in comp)) if comp else None
+    return res
+
+
+def ooa_keep_best(step, ev):
+    """Round 3 keep-best (master only): the model just evaluated is kept in chatrl_best/<tag> when its held-out join
+    (mean join over the depth-2 / depth-3 rows; with none, the mean reward) beats every earlier evaluation of this run,
+    the start model's included, and the short set solved at most --best-floor fewer than the start model did. The
+    start (the first evaluation, step 0) and the best so far are kept in rl_best.json beside the RL checkpoints, so a
+    resumed run keeps them. Never by bpb."""
+    if args.best_floor < 0:
+        return None
+    st = {}
+    if os.path.exists(BEST_STATE):
+        with open(BEST_STATE, encoding="utf-8") as _f:
+            st = _json.load(_f)
+    score = ev["heldout_join"] if ev.get("heldout_join") is not None else ev["reward"]
+    short = ev["tiers"].get("short") or {}
+    now = {"step": step, "score": score, "short_solved": short.get("solved_n"), "short_n": short.get("n", 0),
+           "depth2_join": (ev["tiers"].get("depth2") or {}).get("join"), "reward": ev["reward"]}
+    if "start" not in st:
+        st["start"] = now
+        st["best"] = dict(now, saved=False)
+    floor = None if st["start"]["short_solved"] is None else st["start"]["short_solved"] - args.best_floor
+    floor_ok = floor is None or (now["short_solved"] or 0) >= floor
+    if step > st["start"]["step"] and floor_ok and score > st["best"]["score"]:
+        os.makedirs(BEST_DIR, exist_ok=True)
+        for _p in _glob.glob(os.path.join(BEST_DIR, "model_*.pt")) + _glob.glob(os.path.join(BEST_DIR, "meta_*.json")):
+            os.remove(_p)
+        save_checkpoint(BEST_DIR, step, model.state_dict(), None, {
+            "step": step, "model_config": model.config.__dict__, "trained_window": WINDOW, "sft": SFT_ID,
+            "tokenizer_sha1": _sft_meta.get("tokenizer_sha1"), "user_config": user_config, "eval": ev,
+            "updates": step, "kept_by": "heldout_join"})
+        st["best"] = dict(now, saved=True)
+        print0(f"Step {step} | best so far: held-out join {score:.3f} (short solved {now['short_solved']}, floor {floor})"
+               f" -> {BEST_DIR}")
+    elif not floor_ok:
+        print0(f"Step {step} | short set solved {now['short_solved']} is under the floor {floor}: not kept as best")
+    st["last"] = dict(now, floor_ok=floor_ok)
+    with open(BEST_STATE + ".tmp", "w", encoding="utf-8") as _f:
+        _json.dump(st, _f, indent=1)
+    os.replace(BEST_STATE + ".tmp", BEST_STATE)
+    return st
 
 
 '''
@@ -732,11 +1201,18 @@ EVAL_NEW = '''    # OOA: evaluate on the held-out RL rows (mean reward, valid, s
         _last_eval = ooa_eval(args.eval_examples)
         print0(f"Step {step} | eval on {_last_eval['examples']} held-out requests | reward {_last_eval['reward']:.3f} | "
                f"valid {_last_eval['valid']:.2f} | solved {_last_eval['solved']:.2f} | ended {_last_eval['ended']:.2f}")
+        _hj = _last_eval.get("heldout_join")
+        print0(f"Step {step} | held-out join {'-' if _hj is None else f'{_hj:.3f}'} | actions per answer "
+               f"{_last_eval['actions_per_answer']:.1f} (needed {_last_eval['needed_per_answer']:.1f}) | second-half miss "
+               f"share {_last_eval['second_half_miss_share']:.2f} | " + " | ".join(
+                   f"{t}: n {v['n']} join {v['join']:.3f} solved {v['solved_n']}" for t, v in _last_eval["tiers"].items()))
         if master_process:
             os.makedirs(_rl_dir, exist_ok=True)
+            _best = ooa_keep_best(step, _last_eval)
             with open(RL_LOG, "a", encoding="utf-8") as _f:
-                _f.write(_json.dumps({"step": step, "eval": _last_eval, "time": _time.strftime("%Y-%m-%d %H:%M:%S")}) + "\\n")
-        wandb_run.log({"step": step, **{f"eval_{k}": v for k, v in _last_eval.items()}})
+                _f.write(_json.dumps({"step": step, "eval": _last_eval, "best": (_best or {}).get("best"),
+                                      "time": _time.strftime("%Y-%m-%d %H:%M:%S")}) + "\\n")
+        wandb_run.log({"step": step, **{f"eval_{k}": v for k, v in _last_eval.items() if isinstance(v, (int, float))}})
 
 '''
 PASS_PRINT = ('            print0(f"Step {step}/{num_steps} | Example step {example_step} | Pass {pass_idx} | loss: '
@@ -749,6 +1225,32 @@ STEP_PRINT_NEW = '''    _a = max(1, RL_STATS["answers"])
            f"{RL_STATS['tokens'] / _a:.0f} | sequence {mean_sequence_length:.0f} | {_time.time() - _t_step:.0f} s"
            f" | requests tried {RL_STATS['groups']} (all answers equal: {RL_STATS['no_signal']}) | mastered {len(MASTERED)}"
            + (f" | skipped (prompt too long) {RL_STATS['skipped_long']}" if RL_STATS["skipped_long"] else ""))
+    # round 3 reward-hacking watch: fewer actions written with no gain in recall, or misses moving to the second half
+    _f_n = max(1, RL_STATS["flows"])
+    if RL_STATS["flows"]:
+        print0(f"Step {step}/{num_steps} | actions per answer {RL_STATS['actions'] / _f_n:.1f} (needed "
+               f"{RL_STATS['gold_actions'] / _f_n:.1f}) | join {RL_STATS['join'] / _f_n:.3f} | second-half miss share "
+               f"{RL_STATS['miss_second'] / max(1, RL_STATS['miss_first'] + RL_STATS['miss_second']):.2f}")
+    for _k in ("answers", "flows", "actions", "gold_actions", "miss_first", "miss_second", "join", "solved"):
+        WATCH[_k] += RL_STATS[_k]
+    WATCH["steps"] += 1
+    WATCH["seconds"] += _time.time() - _t_step
+    _every = args.watch_every or args.eval_every or 25
+    if (step + 1) % _every == 0 or step == num_steps - 1:
+        _w_n = max(1, WATCH["flows"])
+        _watch = {"steps": WATCH["steps"], "answers": WATCH["answers"], "flow_answers": WATCH["flows"],
+                  "actions_per_answer": WATCH["actions"] / _w_n, "needed_per_answer": WATCH["gold_actions"] / _w_n,
+                  "join": WATCH["join"] / _w_n, "solved": WATCH["solved"] / max(1, WATCH["answers"]),
+                  "second_half_miss_share": WATCH["miss_second"] / max(1, WATCH["miss_first"] + WATCH["miss_second"]),
+                  "seconds_per_step": WATCH["seconds"] / max(1, WATCH["steps"])}
+        print0(f"Step {step} | watch over {WATCH['steps']} steps | " + " | ".join(
+            f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}" for k, v in _watch.items()))
+        if master_process:
+            os.makedirs(_rl_dir, exist_ok=True)
+            with open(RL_LOG, "a", encoding="utf-8") as _f:
+                _f.write(_json.dumps({"step": step, "watch": _watch, "time": _time.strftime("%Y-%m-%d %H:%M:%S")}) + "\\n")
+        for _k in WATCH:
+            WATCH[_k] = 0
     _t_step = _time.time()
     for _k in RL_STATS:
         RL_STATS[_k] = 0
@@ -847,15 +1349,21 @@ def patch_chat_rl(s):
 
 
 def rl_args(train_path, val_path, steps, samples=8, examples_per_step=8, device_batch=2, sample_batch=0,
-            max_new=1536, every=25, eval_examples=40, temperature=1.0, init_lr_frac=0.02, device_type=""):
+            max_new=1536, every=25, eval_examples=40, temperature=1.0, init_lr_frac=0.02, device_type="",
+            tier2_from=0, best_floor=None, watch_every=0):
     """The patched chat_rl's arguments, as a list (paths may hold spaces). --model-tag=d8: the SFT model is always kept
     in chatsft_checkpoints/d8 and the RL result goes to chatrl_checkpoints/d8, whatever the depth. init_lr_frac: RL moves a trained model, so
-    it starts lower than nanochat's 0.05 (a 75M model drifts fast: its JSON breaks before the reward rises)."""
+    it starts lower than nanochat's 0.05 (a 75M model drifts fast: its JSON breaks before the reward rises).
+    Round 3 (added only when set): tier2_from (depth-3 rows from this step), best_floor (keep-best short-set floor;
+    -1 off), watch_every (the reward-hacking watch's window)."""
     out = [f"--train-path={train_path}", f"--val-path={val_path}", f"--num-steps={steps}", f"--num-samples={samples}",
            f"--examples-per-step={examples_per_step}", f"--device-batch-size={device_batch}",
            f"--sample-batch-size={sample_batch}", f"--max-new-tokens={max_new}", f"--temperature={temperature}",
            f"--eval-every={every}", f"--eval-examples={eval_examples}", f"--save-every={every}",
            f"--init-lr-frac={init_lr_frac}", "--model-tag=d8", "--run=dummy"]
+    out += [f"--tier2-from={tier2_from}"] if tier2_from else []
+    out += [f"--best-floor={best_floor}"] if best_floor is not None else []
+    out += [f"--watch-every={watch_every}"] if watch_every else []
     return out + ([f"--device-type={device_type}"] if device_type else [])
 
 

@@ -69,10 +69,16 @@ def test_bad_answers_score_lower():
     assert half["total"] < good and not half["solved"], half
     # an old-format answer (flow JSON only, no plan) misses the plan parts
     plain = T.reward(g, json.dumps(FLOW), True, g["tokens"])
-    assert plain["solved"] and abs(plain["total"] - (good - 0.20)) < 0.02, plain
-    # not ended on its own: loses the ended part
+    assert plain["solved"] and abs(plain["total"] - (good - 0.15)) < 0.02, plain      # plan 0.05 + coverage 0.10
+    # not ended on its own: loses the ended part (0.05 since round 3)
     noend = T.reward(g, ans, ended=False, tokens=g["tokens"])
-    assert abs(noend["total"] - (good - 0.10)) < 1e-6, noend
+    assert abs(noend["total"] - (good - 0.05)) < 1e-6, noend
+    # the reward before round 3 is kept for old pools (gold "reward": "v1")
+    g1 = dict(g, reward="v1")
+    assert abs(T.reward(g1, json.dumps(FLOW), True, g["tokens"])["total"] - (good - 0.20)) < 0.02
+    assert abs(T.reward(g1, ans, ended=False, tokens=g["tokens"])["total"] - (good - 0.10)) < 1e-6
+    assert abs(sum(T.W_FLOW.values()) - 1.0) < 1e-9 and abs(sum(T.W_FLOW_V1.values()) - 1.0) < 1e-9
+    assert T.W_FLOW["join"] == 0.15 and T.W_FLOW["plan"] == 0.05 and T.W_FLOW["ended"] == 0.05
 
 
 def test_repetition_and_length_cost():
@@ -91,10 +97,78 @@ def test_repetition_and_length_cost():
     assert T.lcs([1, 2, 3, 4], [2, 4, 5]) == 2 and T.lcs([], [1]) == 0
 
 
+def _two_part():
+    """A joined request (two jobs, gold parts) whose parts have 2+ real actions each, and its gold."""
+    recs = [{"kind": "flow", "request": q, "flow": f, "source": "targeted:x"} for q, f, _ in _two[:40]]
+    for r in T.joined_records(recs, 20, seed=5):
+        p = r["gold"]["parts"]
+        if len(p) == 2 and min(len(x) for x in p) >= 2 and not set(p[0]) & set(p[1]):
+            g, ans = T.gold_of(r, CAT)
+            return r, g, ans
+    raise AssertionError("no two-part join")
+
+
+def test_join_term_and_watch_fields():
+    r, g, ans = _two_part()
+    assert g["parts"] == r["gold"]["parts"] and g["depth"] == 2 and g["tier"] == "depth2"
+    full = T.reward(g, ans, True, g["tokens"])
+    assert full["total"] >= 0.99 and full["join"] == 1.0 and full["depth"] == 2, full
+    assert full["actions"] == full["gold_actions"] == len(r["gold"]["parts"][0]) + len(r["gold"]["parts"][1])
+    assert full["miss_first"] == full["miss_second"] == 0 and full["duplicates"] == 0
+    # only the first job written: recall about half, but join 0 (the second job was dropped)
+    first = dict(r["flow"])
+    k_a = next(i for i in range(len(r["flow"]["steps"]) + 1)
+               if T.real_actions(R.actions_of({"steps": r["flow"]["steps"][:i]})) == r["gold"]["parts"][0])
+    first["steps"] = r["flow"]["steps"][:k_a]
+    half = T.reward(g, F.render_flow_answer(first, CAT, F.ANSWER_COMPACT), True, g["tokens"])
+    assert half["join"] == 0.0 and half["recall"] > 0.3 and half["miss_second"] > half["miss_first"], half
+    assert half["miss_first"] + half["miss_second"] == half["gold_actions"] - half["actions"]
+    assert full["total"] - half["total"] > 0.15 + 0.15 * half["recall"], (full, half)
+    assert T.join_recall(["a", "b", "x", "y"], [["a", "b"], ["x", "y"]]) == 1.0
+    assert T.join_recall(["a", "b"], [["a", "b"], ["x", "y"]]) == 0.0
+    assert T.join_recall(["a", "x"], [["a", "b"], ["x", "y"]]) == 0.5
+    assert T.join_recall(["a"], []) is None
+
+
+def test_duplicate_segments_cost():
+    assert T.duplicate_actions(list("abcabc"), list("abc")) == 3
+    assert T.duplicate_actions(list("abcabc"), list("abcabc")) == 0            # the gold repeats it too
+    assert T.duplicate_actions(list("abcabcabc"), list("abc")) == 6
+    assert T.duplicate_actions(list("abxab"), list("ab")) == 0                 # a repeated pair is not a segment
+    assert T.duplicate_actions(list("abcdeabcde"), list("abcde")) == 5
+    assert T.duplicate_actions(list("abcdxyzabcd"), list("abcdxyz")) == 4
+    req, fl = next((q, f) for q, f, _ in FLOWS if len(T.counted_actions(R.actions_of(f))) >= 3
+                   and len(set(R.actions_of(f))) == len(R.actions_of(f)))
+    g, ans = gold_for(req, fl)
+    good = T.reward(g, ans, True, g["tokens"])
+    flow = json.loads(json.dumps(fl))
+    dup_steps = json.loads(json.dumps(flow["steps"]))
+    for i, st in enumerate(dup_steps):
+        st["id"] = f"dup{i}"
+    flow["steps"] = flow["steps"] + dup_steps                       # the whole job written a second time
+    rr = T.reward(g, F.render_flow_answer(flow, CAT, F.ANSWER_COMPACT), True, g["tokens"])
+    assert rr["duplicates"] >= 3 and rr["total"] < good["total"] - 0.15, (good, rr)
+    assert rr["actions"] == 2 * rr["gold_actions"] and rr["recall"] == 1.0     # recall alone cannot see it
+    # the same answer under the reward before round 3 loses less
+    old = T.reward(dict(g, reward="v1"), F.render_flow_answer(flow, CAT, F.ANSWER_COMPACT), True, g["tokens"])
+    assert old["total"] > rr["total"]
+
+
+def test_loop_precision_and_halves():
+    assert T.loop_precision(["core/loop", "a"], ["core/loop", "a"]) == 1.0
+    assert T.loop_precision(["a"], ["core/loop", "a"]) == 1.0                  # fewer loops: recall's business
+    assert T.loop_precision(["core/loop", "core/loop", "a"], ["a"]) == 1 / 3
+    assert T.loop_precision(["core/loop"] * 9, ["core/loop"]) == 0.2             # capped: never below 0, never above 1
+    assert T.missed_halves(["a", "b"], ["a", "b", "c", "d"]) == (0, 2)
+    assert T.missed_halves(["c", "d"], ["a", "b", "c", "d"]) == (2, 0)
+    assert T.missed_halves(["core/log", "a", "d"], ["a", "b", "c", "d"]) == (1, 1)
+    assert T.lcs_matched(list("axbc"), list("abc")) == {0, 1, 2}
+
+
 def test_question_reward():
     rec = {"kind": "clarify", "request": "do the monthly report thing", "question": "Which report is it?"}
     g, ans = T.gold_of(rec, CAT)
-    assert g["kind"] == "question" and ans == "Question: Which report is it?"
+    assert g["kind"] == "question" and ans == "Question: Which report is it?" and g["tier"] == "short"
     assert T.reward(g, "Question: Which report do you mean, and where does its data come from?", True, 20)["total"] == 1.0
     assert abs(T.reward(g, "Question: Which report?", ended=False, tokens=900)["total"] - 0.8) < 1e-9
     assert abs(T.reward(g, "Question: " + "which one " * 40, True, 120)["total"] - 0.7) < 1e-9   # over 300 chars
@@ -136,6 +210,132 @@ def test_joined_requests_pass_the_checker():
         assert r["source"].startswith("joined:") and any(w.strip() in r["request"] for w in T.JOIN_WORDS)
         g, ans = T.gold_of(r, CAT)
         assert T.reward(g, ans, True, g["tokens"])["total"] >= 0.99
+        assert [a for p in r["gold"]["parts"] for a in p] == T.real_actions(R.actions_of(r["flow"]))
+    # plain_share 0 (the default) draws exactly what it drew before round 3
+    again = T.joined_records(recs, 10, seed=3, plain_share=0.0)
+    assert [x["request"] for x in again] == [x["request"] for x in out]
+    recs = [r for r in recs if not T.has_sequence_word(r["request"])]     # some generator requests have their own
+    plain = T.joined_records(recs, 20, seed=3, plain_share=1.0)
+    assert len(plain) >= 10
+    for r in plain:
+        assert not T.has_sequence_word(r["request"]), r["request"]
+        assert not any(r["request"].count(w.strip()) for w in ("After that,", "Once that is done,", "Next,"))
+        g, ans = T.gold_of(r, CAT)
+        x = T.reward(g, ans, True, g["tokens"])         # (some generator golds repeat a plan line: repetition cost)
+        assert x["solved"] and x["join"] == 1.0 and x["duplicates"] == 0 and g["tier"] in ("depth2", "depth3"), x
+    assert T.has_sequence_word("Copy the files to Archive. Then email the report to Sam.")
+    mixed = T.joined_records(recs, 40, seed=4, plain_share=T.PLAIN_JOIN_SHARE)
+    share = sum(not T.has_sequence_word(r["request"]) for r in mixed) / len(mixed)
+    assert 0.35 < share < 0.85, share
+
+
+def _held_pair(want):
+    import compose_flows as C
+    names = [f"fam{i}" for i in range(400)]
+    return next((a, b) for a in names for b in names if a < b and C.tier(a, b) == want)
+
+
+def test_composed_records_and_leaks():
+    import compose_flows as C
+    tr = _held_pair(None)
+    te, va = _held_pair("test"), _held_pair("val")
+    recs = [{"kind": "flow", "request": q, "flow": f, "source": "targeted:x"} for q, f, _ in _two[:40]]
+    joined = T.joined_records(recs, 12, seed=7)
+    rows = []
+    for i, r in enumerate(joined):
+        pair = (tr, te, va)[i % 3]
+        req = r["request"].split(". ", 1)[0] + ". Then " + "copy the logs of batch %d to the Archive folder" % i
+        x = {"kind": "flow", "request": req, "flow": r["flow"], "source": f"compose:{pair[0]}+{pair[1]}",
+             "gold": {"parts": r["gold"]["parts"]}}
+        if i % 3 == 0 and i % 2:          # an older composed record: no gold parts
+            del x["gold"]
+        rows.append(x)
+    import tempfile
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "comp.jsonl")
+    T.write_rows(p, rows)
+    out = T.composed_records([p], plain_share=1.0, log=lambda *a: None)
+    assert out and all(C.tier(*r["source"][len("compose:"):].split("+")) is None for r in out)   # test / val dropped
+    assert len(out) == len([x for i, x in enumerate(rows) if i % 3 == 0])
+    for r in out:
+        assert ". Then " not in r["request"] and not T.has_sequence_word(r["request"])
+        g, ans = T.gold_of(r, CAT)
+        assert g["depth"] == 2 and g["tier"] == "depth2"           # without gold parts: depth from the families
+        assert ("parts" in g) == ("parts" in r["gold"])
+    assert T.plain_join("Read a.csv. Then email it. Finally, log done.") == "Read a.csv. Email it. Log done."
+    # parts from compose_flows' "parts" lengths when there is no gold
+    f = {"steps": [{"id": "a", "action": "ooa.file/list"}, {"id": "b", "action": "core/log"},
+                   {"id": "c", "action": "ooa.csv/read"}, {"id": "d", "action": "ooa.csv/write"}]}
+    assert T.parts_of_record({"flow": f, "parts": [1, 2]}) == [["ooa.file/list"], ["ooa.csv/read", "ooa.csv/write"]]
+    assert T.parts_of_record({"flow": f, "parts": [1, 1]}) is None                  # does not add up
+    assert T.parts_of_record({"flow": f, "gold": {"parts": [["ooa.csv/read"], ["ooa.file/list"]]}}) is None
+    assert T.held_out_pair(list(te)) and T.held_out_pair(list(va)) and not T.held_out_pair(list(tr))
+    assert T.held_out_pair([tr[0], te[0], te[1]]) and not T.held_out_pair([te[0]])
+
+
+def test_tiers_pool():
+    rows = []
+    for t, n in (("depth2", 300), ("depth3", 300), ("short", 300)):
+        for i in range(n):
+            src = ("x:" if i % 5 else "beginner:casual:x:") if t != "short" else ("targeted:x:reword" if i % 4 == 0 else "targeted:x")
+            rows.append({"gold": {"kind": "flow", "source": src, "tier": t}})
+    keep = T.pick_tiers(rows, 200)
+    by = {}
+    for x in keep:
+        by[x["gold"]["tier"]] = by.get(x["gold"]["tier"], 0) + 1
+    assert len(keep) == 200 and abs(by["depth2"] - 90) <= 3 and abs(by["depth3"] - 50) <= 3 and abs(by["short"] - 60) <= 3
+    rw = sum(T.is_reworded(x["gold"]) for x in keep)
+    assert 0.12 <= rw / 200 <= 0.18, rw
+    assert T.tier_of({"kind": "question"}) == "short"
+    assert T.tier_of({"kind": "flow", "depth": 3}) == "depth3"
+    assert T.tier_of({"kind": "flow", "depth": 1, "source": "long:proc"}) == "depth3"
+    assert T.tier_of({"kind": "flow", "depth": 1, "source": "beginner:story:long:proc"}) == "depth3"
+    assert T.tier_of({"kind": "flow", "parts": [["a"], ["b"]]}) == "depth2"
+    assert T.tier_of({"kind": "flow", "source": "targeted:x"}) == "short"
+    # build_pool in the tiers mix: the report counts tiers, rewordings and joins without sequence words
+    recs = [{"kind": "flow", "request": q, "flow": f, "source": "targeted:x"} for q, f, _ in _two[:40]]
+    recs += T.joined_records(recs, 30, seed=2, plain_share=0.6)
+    train, val, rep = T.build_pool(recs, lambda r: r, CAT, T.LeakCheck(set(), []), 30, n_val=4, mix="tiers",
+                                   reward_version=None)
+    assert rep["mix"] == "tiers" and rep["tiers"].get("depth2") and rep["tiers"].get("short"), rep
+    assert rep["joins"] and 0 <= rep["joins_without_sequence_words"] <= rep["joins"]
+    assert all(x["gold"]["tier"] in ("depth2", "depth3", "short") for x in train + val)
+    tr1, _, _ = T.build_pool(recs, lambda r: r, CAT, T.LeakCheck(set(), []), 5, n_val=0, reward_version="v1")
+    assert all(x["gold"]["reward"] == "v1" for x in tr1)
+    # never a test prompt: the leak check of the old pool is kept in the tiers mix
+    test_req = recs[-1]["request"]
+    _, _, rep2 = T.build_pool(recs, lambda r: r, CAT, T.LeakCheck(set(), [test_req]), 30, n_val=0, mix="tiers")
+    assert rep2["leak"] >= 1
+
+
+def test_reworded_records_keep_gold():
+    recs = [{"kind": "flow", "request": q, "flow": f, "source": "targeted:x"} for q, f, _ in _two[:40]]
+    recs = T.joined_records(recs, 15, seed=6)
+    out = T.reworded_records(recs, 6, CATALOG, SCHEMA, log=lambda *a: None)
+    assert out, "reword.py made nothing"
+    byflow = {id(r["flow"]): r for r in recs}
+    for r in out:
+        assert r["source"].endswith(":reword") and r["gold"] == byflow[id(r["flow"])]["gold"]
+        assert r["request"] != byflow[id(r["flow"])]["request"]
+        g, _ = T.gold_of(r, CAT)
+        assert T.is_reworded(g) and g["tier"] == "depth2"
+
+
+def test_heldout_rows():
+    r, g, ans = _two_part()
+    rows = [{"prompt": r["request"], "must": T.real_actions(R.actions_of(r["flow"])), "area": "composed_heldout",
+             "depth": 2, "gold": {"flow": r["flow"], "parts": r["gold"]["parts"]}},
+            {"prompt": REQ, "must": T.real_actions(R.actions_of(FLOW)), "area": "short_heldout", "depth": 1,
+             "gold": {"flow": FLOW, "parts": [T.real_actions(R.actions_of(FLOW))]}},
+            {"prompt": "only must here", "must": ["ooa.file/list", "ooa.csv/read", "ooa.csv/write"], "depth": 3,
+             "gold": {"parts": [["ooa.file/list"], ["ooa.csv/read"], ["ooa.csv/write"]]}},
+            {"prompt": "", "must": []}]
+    out, rep = T.heldout_rows(rows, lambda q: "U: " + q, CAT)
+    assert rep["kept"] == 3 and rep["no_gold"] == 1 and rep["tiers"] == {"depth2": 1, "short": 1, "depth3": 1}, rep
+    assert [x["gold"]["tier"] for x in out] == ["depth2", "short", "depth3"]
+    assert out[0]["gold"]["parts"] == r["gold"]["parts"] and out[0]["messages"][0]["content"] == "U: " + r["request"]
+    assert T.reward(out[0]["gold"], ans, True, g["tokens"])["total"] >= 0.99
+    assert out[2]["gold"]["parts"] and out[2]["gold"]["actions"] == rows[2]["must"]
 
 
 def test_shares():
@@ -152,6 +352,10 @@ def test_patch_and_command():
     args = T.rl_args("/a b/rl_train.jsonl", "/a b/rl_val.jsonl", 5, samples=4, device_batch=2, device_type="cpu")
     assert "--train-path=/a b/rl_train.jsonl" in args and "--num-steps=5" in args and "--device-type=cpu" in args
     assert "--model-tag=d8" in args          # chatsft_checkpoints/d8 in, chatrl_checkpoints/d8 out, at any depth
+    assert not any(a.startswith(("--tier2-from", "--best-floor", "--watch-every")) for a in args)   # as before
+    a3 = T.rl_args("t", "v", 60, tier2_from=30, best_floor=2, watch_every=25)
+    assert "--tier2-from=30" in a3 and "--best-floor=2" in a3 and "--watch-every=25" in a3
+    assert "--best-floor=-1" in T.rl_args("t", "v", 5, best_floor=-1)
     assert T.rl_command("x", "y", 3).startswith("python -m scripts.chat_rl --train-path=x")
     assert T.t4_minutes_per_100_steps(8, 8) > T.t4_minutes_per_100_steps(4, 8) > 0
     if not NANOCHAT:
@@ -165,8 +369,23 @@ def test_patch_and_command():
     for need in ("from tasks.ooa_rl import OOARL", "WINDOW = int(meta.get(\"trained_window\")", "def ooa_prompt_tokens",
                  "train_task.score(conversation", "optimizer.state_dict(), # OOA", "\"trained_window\": WINDOW",
                  "for step in range(start_step, num_steps):", "scaler.scale(loss).backward()", "masks[i] + [1]",
-                 "max_new = min(args.max_new_tokens, WINDOW - prefix_length)"):
+                 "max_new = min(args.max_new_tokens, WINDOW - prefix_length)",
+                 # round 3: tier 2 later, per-tier evaluation, keep-best by held-out join, the reward-hacking watch
+                 '"--tier2-from"', '"--best-floor"', '"--watch-every"', "def ooa_keep_best(step, ev):",
+                 '"chatrl_best"', "_best = ooa_keep_best(step, _last_eval)", 'res["heldout_join"]',
+                 "second_half_miss_share", "watch over", '.get("tier") == "depth3"', '_keep + "_best"'):
         assert need in p, need
+    # the patched script's new code only uses names it defines or chat_rl has (a broken name fails at run time)
+    import ast
+    tree = ast.parse(p)
+    defined = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    defined |= {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
+    defined |= {(a.asname or a.name).split(".")[0] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                for a in n.names}
+    defined |= {a.arg for n in ast.walk(tree) if isinstance(n, ast.arguments) for a in n.args + n.kwonlyargs}
+    defined |= set(dir(__builtins__)) if isinstance(__builtins__, dict) is False else set(__builtins__)
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    assert not (used - defined - {"__file__"}), used - defined
     assert "GSM8K(" not in p and "render_for_completion(conversation)" not in \
         p.split("def ooa_eval")[0].split("def get_batch")[1]
     try:

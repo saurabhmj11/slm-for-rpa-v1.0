@@ -218,6 +218,51 @@ def test_long_last_half_is_between():
     assert 0.55 < share < 0.95
 
 
+def test_every_record_carries_gold_parts_as_its_last_key():
+    for ll in (0.0, 1.0):
+        out = _run_fake(ll)
+        for r in out:
+            assert list(r)[-1] == "gold" and set(r["gold"]) == {"parts"}
+            parts = r["gold"]["parts"]
+            assert len(parts) == len(r["source"].split("+")) and all(isinstance(p, list) for p in parts)
+            assert [a for p in parts for a in p] == [a for a in C.must_of(r["flow"]) if not a.startswith("core/")]
+            if ll:
+                assert [len(p) for p in parts] == r["parts"] == r["_lens"]      # the same order as "parts"
+    # no random draw: the records without "gold" are what they were (same requests, flows, order)
+    strip = lambda rows: [json.dumps({k: v for k, v in r.items() if k != "gold"}) for r in rows]   # noqa: E731
+    assert strip(_run_fake(0.0)) == strip(_run_fake()) and strip(_run_fake(1.0)) == strip(_run_fake(1.0))
+    assert C.gold_parts([_sized(2, "a"), _sized(1, "b")]) == [["ooa.file/list"] * 2, ["ooa.file/list"]]
+
+
+def test_record_consumers_ignore_gold():
+    """render (render_dataflow / render_dataset: ooa_format.render_chat), MB.seq_key / group_key, make_round2e_data's
+    capped and reword.base_family give the same result with or without "gold"."""
+    import ooa_format as F
+    import retrieval
+    sys.path.insert(0, os.path.join(HERE, "local"))
+    import make_big_dataflow as MB
+    out = _run_fake(0.0, n=20)
+    cat_p = os.path.join(HERE, "..", "data", "catalog", "catalog.jsonl")
+    entries = [json.loads(l) for l in open(cat_p, encoding="utf-8") if l.strip()]
+    cat, index = {e["id"]: e for e in entries}, retrieval.ActionIndex(entries)
+    for r in out[:6]:
+        bare = {k: v for k, v in r.items() if k != "gold"}
+        assert MB.seq_key(r) == MB.seq_key(bare) and MB.group_key(r) == MB.group_key(bare)
+        a = F.render_chat(json.loads(json.dumps(r)), cat, index, F.ExampleIndex([]), random.Random(3))
+        b = F.render_chat(json.loads(json.dumps(bare)), cat, index, F.ExampleIndex([]), random.Random(3))
+        assert a == b and a is not None
+    import reword
+    assert reword.base_family(out[0]) == C.family(out[0])
+    import make_round2e_data as M
+    import tempfile
+    d = tempfile.mkdtemp()
+    fa, fb = os.path.join(d, "a.jsonl"), os.path.join(d, "b.jsonl")
+    MB.write_jsonl(fa, out)
+    MB.write_jsonl(fb, [{k: v for k, v in r.items() if k != "gold"} for r in out])
+    ca, cb = M.capped([fa], 15, 2), M.capped([fb], 15, 2)
+    assert [r["request"] for r in ca[0]] == [r["request"] for r in cb[0]] and ca[1] == cb[1]
+
+
 def test_long_last_on_real_records_when_the_test_data_is_there():
     """The platform checker and flow_refine on real composed rows (skipped without OOA_SCHEMA and RPA_RECORDS)."""
     schema, src = os.environ.get("OOA_SCHEMA"), os.environ.get("RPA_RECORDS")
@@ -238,6 +283,8 @@ def test_long_last_on_real_records_when_the_test_data_is_there():
         assert not C.R.problems(text) and not C.flow_refine.refine(copy.deepcopy(r["flow"]), cat)
         assert len(r["flow"]["id"]) <= 64 and sum(r["parts"]) == len(C.must_of(r["flow"]))
         assert not C._strict(cat).problems(r["request"], r["flow"], C._NoBuilder())
+        assert [a for p in r["gold"]["parts"] for a in p] == [a for a in C.must_of(r["flow"]) if not a.startswith("core/")]
+        assert len(r["gold"]["parts"]) == len(r["parts"])
 
 
 if __name__ == "__main__":
