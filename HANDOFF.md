@@ -195,6 +195,10 @@ Five reviewers plus refuters (every finding reproduced) found these; all fixed, 
 
 Two "round 3" tracks exist. RL on joined requests (another session): `rpa model/notes/ROUND_3_PLAN.md`, step-1 diagnostics `action_tf_probe.py`, `score_trainfit.py`, `replay_forensics.py`, `make_heldout.py`, `rl_probe.py`, `round3_gate.py`, `rl_pc.py`. Job-by-job SFT (this section and the one above): `round3_kit.zip` / recipe 3jobs. Order if both run: the RL plan's step-1 diagnostics read the installed 2c2 model, so run them before RUN_ROUND3 installs anything. RUN_ROUND3 installs at +5 in both runs (job by job on); the RL plan's own pass rule is stricter (+8, split on and off).
 
+## Round 4 design (11 Dec): new training data + reward_v4, not built yet
+
+- `rpa model/notes/ROUND_4_PLAN.md`: a judged design (3 approaches, 2 judges; the laptop-first one won). Data: wired job rows (job B reads job A's result), a request grammar for splitter rows without sequence words, state rows ("done so far" -> next job or stop), fix rows from the model's own failures. Reward v4: graph-based (actions F1, data-flow wiring, structure, order, per-job minimum, exact) with penalties for padding, repeats, loop count and silent repairs; blocking audit before any GPU use. Training: strict rejection sampling (exact only, shortest), then optional DPO from checker-ranked pairs. Step 0 is the round-3 kit as the control.
+
 ## Plan
 
 Round 2e plan from the 2d results: `rpa model/notes/ROUND_2E_PLAN.md`. Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
