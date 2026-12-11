@@ -13,6 +13,8 @@ Usage: python render_dataflow.py NEUTRAL.jsonl SFT_RENDER_DIR OUT_DIR [--extra-i
                    examples_dataflow.jsonl holds these records' index rows. Round 2c renders shards of 150,000 records
                    in parallel, each with the same index (the served examples file), so the "Similar:" lines a row is
                    trained with are the ones the assistant will show.
+Split-task records ({"kind": "split", "request", "jobs"}, make_jobs_data.py) are rendered as they are (no context, so
+nothing to cut): never split into parts, never in the example index (they have no flow), counted as "split".
 """
 import argparse
 import json
@@ -63,15 +65,16 @@ def main(argv=None):
     rng = random.Random(f"{rep['seed']}:{a.name}")
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    c = {"written": 0, "part": 0, "split_long": 0, "too_long": 0, "unusable": 0, "chars": 0, "max_chars": 0}
+    c = {"written": 0, "part": 0, "split": 0, "split_long": 0, "too_long": 0, "unusable": 0, "chars": 0,
+         "max_chars": 0}
     with open(out / a.name, "w", encoding="utf-8") as fo:
         for rec in recs:
             row = F.render_chat(rec, cat, index, ex_index, rng, k, vr, mc, mt, **opts)
             if row is None:
                 c["unusable"] += 1
                 continue
-            rows = [(row, "flow")]
-            if not F.row_fits(row, mc, mt) and rec.get("flow") is not None \
+            rows = [(row, "split" if rec.get("kind") == "split" else "flow")]
+            if rec.get("kind") != "split" and not F.row_fits(row, mc, mt) and rec.get("flow") is not None \
                     and rec.get("kind", "flow") in ("flow", "rewrite"):   # as render_dataset: a fix row is never split
                 rows = []
                 for req, part, carried in F.split_flow(rec["flow"], cat):
@@ -87,6 +90,7 @@ def main(argv=None):
                 n = F.row_chars(r)
                 c["written"] += 1
                 c["part"] += kind == "part"
+                c["split"] += kind == "split"
                 c["chars"] += n
                 c["max_chars"] = max(c["max_chars"], n)
                 fo.write(json.dumps(r, ensure_ascii=False) + "\n")

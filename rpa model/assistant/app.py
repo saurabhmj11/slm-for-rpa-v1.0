@@ -153,7 +153,21 @@ class _StatsRecorder:
         # generate_batch (the agent team's parallel builders) only when the model has it: the Router checks
         if name == "generate_batch" and callable(getattr(self.model, "generate_batch", None)):
             return self._generate_batch
+        # generate_text (the split task: "Jobs: ...") only when the model has it: Router.supports_split checks
+        if name == "generate_text" and callable(getattr(self.model, "generate_text", None)):
+            return self._generate_text
         raise AttributeError(name)
+
+    def _generate_text(self, prompt, **options):
+        """options (max_tokens, prefix, temperature, seed, deadline) go to the model as given."""
+        t0 = time.time()
+        try:
+            return self.model.generate_text(prompt, **options)
+        finally:
+            st = dict(getattr(self.model, "last_stats", None) or {})
+            st.pop("ids", None)
+            st.setdefault("seconds", round(time.time() - t0, 2))
+            self.stats.append(st)
 
     def _generate_batch(self, items, deadline=None):
         t0 = time.time()

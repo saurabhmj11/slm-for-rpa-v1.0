@@ -5,6 +5,7 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
     python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
     python training/local/launch/build_kit.py OUT_DIR --round split split_kit.zip (RUN_SPLIT.ps1, READ_ME_SPLIT.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -43,7 +44,8 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "oracle": ("oracle_kit", ("RUN_ORACLE.ps1", "READ_ME_ORACLE.txt")),
         "all": ("all_kit", ("RUN_ALL.ps1", "READ_ME_ALL.txt")),
         "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt")),
-        "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt"))}
+        "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt")),
+        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
@@ -59,6 +61,12 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
          "split": ["training/local/score_split.py", "serving/request_split.py", "training/local/eval_pc.py",
                    "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
                    "eval/compose_requests.jsonl"],
+         # round 3: the jobs data, its render, the recipe, the split flag at install and the split test
+         "round3": ["training/make_jobs_data.py", "training/local/make_round3_data.py", "training/render_dataflow.py",
+                    "training/ooa_format.py", "training/sft_setup.py", "training/local/train_pc.py",
+                    "training/local/eval_pc.py", "training/local/score_split.py", "serving/request_split.py",
+                    "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
+                    "eval/compose_requests.jsonl"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 

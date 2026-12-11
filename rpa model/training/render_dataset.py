@@ -16,6 +16,10 @@ with --extra ({"kind": "flow"|"fix"|"clarify", ...}), and writes OUT_DIR/<same n
   - flow records from --extra files (flow / fix / clarify / rewrite) are rendered the same way; a rewrite record (a
     beginner's request, gen_beginner.py) gets an answer that opens with "Clear request: <the request restated>"
     (ooa_format.render_flow_answer), and its request joins the example index like a flow record's.
+  - split-task records ({"kind": "split", "request", "jobs"}, make_jobs_data.py) get the split task's own turns
+    (ooa_format.jobs_user / render_jobs_answer: the request and "### Jobs", no context; never cut into parts), counted
+    as "split" (render_report totals.split: the server reads it to know the model can split a request itself). They
+    are never in val_kinds.jsonl (kind_eval has no split kind; the split task has its own held-out records).
   - other rows (chat replies, catalog questions) are kept; --reply-context of the single-turn ones also get the
     context block, because at serving every request carries one and a chat request must still get a chat reply.
   - a flow row that would not fit the 2048-token window (user + assistant over --max-chars, or over --max-tokens by
@@ -187,6 +191,8 @@ def item_stratum(item, think_file, max_chars, max_tokens=F.MAX_ROW_TOKENS, cat=N
     if rec is None:
         return "reply" if item.get("type") == "chat" else None
     kind, flow = rec.get("kind"), rec.get("flow")
+    if kind == "split":                  # not a kind kind_eval scores (its own held-out set: split_val_records)
+        return None
     style = rec.get("style") if isinstance(rec.get("style"), list) else [rec.get("style")]
     if "step_builder" in style or str(rec.get("source") or "").startswith("steps:"):
         return "step_builder"
@@ -373,7 +379,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
         rng = random.Random(f"{seed}:{name}")
         think_file = "all" in (think or ()) or name in (think or ())
         n_val = sum(1 for it in items if it.get("val"))
-        c = {"rows": len(items) + leaks.get(name, 0) - n_val, "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "kept": 0, "reply_with_context": 0,
+        c = {"rows": len(items) + leaks.get(name, 0) - n_val, "written": 0, "flow": 0, "fix": 0, "clarify": 0, "rewrite": 0, "split": 0, "kept": 0, "reply_with_context": 0,
              "part": 0, "split_long": 0, "think": 0,
              "skipped_too_long": 0, "skipped_unusable": bad, "skipped_same_as_val": 0, "skipped_test_leak": leaks.get(name, 0),
              "max_chars": 0, "chars": 0}
@@ -442,7 +448,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
                         c["skipped_too_long"] += 1
                         continue
                     c[kind] += 1
-                    if rec_think and kind not in ("kept", "reply_with_context"):
+                    if rec_think and kind not in ("kept", "reply_with_context", "split"):
                         c["think"] += 1
                     c["written"] += 1
                     c["chars"] += n
@@ -451,7 +457,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
         c["avg_chars"] = round(c.pop("chars") / max(1, c["written"]))
         report["files"][name] = c
         log(f"{name}: {c['written']}/{c['rows']} written (flow {c['flow']}, fix {c['fix']}, clarify {c['clarify']}, "
-            f"rewrite {c['rewrite']}, think {c['think']}, "
+            f"rewrite {c['rewrite']}, split {c['split']}, think {c['think']}, "
             f"kept {c['kept']}, reply+context {c['reply_with_context']}, part {c['part']} from {c['split_long']} long flows), "
             f"{c['skipped_too_long']} too long, "
             f"{c['skipped_unusable']} unusable, {c['skipped_test_leak']} close to a test prompt")
@@ -465,7 +471,7 @@ def _render(src, out, catalog, k, seed, extra, variables_rate, reply_context, ma
     if Path(catalog).resolve() != cat_out.resolve():
         shutil.copyfile(catalog, cat_out)
     report["totals"] = {k2: sum(f[k2] for f in report["files"].values())
-                        for k2 in ("rows", "written", "flow", "fix", "clarify", "rewrite", "think", "kept", "reply_with_context", "part", "split_long",
+                        for k2 in ("rows", "written", "flow", "fix", "clarify", "rewrite", "split", "think", "kept", "reply_with_context", "part", "split_long",
                                    "skipped_too_long", "skipped_unusable", "skipped_test_leak", "skipped_same_as_val")}
     report["seconds"] = round(time.time() - t0, 1)
     with open(out / "render_report.json", "w", encoding="utf-8") as f:

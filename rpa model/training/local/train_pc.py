@@ -115,7 +115,27 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            "2e2": {"steps": 3000, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
            # 2e2rft: the all-in-one kit, 2e2's data plus the self-training answers, one run (2e's chunk 4 spiked at
            # lr 0.08: 0.06 here)
-           "2e2rft": {"steps": 3000, "chunks": 6, "lr": 0.06, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+           "2e2rft": {"steps": 3000, "chunks": 6, "lr": 0.06, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 3jobs: job-by-job answers and the split task (make_round3_data.py, sft_setup.REFINE3_SHARES) with a real
+           # replay of the base SFT mix; rft's gentle lr (earlier rounds lost short-request points), 4 chunks of 500
+           # steps, validation adds held-out job and split rows (OOA_VAL_JOBS), best chunk kept. Its model is marked
+           # as one that can split a request (sft_setup.SPLIT_RECIPES; meta ooa_local.split_task)
+           "3jobs": {"steps": 2000, "chunks": 4, "lr": 0.04, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+# the data step that makes a recipe's own files (train_pc --check names it when they are missing)
+RECIPE_DATA = {"3jobs": "make_round3_data.py"}
+
+
+def mark_split_task(meta, recipe):
+    """A model trained with a recipe that teaches the split task (sft_setup.SPLIT_RECIPES) says so in its meta
+    (ooa_local.recipe, ooa_local.split_task): eval_pc then gives the pack it scores and installs a render_report.json
+    with settings.split, which is how the server knows it may ask this model to split a long request. Other models get
+    no flag, so their packs stay exactly as before."""
+    loc = meta.setdefault("ooa_local", {})
+    if recipe:
+        loc["recipe"] = recipe
+    if recipe in T.SPLIT_RECIPES:
+        loc["split_task"] = True
+    return meta
 
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
@@ -625,8 +645,9 @@ def main(argv=None):
             if data.exists() and (data / "val.jsonl").exists() else ({}, {}, 0, [])
         _gone = T.recipe_missing(stats, a.recipe) if refine and stats else []
         if _gone:                              # the plan would spread their share over the other files
+            how = RECIPE_DATA.get(a.recipe) or f"make_round2e_data.py --round {a.recipe[:3]}"
             problems.append(f"recipe {a.recipe} trains on {T.short_list(_gone)}, missing in {data}: make that data "
-                            f"(make_round2e_data.py --round {a.recipe[:3]}, every step on) and put it in place first")
+                            f"({how}, every step on) and put it in place first")
     done =state.get("done", 0) if state or not colab else int(c_st.get("done", 0) or 0)
     if a.measure:
         done = 0
@@ -776,6 +797,8 @@ def main(argv=None):
         keep_best = bool(state.get("keep_best"))
         if state.get("recipe"):
             env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)
+        if state.get("recipe") in T.SPLIT_RECIPES:
+            env["OOA_VAL_JOBS"] = "1"                  # + the held-out job and split rows (sft_setup.VAL_JOBS_FILES)
         # keep-best: validation before the first and after the last step of every chunk (also on a CPU)
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
                             load_opt, state["base_lrs"], steps_k if keep_best else (100 if gpu else -1),
@@ -863,6 +886,7 @@ def main(argv=None):
     m = json.loads(meta_f.read_text(encoding="utf-8"))
     m["ooa_local"] = {"mode": a.mode, "base": state.get("base"), "steps": a.steps, "chunks": a.chunks, "from": str(src_d8), "from_step": src_step,
                       "seq": a.seq, "data_sig": state.get("data_sig"), "time": time.strftime("%Y%m%d_%H%M%S")}
+    mark_split_task(m, state.get("recipe"))
     meta_f.write_text(json.dumps(m, indent=2), encoding="utf-8")
     state["result"] = str(last)
     write_state(state_f, state)

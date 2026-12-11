@@ -93,7 +93,10 @@ def file_stats(folder, names=None, chars_per_token=CHARS_PER_TOKEN):
 
 # files with their own view cap, whatever the recipe's max_views: the self-training answers are few (hundreds) and
 # checker-proven, so they may be read up to 4 times (with the usual cap of 2 they reach only about 2% of a round)
-FILE_MAX_VIEWS = {"rft_train.jsonl": 4.0}
+FILE_MAX_VIEWS = {"rft_train.jsonl": 4.0,
+                  # the split task's rows are short (a request and its numbered jobs, no context) and it is a format
+                  # the model has never seen: 3 views are cheap and give it 8% of a round from ~20,000 rows
+                  "split_train.jsonl": 3.0}
 
 
 def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS,
@@ -456,6 +459,9 @@ END_FIX = ('print0(f"OOA: micro-batches without a target not run: {_ooa_empty[0]
            '{_ooa_clipped[0]}")\n')
 
 
+VAL_JOBS_FILES = ("val_jobs.jsonl", "val_split.jsonl")     # make_round3_data.py: read only by recipe 3jobs runs
+
+
 def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
     """The code that replaces chat_sft's train / val task lists: one OOADialogues per file with its views."""
     lines = ["import os as _os",
@@ -483,7 +489,12 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
               f" and _os.path.exists({sft_dir + '/val_dataflow.jsonl'!r}) else [])"
               # round 2d: + held-out composed processes (validation family pairs, make_compose_data.py)
               f" + ([OOADialogues({sft_dir + '/val_compose.jsonl'!r})] if _os.environ.get('OOA_VAL_EXTRA') == '1'"
-              f" and _os.path.exists({sft_dir + '/val_compose.jsonl'!r}) else []))"]
+              f" and _os.path.exists({sft_dir + '/val_compose.jsonl'!r}) else [])"
+              # round 3 (train_pc --recipe 3jobs sets OOA_VAL_JOBS=1): + held-out job rows and split-task rows
+              # (make_round3_data.py), so the best chunk is one that learned them; other recipes validate as before
+              + "".join(f" + ([OOADialogues({sft_dir + '/' + v!r})] if _os.environ.get('OOA_VAL_JOBS') == '1'"
+                        f" and _os.path.exists({sft_dir + '/' + v!r}) else [])" for v in VAL_JOBS_FILES)
+              + ")"]
     return "\n".join(lines)
 
 
@@ -751,6 +762,29 @@ REFINE2E2RFT_REPLAY = round(REFINE2E2_REPLAY * 0.9, 6)
 RECIPE_NEEDS = {"2e2": ("compose2e2_train.jsonl", "fix2e2_train.jsonl", "glue2e_train.jsonl", "nearmiss2e_train.jsonl",
                         "reword2e_train.jsonl")}
 RECIPE_NEEDS["2e2rft"] = RECIPE_NEEDS["2e2"]
+# 3jobs (train_pc --recipe 3jobs, make_round3_data.py): a long request is answered job by job (serving
+# request_split.py + Router._split_run). Two new files: jobs_train.jsonl (one job of a longer request, with ALL the
+# earlier jobs' variables in "Variables:", as the server passes them) and split_train.jsonl (the split task: the request
+# -> "Jobs: 1. .. 2. .." or "Jobs: one"). Earlier rounds lost set-1 points (short requests): their replay was 5-9% of
+# the tokens, spread by WANT x tokens, so the 1.5 lakh data-flow rows took most of it and the base SFT files (the short
+# single requests, catalog wording, chat) got almost nothing. Here the base SFT mixture has its own explicit shares
+# (REFINE3_BASE, 40%): every file of the original SFT, in about its proportions in that mix; the rounds' files keep a
+# little (16%) so composing is not traded away, and REFINE3_REPLAY covers whatever else is in the folder.
+REFINE3_BASE = {"synth_train.jsonl": 0.05, "natural_train.jsonl": 0.04, "core_train.jsonl": 0.03,
+                "chains_train.jsonl": 0.03, "combos_train.jsonl": 0.03, "tools_train.jsonl": 0.02,
+                "notask_train.jsonl": 0.02, "scenarios_train.jsonl": 0.02, "targeted_train.jsonl": 0.02,
+                "v5_train.jsonl": 0.04, "beginner_train.jsonl": 0.04, "session_train.jsonl": 0.02,
+                "wording_train.jsonl": 0.02, "clarify_train.jsonl": 0.01, "fix_train.jsonl": 0.01}
+REFINE3_ROUNDS = {"dataflow_big_train.jsonl": 0.04, "compose2e2_train.jsonl": 0.02, "compose_train.jsonl": 0.02,
+                  "glue2e_train.jsonl": 0.01, "nearmiss2e_train.jsonl": 0.01, "reword2e_train.jsonl": 0.01,
+                  "fix2e2_train.jsonl": 0.01, "decomposition_train.jsonl": 0.02, "long_train.jsonl": 0.01,
+                  "business2_train.jsonl": 0.01}
+REFINE3_SHARES = dict({"jobs_train.jsonl": 0.25, "split_train.jsonl": 0.08}, **REFINE3_BASE, **REFINE3_ROUNDS)
+REFINE3_REPLAY = 0.11
+RECIPE_NEEDS["3jobs"] = ("jobs_train.jsonl", "split_train.jsonl")
+# recipes whose model learned the split task: train_pc marks such a model (meta ooa_local.split_task), and eval_pc
+# writes settings.split into the render_report.json of the pack it scores / installs (Router.supports_split)
+SPLIT_RECIPES = ("3jobs",)
 
 
 def recipe_missing(stats, recipe):
@@ -809,6 +843,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2E2_SHARES, REFINE2E2_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "2e2rft":
         views = plan_topup(stats, b, REFINE2E2RFT_SHARES, REFINE2E2RFT_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe == "3jobs":
+        views = plan_topup(stats, b, REFINE3_SHARES, REFINE3_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

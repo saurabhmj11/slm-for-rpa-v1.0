@@ -24,6 +24,12 @@ examples move to nanochat_base/old_model_<date>; the new model goes to nanochat_
 catalog.jsonl + examples.jsonl to rpa/sft/ (where assistant/app.py and start_assistant.bat read them, so the app
 uses the context + plan format). History: nanochat_base/topup_history.jsonl.
 
+The pack's render_report.json (the render settings the server reads beside examples.jsonl: context version, context
+budget, ...) goes to rpa/sft/ with the catalog and examples, so the app gives the installed model the context it was
+scored with. Split task: a model trained with a recipe that teaches it (train_pc.py marks its meta ooa_local.split_task)
+is scored and installed with settings.split = true in that report (Router.supports_split: the server may ask the
+model itself to split a long request); for every other model the report is copied as it is.
+
 A model whose weights are not all finite (nan / inf: a run that went unstable) is never scored or installed: the new
 model is checked first (refused with the reason, exit code 2), a broken start model is left out of the comparison
 and never installed instead, and a broken installed model is not a reference (any finite better model replaces it).
@@ -254,6 +260,68 @@ def summarize(res, ids):
 
 
 # ---------------------------------------------------------------------------------- install
+REPORT = "render_report.json"
+
+
+def model_splits(meta):
+    """True when a model's meta says it was trained on the split task (train_pc.mark_split_task)."""
+    loc = meta.get("ooa_local") if isinstance(meta, dict) else None
+    return bool(isinstance(loc, dict) and loc.get("split_task") is True)
+
+
+def pack_splits(examples):
+    """What the server reads (Router.supports_split, without a backend that says): the render_report.json beside the
+    examples file has settings.split true or totals.split above 0."""
+    if not examples:
+        return False
+    try:
+        r = json.loads((Path(examples).resolve().parent / REPORT).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    st, tot = (r.get("settings"), r.get("totals")) if isinstance(r, dict) else (None, None)
+    n = tot.get("split", 0) if isinstance(tot, dict) else 0
+    return bool(isinstance(st, dict) and st.get("split") is True) or (isinstance(n, int) and n > 0)
+
+
+def write_report(data, dst_dir, split):
+    """The training data's render_report.json into dst_dir (the pack beside its examples.jsonl). split: settings.split
+    = true is written in the copy (a model that learned the split task; the data folder's own report is never changed,
+    so a model trained on it without that recipe gets no flag). Without a report in data: none for an ordinary model
+    (as before), a minimal one that says split for a split model."""
+    src = Path(data) / REPORT
+    dst = Path(dst_dir) / REPORT
+    if not split:
+        if src.exists():
+            shutil.copy2(src, dst)
+        else:
+            dst.unlink(missing_ok=True)       # never another model's report beside this model's examples
+        return dst if src.exists() else None
+    try:
+        rep = json.loads(src.read_text(encoding="utf-8")) if src.exists() else {}
+    except ValueError:
+        rep = {}
+    rep = rep if isinstance(rep, dict) else {}
+    rep.setdefault("settings", {})["split"] = True
+    dst.write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    return dst
+
+
+def split_pack(data, dst_dir):
+    """The new model's pack for scoring when it learned the split task: data's catalog and examples (hard links when
+    the drive allows, else copies: the same name, size and time, so the score cache key stays what it would be) and a
+    render_report.json that says split. -> (catalog, examples)."""
+    dst = Path(dst_dir)
+    dst.mkdir(parents=True, exist_ok=True)
+    for f in ("catalog.jsonl", "examples.jsonl"):
+        (dst / f).unlink(missing_ok=True)
+        try:
+            os.link(Path(data) / f, dst / f)
+        except OSError:
+            shutil.copy2(Path(data) / f, dst / f)
+    write_report(data, dst, True)
+    return dst / "catalog.jsonl", dst / "examples.jsonl"
+
+
 def current_pack(rpa):
     """What the assistant uses now: (model root, catalog, examples or None, prompt format)."""
     rpa = Path(rpa)
@@ -275,7 +343,7 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
         for f in d8.iterdir():
             if re.match(r"(model|meta|optim)_\d+", f.name) or f.name == "action_tokens.json":   # v7: its registry
                 shutil.move(str(f), keep / f.name)
-        for f in ("catalog.jsonl", "examples.jsonl"):
+        for f in ("catalog.jsonl", "examples.jsonl", REPORT):
             if (rpa / "sft" / f).exists():
                 shutil.copy2(rpa / "sft" / f, keep / f)
         log(f"  the previous model (step {old}) and its catalog / examples are kept in {keep}")
@@ -290,6 +358,8 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
     (rpa / "sft").mkdir(exist_ok=True)
     for f in ("catalog.jsonl", "examples.jsonl"):           # the model pack: the context the model was trained with
         shutil.copy2(data / f, rpa / "sft" / f)
+    # its render settings beside them (the server reads context version, context budget and the split flag there)
+    write_report(data, rpa / "sft", model_splits(m))
     tok = info.get("tokenizer")
     if tok and Path(tok).exists():                 # the model's own tokenizer (v6: another one than the old model's)
         for f in ("tokenizer.pkl", "token_bytes.pt", "tokenizer_card.json", "action_tokens.json"):   # v7: + registry
@@ -305,8 +375,8 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
                     keep.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(dst, keep / f)
                 shutil.copy2(Path(tok) / f, dst)
-    log(f"  INSTALLED model_{final_step:06d}.pt + {rpa / 'sft'}/catalog.jsonl, examples.jsonl. Restart the assistant "
-        "to use it.")
+    log(f"  INSTALLED model_{final_step:06d}.pt + {rpa / 'sft'}/catalog.jsonl, examples.jsonl, {REPORT}"
+        + (" (split task: on)" if model_splits(m) else "") + ". Restart the assistant to use it.")
     return d8 / f"model_{final_step:06d}.pt"
 
 
@@ -348,6 +418,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += ["steady", os.environ.get("OOA_STEADY", "0"), "seed", os.environ.get("OOA_SEED_OFFSET", "0")]
     if os.environ.get("OOA_SPLIT", "") in ("0", "1"):    # job-by-job answers (serving/request_split.py) on / off
         parts += ["split", os.environ["OOA_SPLIT"], content_id(Path(rpa) / "serving" / "request_split.py")]
+    if pack_splits(ex):              # the model splits requests itself: never mixed with its scores without that
+        parts += ["split_task", "1"]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
@@ -427,6 +499,10 @@ def compare_main(a):
     if _T.v7_problem(nmeta, tok, new_dir):         # a v7 model: its tokenizer folder must hold its registry
         raise SystemExit("NOT TESTED, NOT INSTALLED: " + _T.v7_problem(nmeta, tok, new_dir))
     shutil.copytree(tok, work / "new" / "tokenizer")
+    ncat, nex = data / "catalog.jsonl", data / "examples.jsonl"
+    if model_splits(nmeta):                      # its pack says split (write_report), as it will once installed
+        ncat, nex = split_pack(data, work / "new_pack")
+        print("  the new model learned the split task: it is scored with settings.split in its render_report.json")
     rows = sample_rows(rpa / "eval", a.per_set)
     ids = [r[0] for r in rows]
     print(f"== scoring on {len(rows)} test requests ({a.per_set or 'all'} per set: sets 1-3 and the beginner set), "
@@ -460,8 +536,8 @@ def compare_main(a):
         for label, (root, cat, ex, fmt, step) in packs.items():
             scores[label] = score_cached(rpa, label + tag, root, cat, ex, fmt, step, rows, ids, a, platform, work)
         # the new model is cached like the others (its copy keeps the file's size and time): a crash loses nothing
-        new = score_cached(rpa, "new model" + tag, work / "new", data / "catalog.jsonl", data / "examples.jsonl",
-                           "context", nstep, rows, ids, a, platform, work)
+        new = score_cached(rpa, "new model" + tag, work / "new", ncat, nex, "context", nstep, rows, ids, a, platform,
+                           work)
         return scores, new
 
     def report(k, scores, new, both):
@@ -546,6 +622,7 @@ def compare_main(a):
         st["finished"], st["installed"] = stamp, rec["installed"]
         Path(a.run_state).write_text(json.dumps(st, indent=1), encoding="utf-8")
     shutil.rmtree(work / "new", ignore_errors=True)
+    shutil.rmtree(work / "new_pack", ignore_errors=True)
     print(json.dumps({k: rec[k] for k in ("old_score", "new_score", "requests", "better", "installed")}))
     return 0
 

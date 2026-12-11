@@ -264,12 +264,14 @@ class FlowGate:
 
 
 def generate(model, prompt_ids, constraint, max_tokens, temperature, top_k, seed, stop_ids, decode, guard=None,
-             first_k=256, flow=False, prefix=""):
+             first_k=256, flow=False, prefix="", deadline=None):
     """Decode one reply with the catalog lock. Returns (ids, stop_reason, n_constrained_steps, n_changed).
+    deadline: time.time() after which decoding stops (reason "time"), as in generate_batch; None: no clock.
     decode(token_id) -> text (used to keep the JSON tracker in step). Sampling matches nanochat's Engine.
     flow=True: stop at once (reason "not a flow") when the reply opens with none of REPLY_STARTS (a request it read as
     chat). The first token is NOT forced to '{': that makes the model invent an unrelated flow for a non-task.
     The lock applies inside the flow JSON only (FlowGate): a plan before "Flow:" is written freely."""
+    import time
     import torch
     from nanochat.engine import KVCache, sample_next_token
     from nanochat.common import COMPUTE_DTYPE
@@ -284,6 +286,9 @@ def generate(model, prompt_ids, constraint, max_tokens, temperature, top_k, seed
     with torch.inference_mode():
         logits = model.forward(torch.tensor([prompt_ids], dtype=torch.long, device=device), kv_cache=cache)[:, -1, :]
         for _ in range(max_tokens):
+            if deadline is not None and time.time() >= deadline:
+                reason = "time"
+                break
             slot = tracker.name_slot() if constraint is not None else None
             if slot is not None:
                 top = torch.topk(logits[0], min(first_k, logits.size(-1))).indices.tolist()

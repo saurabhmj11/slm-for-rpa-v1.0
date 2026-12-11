@@ -167,6 +167,19 @@ for `-ExamplesAB`) and packs `round2b_results.zip` with the logs, scores and `ev
 - Test: `training/local/score_split.py` (installed model, the 153 requests that split, whole vs split, steady) and kit `RUN_SPLIT.ps1` / `READ_ME_SPLIT.txt` (`build_kit.py --round split`). Tests: `serving/test_request_split.py` (in local_check).
 - Not built yet: a model-trained splitter for requests without sequence words (training data could come from compose_flows, which knows every composed request's parts), and a time budget across jobs for the app (Studio waits 180 s).
 
+## Split test + round 3 (11 Dec): job by job ON by default; round-3 kit built
+
+- Split test (installed 2c2, 153 long requests, steady): whole 1 right vs job by job **20 right** (composed 1 -> 20 of 150; 20 gained, 1 lost; needed actions 56% -> 70%; loops 7 -> 1). Median time 16.0 -> 17.3 s, max 58 -> 56 s. 152 of 153 answered as jobs (144 x 2, 8 x 3). `Policy.split_request` is now **True** (OOA_SPLIT=0 turns it off; test_step_builder sets it off for its own tests).
+- Caveat: the composed test requests were built with sequence words, which the rule splitter cuts; real requests often have none. Round 3 teaches the model to split those (below).
+- Round 3 (built by agents, each part adversarially reviewed and fixed; integration checked here):
+  - `training/make_jobs_data.py` (+ tests): job rows (a job with ALL earlier jobs' variables, replaying `_split_run`'s accumulation exactly; from composed parts rebuilt in prefix order, plus rows where job 2 reads what job 1 made) and split rows (`### Jobs` -> `Jobs: 1. ..` / `Jobs: one`; ~70% joined without sequence words; negatives the rule splitter never cuts). Train-tier family pairs only; validation never repeats a training row.
+  - Render: `render_chat` kind "split"; render_dataflow / render_dataset count it. sft_setup recipe `3jobs` (jobs 25%, split 8%, base SFT mix 40%, earlier rounds 16%, replay 11%); train_pc `3jobs` (2,000 steps, 4 chunks, lr 0.04, keep best, validation + held-out job/split rows). A 3jobs model is marked `ooa_local.split_task`; eval_pc installs its pack with `settings.split` so `Router.supports_split()` turns on.
+  - Serving: `NanochatLocal.generate_text` (free text, no flow guard), `Router.supports_split` / `model_split` (only for long requests the rule splitter keeps whole; answer must parse and be faithful: no new words, 90%+ coverage), time budget inside the request's limit, `split_tries` kept out of attempts. `assistant/app.py` `_StatsRecorder` passes `generate_text` through (test added).
+  - `make_round3_data.py` step 4 **refresh**: when sft_render is ctx-v2, the earlier rounds' files (dataflow_big, compose, 2e, 2e2 drills, reword + val files) are rendered again from their records (max 40k each), old files kept in `sft_render/ctxv1_backup`.
+  - Kit `round3_kit.zip` (`RUN_ROUND3.ps1`, `READ_ME_ROUND3.txt`): checks, backup, copy, data, train 3jobs, steady x2 scoring with OOA_SPLIT=1 (margin 5, install), split test, results zip.
+- Tests here: training pytest 178 passed (1 skip) + every training script suite passes; serving 99 pytest + server + split scripts pass; assistant app 24/24, constrained, knowledge, model_backend (torch parts skipped), platform endpoint 12, server access 14, studio contract 8. Not runnable here: test_runner_bridge (needs the platform's reference runner) and test_quantize / NanochatLocal (need torch).
+- Waiting: the laptop's `render_report.json` context_version (ctx-v2 means rounds 2d-2e2 trained on the old layout).
+
 ## Plan
 
 Round 2e plan from the 2d results: `rpa model/notes/ROUND_2E_PLAN.md`. Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).

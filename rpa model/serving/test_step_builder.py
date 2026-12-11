@@ -12,6 +12,17 @@ from test_layers import S, F, CAT                           # noqa: E402
 import step_builder as SB                                   # noqa: E402
 from test_modes import BatchAware                           # noqa: E402
 
+try:
+    import pytest
+
+    @pytest.fixture(autouse=True)
+    def _whole_requests(monkeypatch):
+        """These tests are about the step builder: their long requests are answered whole (no job-by-job split,
+        which is on by default and is tested in test_request_split.py)."""
+        monkeypatch.setenv("OOA_SPLIT", "0")
+except ImportError:                       # run as a script without pytest: __main__ sets the switch
+    pass
+
 # requests written for these tests (none of them is an eval prompt)
 LOOP_REQ = ("For each CSV file in the exports folder, read it and drop the empty rows; then email the team how many "
             "files were merged.")
@@ -549,6 +560,7 @@ def test_now_is_read_once_before_the_loop():
 
 
 if __name__ == "__main__":
+    os.environ["OOA_SPLIT"] = "0"          # as the pytest fixture: whole requests, the step builder's own path
     fails = 0
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

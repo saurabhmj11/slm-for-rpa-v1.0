@@ -428,10 +428,11 @@ class NanochatLocal:
         return max_tokens
 
     def _run(self, text, max_tokens, temperature, seed, guard=None, on_token=None, attempt=0, flow=False, on_plan=None,
-             prefix=None):
+             prefix=None, deadline=None):
         """Stream one reply. Returns the decoded text; details go to self.last_stats (stop: "end", "max_tokens",
-        "loop: <why>", "plan: <why>" when on_plan asked to stop after the plan, "not a flow"). prefix: the start of the
-        reply, given (e.g. a plan and "Flow:"): the model continues it, and the text returned starts with it."""
+        "loop: <why>", "plan: <why>" when on_plan asked to stop after the plan, "not a flow", "time" when deadline
+        passed). prefix: the start of the reply, given (e.g. a plan and "Flow:"): the model continues it, and the text
+        returned starts with it. deadline: time.time() after which decoding stops (None: no clock)."""
         use_guard = self.guard_enabled if guard is None else guard
         prefix = prefix or ""
         g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix,
@@ -448,7 +449,7 @@ class NanochatLocal:
             ids, reason, ncon, nch = C.generate(
                 self.model, prompt, con, max_tokens, temperature, 50, seed,
                 {self.assistant_end, self.bos}, lambda t: self._tok_text[t] or self.tok.decode([t]), g, flow=flow,
-                prefix=prefix)
+                prefix=prefix, deadline=deadline)
             if reason.startswith("loop: ") and g is not None and g.kind == "plan":
                 reason = "plan: " + g.reason
             self.last_stats = {"tokens": len(ids), "stop": reason, "seconds": round(time.time() - t0, 2), "ids": ids,
@@ -464,6 +465,9 @@ class NanochatLocal:
                 reason = "end"
                 break
             out.append(tok)
+            if deadline is not None and time.time() >= deadline:
+                reason = "time"
+                break
             if on_token is not None:
                 on_token(tok)
             if g is not None and g.push(tok):
@@ -540,6 +544,15 @@ class NanochatLocal:
                            "batch": len(stats)}
         return texts
 
+    def generate_text(self, prompt, max_tokens=200, prefix=None, temperature=0.0, seed=1000, deadline=None):
+        """Free text for a task that is not a flow (the split task: "Jobs: ..."). The flow=False path of _run, so the
+        'not a flow' stop never fires and the catalog lock never opens (it needs "{" or "Flow:"); the answer ends at
+        <|assistant_end|>. The window cut (token_budget) still applies and never leaves under MIN_ANSWER. prefix: the
+        answer's given start; the text returned starts with it. temperature 0.0 picks the most likely token.
+        deadline: time.time() at which decoding stops (stop "time"): the token cap alone does not bound the time, and
+        the server must keep a split request inside its own limit."""
+        return self._run(prompt, max_tokens, temperature, seed, prefix=prefix, flow=False, deadline=deadline)
+
     def ask(self, question):
         return self._run(question, 300, 0.2, 1000).strip()
 
@@ -609,11 +622,12 @@ class FakeModel:
     QUESTIONS = {"automate my work": "Which application should the bot work in, and what should it do there?",
                  "do the usual thing": "What is the usual thing: which files or emails, and what should happen to them?"}
 
-    def __init__(self, *a, style="json", script=None, catalog=None, **kw):
+    def __init__(self, *a, style="json", script=None, catalog=None, splits=None, **kw):
         self.info = {"device": "fake", "params_M": 0.0, "step": 0, "source": "fake"}
         self.calls = []
         self.last_stats = {}
         self.style, self.script, self.catalog = style, list(script or []), catalog
+        self.splits = dict(splits or {})
 
     def answer_for(self, request):
         F = _training_module("ooa_format")
@@ -656,6 +670,29 @@ class FakeModel:
             stats.append(dict(self.last_stats))
         self.last_batch_stats = stats
         return texts
+
+    # generate_text's answers to the split task ("<request>\n### Jobs"): request (lower case, no final full stop) ->
+    # its jobs; a request not here is one job ("Jobs: one"). Tests add their own with splits= (or a whole text).
+    SPLITS = {}
+
+    def generate_text(self, prompt, max_tokens=200, prefix=None, temperature=0.0, seed=1000, deadline=None):
+        """As NanochatLocal.generate_text: a split prompt gets its scripted answer (self.splits, then SPLITS: a list
+        of jobs is rendered with render_jobs_answer, a string is returned as written), any other prompt what ask
+        says. The text starts with prefix, as a real model's continuation of it does. deadline is taken (as the real
+        model takes it) and has nothing to cut: the answer is instant."""
+        F = _training_module("ooa_format")
+        self.text_calls = getattr(self, "text_calls", []) + [prompt]
+        text = str(prompt)
+        if text.endswith("\n" + F.JOBS_HEADER):
+            key = " ".join(text[:-len(F.JOBS_HEADER) - 1].lower().split()).rstrip(".")
+            said = {**self.SPLITS, **(getattr(self, "splits", None) or {})}.get(key, [])
+            out = said if isinstance(said, str) else F.render_jobs_answer(said)
+        else:
+            out = self.ask(text)
+        self.last_stats = {"tokens": len(out) // 3, "stop": "end", "seconds": 0.0}
+        if prefix and not out.startswith(prefix):
+            out = prefix + out
+        return out
 
     def ask(self, question):
         q = str(question).lower()

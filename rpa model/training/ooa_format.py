@@ -2625,7 +2625,11 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
     record: {"kind": "flow", "request", "flow"} | {"kind": "fix", "request", "previous", "problems", "flow"} |
             {"kind": "clarify", "request", "question"} |
             {"kind": "rewrite", "request", "flow", "clear"}: a flow row whose answer opens with "Clear request: <clear>"
-            (clear_request(flow) when the record has none).
+            (clear_request(flow) when the record has none) |
+            {"kind": "split", "request", "jobs"}: the split task (jobs_user / render_jobs_answer): the request alone, no
+            context, no variables, no gold dropout and no draws from rng, because the server asks it that way
+            (Router.model_split); one job or none is "Jobs: one", more than MAX_SPLIT_JOBS is unusable (parse_jobs
+            would refuse the answer, so the model must never learn to write it).
     The draws from rng are made in a fixed order (number of examples, variables, shuffle), so a seed reproduces a
     dataset.
     A row that does not fit (row_fits) is rendered again with a smaller context (down to the required actions only); the
@@ -2645,8 +2649,15 @@ def render_chat(record, catalog, action_index, example_index=None, rng=None, k=D
     if context_chars is None:
         context_chars = context_for(window_of(max_tokens))
     kind, request = record.get("kind"), str(record.get("request") or "").strip()
-    if not request or kind not in ("flow", "fix", "clarify", "rewrite"):
+    if not request or kind not in ("flow", "fix", "clarify", "rewrite", "split"):
         return None
+    if kind == "split":
+        jobs = record.get("jobs")
+        if not isinstance(jobs, list) or len(jobs) > MAX_SPLIT_JOBS \
+                or any(not isinstance(j, str) or not j.strip() for j in jobs):
+            return None
+        return {"messages": [{"role": "user", "content": jobs_user(request)},
+                             {"role": "assistant", "content": render_jobs_answer(jobs)}]}
     if isinstance(record.get("think"), bool):
         think = record["think"]
     u = rng.random()

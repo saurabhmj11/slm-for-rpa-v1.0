@@ -20,8 +20,10 @@
 Run:  python ooa_server.py --catalog catalog.jsonl --platform PLATFORM_REPO --policy policy.json [--local nanochat]
                            [--examples examples.jsonl] [--prompt-format auto|plain|context] [--port 8080]
                            [--mode auto|fast|smart|ultra|none]
-Local backend: any object with generate(prompt, attempt) -> str (see backends.py). Escalation: Anthropic Messages API
-(env ANTHROPIC_API_KEY) or an OpenAI-compatible endpoint (policy escalate_url / escalate_model / escalate_key_env).
+Local backend: any object with generate(prompt, attempt) -> str (see backends.py); one that also has
+generate_text(prompt, max_tokens, prefix, temperature, seed, deadline) -> str and was trained on the split task cuts
+long requests into jobs (Router.model_split). Escalation: Anthropic Messages API (env ANTHROPIC_API_KEY) or an
+OpenAI-compatible endpoint (policy escalate_url / escalate_model / escalate_key_env).
 Default policy is LOCAL-ONLY and stores nothing.
 """
 import argparse, copy, inspect, json, os, re, sys, time, threading
@@ -98,9 +100,11 @@ class Policy:
     step_time: float = 60.0              # seconds the step builder may take: its generations are cut then and no
                                          # second wave starts after STEP_WAVE_SHARE of it, so the single answer
                                          # always has the rest of the mode's time (0: only the mode's own limits)
-    split_request: bool = False          # a long request that names its jobs one after another ("... . Then ...")
+    split_request: bool = True           # a long request that names its jobs one after another ("... . Then ...")
                                          # is answered job by job and the answers joined (request_split.py,
-                                         # Router._split_run); OOA_SPLIT=1 / 0 overrides it (scoring A/B)
+                                         # Router._split_run); OOA_SPLIT=1 / 0 overrides it (scoring A/B). On since
+                                         # the 11 Dec split test: composed 1 -> 20 of 150 right (20 gained, 1 lost),
+                                         # needed actions 56% -> 70%, median time 16 -> 17 s
 
     @classmethod
     def load(cls, path=None):
@@ -194,6 +198,44 @@ def choose_mode(request, rewrite=False, has_variables=False):
         return "fast", "a short, simple request"
     why = "a loop" if f["loop"] else "a condition" if f["condition"] else f"{f['clauses']} parts"
     return "smart", why
+
+
+# The model splitter (Router.model_split): a long request that request_split.py cannot cut (no sequence words) is
+# given to the model as the split task (ooa_format.jobs_user -> "Jobs: ..."), when the model was trained on it.
+# SPLIT_PREFIX: the answer's given start. "Jobs" and not "Jobs:" or "Jobs:\n": the tokenizer cuts "Jobs:\n1." into
+# "Jobs" + ":\n" + ... and "Jobs: one" into "Jobs" + ":" + " one", so only "Jobs" is a start both answers share; the
+# model still chooses whether to split at all.
+SPLIT_PREFIX = "Jobs"
+SPLIT_TOKENS, SPLIT_TOKENS_MAX = 40, 800   # the jobs answer re-cuts the request: about 2 tokens per word, + numbers
+# Time (the app, never OOA_STEADY): a split request may not run past its own limit (the mode's time_limit, capped by
+# the caller's deadline + HARD_GRACE; Studio waits 180 s). The jobs get SPLIT_SHARE of it, so a failed split still
+# leaves the whole answer the rest; each job gets an even share of what is left, and a job with less than
+# MIN_JOB_SECONDS ends the split (the request is answered whole).
+SPLIT_SHARE = 0.75
+MIN_JOB_SECONDS = 8.0
+
+
+def wants_model_split(request):
+    """Whether a request is long enough to ask the model to split it: choose_mode's long-process test (5+ clauses or
+    more than 60 words). The split costs one more generation and an answer per job; short requests are mostly right
+    whole (about 90%) and long ones almost never (about 1%), and that is exactly the line auto uses for ultra."""
+    f = F.request_features(request)
+    return f["clauses"] >= AUTO_LONG_CLAUSES or f["words"] > AUTO_LONG_WORDS
+
+
+def takes_deadline(fn):
+    """Whether a backend's generate_text can be told when to stop (a `deadline` argument): under a time limit the
+    split call is only made when it can be cut there, since its token cap alone does not bound its time."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "deadline" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
+def split_tokens(request):
+    """max_tokens for the jobs answer of a request: small, but room to write it all again with the numbers."""
+    return min(SPLIT_TOKENS_MAX, SPLIT_TOKENS + 2 * len(str(request).split()))
 
 
 PII = [(re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"), "[EMAIL]"),
@@ -357,6 +399,8 @@ class Router:
 
     _plan_only = False                 # _team_answer: a plan that stops for parts is not built (_steps_then_single)
     _in_split = False                  # a job of a split request (Router._split_run): never split again
+    _job_deadline = None               # a job of a split request: no new attempt starts after this (time.time()) ...
+    _job_hard = None                   # ... and a generation still running is cut at this (Router._split_run)
 
     def __init__(self, catalog, platform, policy, local=None, cloud=None, examples=None, prompt_format=None, mode=None):
         """mode: the mode a request runs in when it names none (auto | fast | smart | ultra; None: the policy's own
@@ -385,6 +429,7 @@ class Router:
         self.default_mode = mode
         self.trained_rewrite = self._trained_rewrite(examples) if self.examples is not None else False
         self.trained_think = self._trained_think(examples) if self.examples is not None else False
+        self.trained_split = self._trained_split(examples) if self.examples is not None else False
         self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
         self._trace = None           # per moded request: the graph trace the team graph adds its hops to
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
@@ -497,6 +542,81 @@ class Router:
         st, tot = r.get("settings") if isinstance(r, dict) else None, r.get("totals") if isinstance(r, dict) else None
         n = tot.get("think", 0) if isinstance(tot, dict) else 0
         return bool(isinstance(st, dict) and st.get("think")) or (isinstance(n, int) and n > 0)
+
+    @staticmethod
+    def _trained_split(examples):
+        """True when the model pack's training data had split-task rows (render_report.json beside the example index:
+        settings.split is True, or totals.split > 0)."""
+        f = Path(examples).resolve().parent / "render_report.json"
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        st, tot = r.get("settings") if isinstance(r, dict) else None, r.get("totals") if isinstance(r, dict) else None
+        n = tot.get("split", 0) if isinstance(tot, dict) else 0
+        return bool(isinstance(st, dict) and st.get("split") is True) or (isinstance(n, int) and n > 0)
+
+    def supports_split(self):
+        """Whether the local model can split a request into jobs (the split task, Router.model_split): its backend
+        writes free text (generate_text) and says so (info["split"]), or its training data had split rows. A backend
+        without generate_text never splits: its generate would stop a "Jobs:" answer as not a flow."""
+        if not callable(getattr(self.local, "generate_text", None)):
+            return False
+        info = getattr(self.local, "info", None)
+        if isinstance(info, dict) and isinstance(info.get("split"), bool):
+            return info["split"]
+        return bool(getattr(self, "trained_split", False))
+
+    def model_split(self, request):
+        """The jobs the local model cuts a request into, or None. Kept only when the answer parses
+        (ooa_format.parse_jobs), has 2 to MAX_SPLIT_JOBS jobs of request_split.MIN_WORDS words or more, and only
+        re-cuts the request (ooa_format.jobs_faithful: no invented words, nothing dropped); anything else (one job,
+        a cut or free-text answer, a job the model made up) is None and the request is answered whole."""
+        return self._model_split(request)[0]
+
+    def _model_split(self, request, deadline=None):
+        """(jobs or None, why in plain words, the backend's stats): model_split with the reason, for the attempts.
+        deadline: time.time() by which the answer must be written (given to generate_text); an answer that ends at
+        or after it is "out of time" and not used, as a cut list of jobs may leave work out."""
+        fn = getattr(self.local, "generate_text", None)
+        if not callable(fn):
+            return None, "the backend writes no free text", {}
+        kw = {"deadline": deadline} if deadline is not None else {}
+        try:
+            text = fn(F.jobs_user(request), max_tokens=split_tokens(request), prefix=SPLIT_PREFIX, temperature=0.0,
+                      seed=1000, **kw)
+        except Exception as e:  # noqa: BLE001  (a failed split only means: answer whole)
+            return None, f"the split call failed: {e}", {}
+        stats = getattr(self.local, "last_stats", None) or {}
+        stats = {k: stats[k] for k in ("tokens", "stop", "seconds") if k in stats}
+        if deadline is not None and (time.time() >= deadline or stats.get("stop") == "time"):
+            return None, "out of time", stats
+        jobs = F.parse_jobs(text)
+        if jobs is None:
+            return None, "the answer is not a list of jobs", stats
+        if not jobs:
+            return None, "the model said it is one job", stats
+        if not 2 <= len(jobs) <= F.MAX_SPLIT_JOBS:
+            return None, f"{len(jobs)} jobs", stats
+        if any(len(j.split()) < RS.MIN_WORDS for j in jobs):
+            return None, "a job is too short to be one", stats
+        if not F.jobs_faithful(request, jobs):
+            return None, "the jobs do not re-cut the request (words added or left out)", stats
+        return jobs, "ok", stats
+
+    def split_budget(self, chosen, deadline, t0):
+        """time.time() by which a split request must be answered, or None (no limit: OOA_STEADY scoring, or neither a
+        mode time_limit nor a caller's deadline): the chosen mode's time_limit from t0, capped by the caller's
+        deadline + HARD_GRACE, the same hard limit _run gives one answer."""
+        if steady():
+            return None
+        ends = []
+        limit = self.policy.for_mode(chosen).time_limit if chosen in MODES else self.policy.time_limit
+        if limit:
+            ends.append(t0 + limit)
+        if deadline is not None:
+            ends.append(deadline + HARD_GRACE)
+        return min(ends) if ends else None
 
     def supports_think(self):
         """Whether the local model writes thinking answers (Understand / Facts / Missing / Steps / Check before the
@@ -1253,37 +1373,99 @@ class Router:
         requests in different modes never share settings; auto picks the mode (choose_mode). The result says which
         mode ran ("mode", "mode_asked", "mode_reason") and which agents ran, with their times ("agents")."""
         mode = mode or self.default_mode
-        if mode and not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
-            jobs = RS.split_request(request)
-            if len(jobs) >= 2:
-                res = self._split_run(request, jobs, assistant, existing, deadline, mode)
-                if res is not None:
-                    return res
-        if mode:
-            if mode not in MODE_NAMES:
-                raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
-            chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
-                                       has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
-            r = copy.copy(self)
-            r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
-            r._mode = {"mode": chosen, "asked": mode, "why": why}
-            return r._run(request, system, assistant, existing, full_user, deadline)
-        return self._run(request, system, assistant, existing, full_user, deadline)
+        if not mode:
+            return self._run(request, system, assistant, existing, full_user, deadline)
+        if mode not in MODE_NAMES:
+            raise ValueError(f"unknown mode {mode!r}: one of {', '.join(MODE_NAMES)}")
+        t0 = time.time()
+        chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
+                                   has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
+        calls, notes, end = [], [], None
+        if not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
+            end = self.split_budget(chosen, deadline, t0)
+            res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes)
+            if res is not None:
+                return res
+        r = copy.copy(self)
+        r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
+        r._mode = {"mode": chosen, "asked": mode, "why": why}
+        if (calls or notes) and end is not None:   # the split spent time: the whole answer keeps to the request's limit
+            r._job_deadline = r._job_hard = end
+        res = r._run(request, system, assistant, existing, full_user, deadline)
+        if calls:
+            res["attempts"] = calls + list(res.get("attempts") or [])
+        if notes:
+            res["split_tries"] = notes
+        return res
 
-    def _split_run(self, request, jobs, assistant, existing, deadline, mode):
+    def _try_split(self, request, assistant, existing, deadline, mode, end, t0, calls, notes):
+        """The split path of run: the rule splitter first (request_split.py: sequence words, no model); a long request
+        it cannot cut goes to the model splitter when the model was trained for it (supports_split,
+        wants_model_split). The jobs are answered by _split_run within SPLIT_SHARE of the time left to `end`. The
+        result says who cut it ("split_by": "rule" | "model"); None: answer the request whole.
+        calls collects the model's split call (a real generation, so it joins the result's "attempts"); notes the
+        split's other records (a split that failed or ran out of time, a split call not made), which go to the
+        result's "split_tries" only: "attempts" counts calls (eval_pc's "calls"), and a rule split that failed made
+        none of its own that the whole answer keeps.
+        Time: the split call must finish while two jobs still fit before `until` (it is given that deadline and its
+        answer is dropped if it ends later); a backend that cannot be told when to stop is not asked under a limit."""
+        until = t0 + SPLIT_SHARE * (end - t0) if end is not None else None
+        jobs, by = RS.split_request(request), "rule"
+        if len(jobs) < 2:
+            if not (self.supports_split() and wants_model_split(request)):
+                return None
+            ask_by = until - 2 * MIN_JOB_SECONDS if until is not None else None
+            if ask_by is not None and ask_by <= time.time():
+                notes.append({"source": "split_model", "ok": False, "jobs": 0, "why": "out of time"})
+                return None
+            if ask_by is not None and not takes_deadline(self.local.generate_text):
+                notes.append({"source": "split_model", "ok": False, "jobs": 0,
+                              "why": "the backend cannot stop the split call in time"})
+                return None
+            t = time.time()
+            jobs, why, stats = self._model_split(request, deadline=ask_by)
+            calls.append({"source": "split_model", "ok": jobs is not None, "jobs": len(jobs or []), "why": why,
+                          **stats, "seconds": round(time.time() - t, 2)})
+            if jobs is None:
+                return None
+            by = "model"
+        res = self._split_run(request, jobs, assistant, existing, deadline, mode, until=until, log=notes)
+        if res is None:
+            if not notes or notes[-1].get("source") != "split":     # (an out-of-time stop is logged already)
+                notes.append({"source": "split", "ok": False, "jobs": len(jobs)})
+            notes[-1]["split_by"] = by
+            return None
+        res["split_by"] = by
+        res["attempts"] = calls + list(res.get("attempts") or [])
+        return res
+
+    def _split_run(self, request, jobs, assistant, existing, deadline, mode, until=None, log=None):
         """A long request answered job by job (request_split.split_request): each job is a request of its own in the
         same mode (auto picks per job), with the variables of the jobs before it given as the open agent's variables,
         so it reads what they made; the answers are linked (a job's input named like what an earlier job made is that
         variable: ooa_format.link_part_variables), joined in order (ooa_format.merge_flows) and checked as one flow.
         None when a job gets no verified flow or the joined flow fails the checker: the request is then answered
-        whole, as before."""
+        whole, as before.
+        until: time.time() by which all jobs must be done (None: no limit, OOA_STEADY). Each job may start new
+        attempts for an even share of what is left and is cut at the latest when only MIN_JOB_SECONDS per later job
+        remain; a share under MIN_JOB_SECONDS ends the split (None, and log gets a "split" entry "out of time")."""
         t0 = time.time()
         sub = copy.copy(self)
         sub._in_split = True
         have = [dict(v) for v in existing or [] if isinstance(v, dict)]
         flows, tried, plan = [], [], []
         for n, job in enumerate(jobs, 1):
-            r = sub.run(job, assistant=False, existing=have, deadline=deadline, mode=mode)
+            one = sub
+            if until is not None:
+                now, left = time.time(), len(jobs) - n + 1
+                share = (until - now) / left
+                if share < MIN_JOB_SECONDS:
+                    if log is not None:
+                        log.append({"source": "split", "ok": False, "jobs": len(jobs), "job": n, "why": "out of time"})
+                    return None
+                one = copy.copy(sub)
+                one._job_deadline, one._job_hard = now + share, until - MIN_JOB_SECONDS * (left - 1)
+            r = one.run(job, assistant=False, existing=have, deadline=deadline, mode=mode)
             tried += [dict(t, job=n) if isinstance(t, dict) else t for t in r.get("attempts") or []]
             if not r.get("verified"):
                 return None
@@ -1319,6 +1501,10 @@ class Router:
             # the caller's deadline was set when the request arrived (time spent queued for the model counts): a
             # running generation is never cut later than HARD_GRACE seconds after it (Studio waits 180 s)
             hard = min(hard, asked_by + HARD_GRACE)
+        if self._job_deadline is not None:      # a job of a split request, or the whole answer after a split
+            deadline = min(deadline, self._job_deadline) if deadline is not None else self._job_deadline
+        if self._job_hard is not None:
+            hard = min(hard, self._job_hard) if hard is not None else self._job_hard
         tried = []
         ctx = FG.Ctx(r=self, request=request, system=system, assistant=assistant, existing=existing,
                      full_user=full_user, t0=t0, tried=tried, errors=[], plan=[], failed=None, hard=hard,

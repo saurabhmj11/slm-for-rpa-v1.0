@@ -40,3 +40,23 @@ class NanochatBackend:
         seqs, _ = self.engine.generate_batch(tokens, num_samples=1, max_tokens=self.max_new_tokens,
                                              temperature=self.base_temp + 0.3 * attempt, top_k=50, seed=1000 + attempt)
         return self.tok.decode(seqs[0][len(tokens):])
+
+    def generate_text(self, prompt, max_tokens=200, prefix=None, temperature=0.0, seed=1000, deadline=None):
+        """Free text (the split task), as model_backend.NanochatLocal.generate_text: the same chat turn as generate,
+        the given prefix added to the answer's start, and returned with it. Streamed token by token so decoding can
+        stop at deadline (time.time()): the server keeps a split request inside its own limit."""
+        import time
+        conv = {"messages": [{"role": "user", "content": prompt}, {"role": "assistant", "content": ""}]}
+        tokens = self.tok.render_for_completion(conv) + (self.tok.encode(prefix) if prefix else [])
+        stop = {self.tok.encode_special("<|assistant_end|>"), self.tok.get_bos_token_id()}
+        out = []
+        stream = self.engine.generate(tokens, num_samples=1, max_tokens=max_tokens, temperature=temperature,
+                                      top_k=50, seed=seed)
+        for column, _ in stream:
+            if column[0] in stop:
+                break
+            out.append(column[0])
+            if deadline is not None and time.time() >= deadline:
+                break
+        stream.close()
+        return (prefix or "") + self.tok.decode(out)

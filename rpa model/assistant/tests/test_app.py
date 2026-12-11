@@ -377,6 +377,21 @@ def test_parallel_builds_are_serialised():
     assert res == [200] * 4
 
 
+
+def test_recorder_passes_the_split_call_through():
+    """The model splitter (Router.supports_split / model_split) works through the app's stats wrapper."""
+    rec = STATE["app"].recorder
+    assert callable(getattr(rec, "generate_text", None))
+    n = len(rec.stats)
+    out = rec.generate_text("read a.csv and keep the paid rows, and email them to boss@x.com\n### Jobs",
+                            max_tokens=50, prefix="Jobs:")
+    assert isinstance(out, str) and len(rec.stats) == n + 1
+
+    class NoText:
+        info = {}
+    assert getattr(A._StatsRecorder(NoText()), "generate_text", None) is None
+
+
 if __name__ == "__main__":
     setup()
     failed = 0
