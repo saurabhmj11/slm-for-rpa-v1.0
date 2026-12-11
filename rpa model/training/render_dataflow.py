@@ -54,8 +54,11 @@ def main(argv=None):
     new_index = F.ExampleIndex.from_flows([(r["request"], r["flow"]) for r in idx_recs if r.get("flow") is not None])
     ex_index = F.ExampleIndex(base + new_index.rows)
     print(f"{len(recs)} records ({fixes} given a missing open/save), example index {len(ex_index)} rows "
-          f"({len(new_index)} new) in {time.time() - t0:.0f}s")
-    opts = dict(answer_format=rep["answer_format"], gold_dropout=rep["gold_dropout"], dropout_frac=tuple(rep["dropout_frac"]))
+          f"({len(new_index)} new) in {time.time() - t0:.0f}s, context {rep.get('context_version') or F.CONTEXT_V1}")
+    # the same context layout as the base render (and as the server, which reads it from render_report): a render that
+    # does not say it is ctx-v1. Before 11 Dec this was not passed, so these rows were always ctx-v1.
+    opts = dict(answer_format=rep["answer_format"], gold_dropout=rep["gold_dropout"], dropout_frac=tuple(rep["dropout_frac"]),
+                context_version=rep.get("context_version") or F.CONTEXT_V1)
     k, vr, mc, mt = rep["k"], rep["variables_rate"], rep["max_chars"], rep["max_tokens"]
     rng = random.Random(f"{rep['seed']}:{a.name}")
     out = Path(a.out_dir)

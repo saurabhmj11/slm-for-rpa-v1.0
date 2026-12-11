@@ -1679,6 +1679,73 @@ def split_user(content):
     return request_of(t), []
 
 
+# ---------------------------------------------------------------------------------------------- split task
+# A separate task (record kind "split"): the request, then JOBS_HEADER, no context; the answer lists the jobs the
+# request asks for, in order, each a request of its own, or says it is one job. serving/request_split.py cuts requests
+# that use sequence words; the model is asked only for long requests that do not (Router.model_split).
+#   user:       <request on one line>\n### Jobs
+#   assistant:  Jobs:\n1. <job>\n2. <job>          or          Jobs: one
+JOBS_HEADER = "### Jobs"
+JOBS_HEAD = "Jobs:"
+JOBS_ONE = "Jobs: one"
+MAX_SPLIT_JOBS = 4
+_STOP_WORDS = set("""a an the and or then to of in on at for from with by into onto it its them their this that these
+those is are be as if else when each every all any some me my our us we i you your please pls kindly also next after
+finally first last just only so do does done can could would will need want ke ki ka ko me mein se aur phir fir hai""".split())
+
+
+def jobs_user(request):
+    """The user turn of the split task."""
+    return " ".join(str(request).split()) + "\n" + JOBS_HEADER
+
+
+def render_jobs_answer(jobs):
+    """The split task's answer: 'Jobs: one' for a single job, else 'Jobs:' and the jobs numbered from 1."""
+    jobs = [" ".join(str(j).split()) for j in jobs or [] if str(j).strip()]
+    if len(jobs) < 2:
+        return JOBS_ONE
+    return JOBS_HEAD + "\n" + "\n".join(f"{n}. {j}" for n, j in enumerate(jobs, 1))
+
+
+def parse_jobs(text):
+    """The jobs of a split answer: [] for 'Jobs: one', [job, ...] for a numbered list (numbers 1, 2, ... in order, at
+    most MAX_SPLIT_JOBS, no empty job), None for anything else (an answer that is cut, renumbered or free text)."""
+    t = str(text or "").split("<|assistant_end|>")[0].strip()
+    if t.startswith(JOBS_ONE) and t[len(JOBS_ONE):].strip() in ("", "."):
+        return []
+    if not t.startswith(JOBS_HEAD):
+        return None
+    lines = [l.strip() for l in t[len(JOBS_HEAD):].strip().splitlines() if l.strip()]
+    jobs = []
+    for n, line in enumerate(lines, 1):
+        m = re.match(r"^(\d+)\.\s+(\S.*)$", line)
+        if not m or int(m.group(1)) != n:
+            return None
+        jobs.append(m.group(2).strip())
+    if not 2 <= len(jobs) <= MAX_SPLIT_JOBS:
+        return None
+    return jobs
+
+
+def _content_words(text):
+    return [w for w in re.findall(r"[a-z0-9]+", str(text).lower()) if w not in _STOP_WORDS and len(w) > 1]
+
+
+def jobs_faithful(request, jobs, cover=0.9):
+    """True when jobs only re-cut the request: every content word of every job is in the request (nothing invented),
+    and the jobs together hold at least `cover` of the request's content words (nothing dropped)."""
+    if not jobs:
+        return False
+    have = set(_content_words(request))
+    used = set()
+    for j in jobs:
+        words = _content_words(j)
+        if not words or any(w not in have for w in words):
+            return False
+        used |= set(words)
+    return len(used) >= cover * len(have) if have else False
+
+
 # ---------------------------------------------------------------------------------------------- assistant turn
 def parse_answer(text, expand=False, catalog=None, request=None, known=()):
     """{"kind": "flow"|"question"|"reply", "plan": [lines], "flow_text": str|None, "question": str|None, "text": str}.
