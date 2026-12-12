@@ -199,6 +199,10 @@ Two "round 3" tracks exist. RL on joined requests (another session): `rpa model/
 
 - `rpa model/notes/ROUND_4_PLAN.md`: a judged design (3 approaches, 2 judges; the laptop-first one won). Data: wired job rows (job B reads job A's result), a request grammar for splitter rows without sequence words, state rows ("done so far" -> next job or stop), fix rows from the model's own failures. Reward v4: graph-based (actions F1, data-flow wiring, structure, order, per-job minimum, exact) with penalties for padding, repeats, loop count and silent repairs; blocking audit before any GPU use. Training: strict rejection sampling (exact only, shortest), then optional DPO from checker-ranked pairs. Step 0 is the round-3 kit as the control.
 
+## Round 3 on Google Colab (12 Dec): notebook for when the laptop is away
+
+- `rpa model/training/local/launch/round3_colab.ipynb` (made by `make_round3_colab.py`): RUN_ROUND3.ps1's steps as cells, run by `training/local/colab_round3.py` (check, prepare, data, train, score, split, pack). The v7 folder is on the owner's Drive (path typed in cell 1; no Drive id in the repo). Colab works on a copy on its own disk; `local_run` is linked to Drive (chunks and scores kept as they are written); the data folders go back to Drive after the data step, the installed model after scoring (the d8 folder exactly). Free T4: float32 (`OOA_DTYPE`; v7 overflows in float16). The code comes from this branch (public repo clone). Tests: `training/local/test_colab_round3.py` (fake Drive tree).
+
 ## Plan
 
 Round 2e plan from the 2d results: `rpa model/notes/ROUND_2E_PLAN.md`. Step-by-step plan from 8 Dec: `rpa model/notes/PLAN_DEC_2026.md` (2d results -> speed without retraining -> data round 2e -> int8 test -> MVP readiness -> pilot -> round 3 on GPU).
