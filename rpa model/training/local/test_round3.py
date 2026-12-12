@@ -299,6 +299,12 @@ def test_round3_kit_lists_its_script_and_modules():
     ps = (HERE / "launch" / "RUN_ROUND3.ps1").read_text(encoding="utf-8")
     assert '"--recipe", "3jobs"' in ps and '$env:OOA_SPLIT = "1"' in ps and "score_split.py" in ps
     assert "--margin" in ps and "--install" in ps and "round3_results" in ps
+    # a PC without a GPU: -CpuOnly skips every nvidia-smi call and lets train_pc use the CPU; SETUP_PC makes the .venv
+    assert "[switch]$CpuOnly" in ps and '$TrainArgs += "--allow-cpu"' in ps
+    assert "if (-not $script:HasGpu) {" in ps and "} elseif (-not $FullSpeed) {" in ps     # safe mode: GPU only
+    assert "if (Get-Command nvidia-smi -ErrorAction SilentlyContinue)" in ps and "-and $script:HasGpu" in ps
+    setup = (HERE / "launch" / "SETUP_PC.ps1").read_text(encoding="utf-8")
+    assert "download.pytorch.org/whl/cpu" in setup and "-m venv" in setup and "SETUP_PC.ps1" in K.KITS["round3"][1]
 
 
 

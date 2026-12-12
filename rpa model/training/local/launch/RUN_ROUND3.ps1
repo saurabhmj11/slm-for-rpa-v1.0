@@ -22,7 +22,8 @@ param(
     [int]$SplitMinutes = 120,    # split test: at most this long per run (2 runs)
     [int]$Margin = 5,            # more right answers (of 289) needed in EVERY scoring run to install
     [int]$Workers = 2,           # CPU processes for the data step and scoring (more is faster but hotter)
-    [switch]$FullSpeed           # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
+    [switch]$FullSpeed,          # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
+    [switch]$CpuOnly             # a PC without an NVIDIA GPU: everything on the CPU (training takes 1-3 days, not 2 h)
 )
 $ErrorActionPreference = "Continue"
 if (Test-Path -LiteralPath $Kit) { $Kit = (Resolve-Path -LiteralPath $Kit).ProviderPath.TrimEnd('\') }
@@ -41,7 +42,7 @@ function End-Safe {
     if ($script:Locked) { & nvidia-smi -rgc 2>&1 | Out-Null; $script:Locked = $false; Write-Host "GPU clock cap removed" }
 }
 function Stop-Run([string]$msg) { End-Safe; Write-Host "`nSTOPPED: $msg" -ForegroundColor Red; exit 1 }
-function Cool([int]$s) { if (-not $FullSpeed) { Write-Host "cooling down $s s ..."; Start-Sleep -Seconds $s } }
+function Cool([int]$s) { if (-not $FullSpeed -and $script:HasGpu) { Write-Host "cooling down $s s ..."; Start-Sleep -Seconds $s } }
 function Write-Step([string]$msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Save-Eval([string]$name) {
     $EvalDir = Join-Path $Rpa "local_run\eval"
@@ -77,9 +78,19 @@ if ($missing.Count) {
               "`nIf the v7 folder is somewhere else, run: powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1 -Kit `"<folder that holds rpa model>`"")
 }
 if (-not (Get-ChildItem -LiteralPath $D8 -Filter "model_*.pt" -ErrorAction SilentlyContinue)) { Stop-Run "no model_*.pt in $D8" }
-$gpu = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null
-if (-not $gpu) { Stop-Run "no NVIDIA GPU found (nvidia-smi). Plug in the charger and check the driver." }
-Write-Host "GPU: $gpu"
+$gpu = $null
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { $gpu = & nvidia-smi --query-gpu=name --format=csv,noheader 2>$null }
+$script:HasGpu = [bool]$gpu
+if (-not $script:HasGpu -and -not $CpuOnly) {
+    Stop-Run ("no NVIDIA GPU found (nvidia-smi). On a laptop: plug in the charger and check the driver. On a PC " +
+              "without a GPU: run again with -CpuOnly (training then takes about 1-3 days on the CPU).")
+}
+if ($script:HasGpu) { Write-Host "GPU: $gpu" }
+else {
+    $Cpu = [Environment]::ProcessorCount
+    Write-Host "CPU only ($Cpu CPU threads): data about 1-2 h, training about 1-3 DAYS, scoring about 6-10 h." -ForegroundColor Yellow
+    Write-Host "Keep the PC on and awake; a stop continues where it was (finished chunks are kept)." -ForegroundColor Yellow
+}
 Write-Host "folder: $Rpa"
 $busy = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match "train_pc\.py|eval_pc\.py|score_layers\.py|score_split\.py|make_big_dataflow\.py|make_compose_data\.py|make_round2e_data\.py|make_round3_data\.py|make_jobs_data\.py|make_rft_data\.py|oracle_check\.py|bench_int8\.py|rl_pc\.py|rl_probe\.py|action_tf_probe\.py|score_trainfit\.py|round3_gate\.py|replay_forensics\.py|make_heldout\.py|assistant.app\.py" }
@@ -93,12 +104,13 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 # what the last crashes were, the driver, the GPU timeout setting (packed for us)
 $Info = Join-Path $Out "system_info.txt"
 "== $(Get-Date -Format s)" | Out-File -LiteralPath $Info -Append -Encoding utf8
-& nvidia-smi --query-gpu=name,driver_version,temperature.gpu,power.limit --format=csv 2>&1 | Out-File -LiteralPath $Info -Append -Encoding utf8
+if ($script:HasGpu) { & nvidia-smi --query-gpu=name,driver_version,temperature.gpu,power.limit --format=csv 2>&1 | Out-File -LiteralPath $Info -Append -Encoding utf8 }
+else { "no GPU: CPU only ($([Environment]::ProcessorCount) threads)" | Out-File -LiteralPath $Info -Append -Encoding utf8 }
 $tdr = (Get-ItemProperty "HKLM:\System\CurrentControlSet\Control\GraphicsDrivers" -Name TdrDelay -ErrorAction SilentlyContinue).TdrDelay
 "TdrDelay: $(if ($tdr) { $tdr } else { 'not set (Windows default 2 s)' })" | Out-File -LiteralPath $Info -Append -Encoding utf8
 Get-WinEvent -FilterHashtable @{LogName = 'System'; Id = 1001, 41} -MaxEvents 10 -ErrorAction SilentlyContinue |
     Format-List TimeCreated, Id, Message | Out-File -LiteralPath $Info -Append -Encoding utf8
-if (-not $tdr) { Write-Host "note: TdrDelay is not set: long GPU work can trip the 2-second driver timeout (crash 0x116)" -ForegroundColor Yellow }
+if ($script:HasGpu -and -not $tdr) { Write-Host "note: TdrDelay is not set: long GPU work can trip the 2-second driver timeout (crash 0x116)" -ForegroundColor Yellow }
 
 # safe mode: GPU clock cap (needs an Administrator window), a temperature log every 15 s that survives a crash,
 # cool-down pauses between heavy steps and between training chunks; a logger or clock cap left by a run that was
@@ -108,8 +120,10 @@ Get-CimInstance Win32_Process -Filter "Name='nvidia-smi.exe'" -ErrorAction Silen
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
          [Security.Principal.WindowsBuiltInRole]::Administrator)
-if ($admin) { & nvidia-smi -rgc 2>&1 | Out-Null }
-if (-not $FullSpeed) {
+if ($admin -and $script:HasGpu) { & nvidia-smi -rgc 2>&1 | Out-Null }
+if (-not $script:HasGpu) {
+    $env:OOA_CHUNK_PAUSE = "0"                    # no GPU to cool down; the CPU keeps a thread free for Windows
+} elseif (-not $FullSpeed) {
     if ($admin) {
         $r = & nvidia-smi -lgc 300,1500 2>&1
         if ($LASTEXITCODE -eq 0) { $script:Locked = $true; Write-Host "safe mode: GPU clock capped at 1500 MHz" }
@@ -186,6 +200,7 @@ if (-not $SkipTrain) {
     Cool 120
     $TrainArgs = @("training\local\train_pc.py", "--mode", "refine", "--recipe", "3jobs", "--start-from", "pc",
                    "--data", "train_data\sft_render")
+    if (-not $script:HasGpu) { $TrainArgs += "--allow-cpu" }      # -CpuOnly: train_pc refuses the CPU unless told
     Write-Step "4/7 checking the training plan"
     & $Py @TrainArgs --check
     if ($LASTEXITCODE -ne 0) { Stop-Run "the check did not end with READY (see the lines marked ! above)" }
@@ -209,7 +224,8 @@ if (-not $SkipTrain) {
                 Remove-Item -LiteralPath (Join-Path $Out "eval_round3\$m") -ErrorAction SilentlyContinue
             }
         }
-        Write-Step "4/7 training recipe 3jobs from step $cur (2,000 steps in 4 chunks, about 1.5-2 hours; charger in, lid open)"
+        $TrainTime = if ($script:HasGpu) { "about 1.5-2 hours; charger in, lid open" } else { "on the CPU: about 1-3 DAYS; keep the PC on and awake" }
+        Write-Step "4/7 training recipe 3jobs from step $cur (2,000 steps in 4 chunks, $TrainTime)"
         Write-Host "Watch: 'validation bpb after chunk N' should go DOWN from the start value."
         & $Py @TrainArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out "train_round3.txt") -Append
         $rc = $LASTEXITCODE

@@ -45,7 +45,7 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "all": ("all_kit", ("RUN_ALL.ps1", "READ_ME_ALL.txt")),
         "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt")),
         "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt")),
-        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt"))}
+        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
