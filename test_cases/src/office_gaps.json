@@ -1,0 +1,12 @@
+[
+ "AD stale-account audit: find users with no logon in 90+ days (active_directory/search or run_query), report them and disable them",
+ "Access review: export the members of AD or Entra groups to Excel and mail each owner for recertification (active_directory/get_group_members, entra_user_groups)",
+ "Mover / department transfer: update the AD user's details and manager (update_user_details), swap AD and Okta groups (remove_user_from_group), change the Entra department",
+ "Rehire: re-enable a disabled AD account (enable_user) or reactivate or unsuspend an Okta user",
+ "AD password-expiry reminders: email users whose password expires within N days",
+ "Microsoft 365 / Entra onboarding: create the Entra user (entra_create_user) and add it to groups (entra_add_group_member); today only AD and Okta creation is covered",
+ "Scheduled cloud cost control: stop dev EC2 or Azure VMs at night and start them in the morning (aws_ec2/stop_instances, azure_vm/stop_vm, get_vm_status); EBS snapshots (aws_ec2/create_snapshot)",
+ "Port or app monitoring beyond ping: check that a TCP port such as SQL 1433 or RDP 3389 is open (network/port_open, check_port) or poll SNMP, and alert",
+ "Ticket SLA follow-up: find aging or breached Jira or ServiceNow tickets, then comment on, transition or escalate them (jira/search, jira/transition, servicenow/query)",
+ "Server process housekeeping: list or kill a hung process (system/list_processes), or restart a server out of hours (system/restart), with a check afterwards"
+]
