@@ -1,0 +1,683 @@
+"""Reward training, the safe kind for a small model: rejection-sampling self-training (RFT / expert iteration).
+
+    python training/local/make_rft_data.py [--n 800] [--k 8] [--minutes 240] [--records FILE ...]
+                                           [--prompts FILE ...] [--rule strict|superset] [--pairs 5000]
+
+The installed model writes --k answers to each of --n prompts (the app's own prompt, sampled at --temperature), every
+answer is scored, and one answer per prompt may be kept as a training row. The model is then fine-tuned on its own
+answers, mixed with replay so nothing else is forgotten.
+
+Keep rules (--rule):
+  strict (default; round 3 stage 3c, notes/ROUND_4_PLAN.md C step 4): reward_v4 scores every answer, and an answer
+      is kept only when V == 1 (variables, read-after-write, no dead output, every needed given variable read),
+      exact == 1 (every step aligned both ways, wiring, nesting and order right), |a| <= |g| real steps, as many
+      loops as the gold, no duplicate run (reward_v4 counts runs of 2) and it ended on its own. The shortest kept
+      answer of a prompt is the row. When fewer than --min-kept prompts keep one, prompts with none fall back to an
+      answer whose real action sequence EQUALS the gold's (V == 1, ended, same loop count), never to a superset of
+      the gold. Prompts whose answers all pass are easy: at most --easy-share (25%) of the rows.
+  superset (the rule before round 3): the old reward (rl_setup.reward), kept when the flow is valid and has every
+      needed action in order (recall 1, extra steps allowed); the best by solved, reward, shortness.
+Failed answers (ended, not kept) go to train_data/rft/failures.jsonl in make_own_fix.py's --samples format (G4 fix
+rows from the model's own failures): {"user", "request", "answers", "gold" (reward_v4 gold), "source"}.
+--pairs N (round 3 stage 3d, DPO, only used if loops or overrun persist) writes train_data/rft/dpo_pairs.jsonl:
+  sample pairs   chosen = the kept answer (else the gold answer), rejected = an answer to the same prompt whose
+                 reward_v4 R is at least PAIR_MARGIN below the chosen's and whose failure has a label
+  short anchors  ANCHOR_SHARE of the pairs: the gold answer of a short prompt vs one code corruption of it (gen_fix
+                 kinds), labelled by reward_v4 the same way
+  row: {"prompt", "chosen", "rejected", "chosen_R", "rejected_R", "label", "problems", "kind", "chosen_from", "i",
+  "source"}.
+Retrain (recipe of the kit, 1 epoch): kept rows 40% (rft_train.jsonl), own fix rows 20% (make_own_fix on
+failures.jsonl), 4jobs replay 40% (RETRAIN_SHARES; written into report.json).
+
+Prompts: --prompts FILE: job / state records ({"request", "flow" (the target block) or "stop", "variables", "done"
+and "given" for a state row, "parts", "glue_edges"}; make_jobs_data / wire_flows / make_state_rows output). A state
+row's user turn is the serving Router.prompt with the state block (request_split.state_block), a job row's with its
+given variables, exactly as served. Without --prompts: neutral records ({"request", "flow"}) from --records (default:
+round 2e's composed processes and the 2c2 single processes), 70% composed. Never close to a test prompt
+(rl_setup.LeakCheck).
+
+Resumable: every prompt's answers are appended to train_data/rft/samples.jsonl as they finish; a stopped run
+continues. Writes train_data/sft_render/rft_train.jsonl and train_data/rft/report.json (+ failures / pairs)."""
+import argparse
+import copy
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TRAINING = HERE.parent
+for p in (HERE, TRAINING):
+    sys.path.insert(0, str(p))
+import make_big_dataflow as MB    # noqa: E402  (log, read_jsonl, write_jsonl, count_lines)
+
+COMPOSED_SHARE = 0.7
+RULES = ("strict", "superset")
+EASY_SHARE = {"strict": 0.25, "superset": 0.3}
+MIN_KEPT = 300                     # strict rows below this: prompts with none fall back to an equal real sequence
+PAIR_MARGIN = 0.25                 # a rejected answer's R is at least this far below the chosen's
+ANCHOR_SHARE = 0.30                # short-anchor pairs (gold vs one code corruption) of all pairs
+ANCHOR_MAX_REAL = 6                # a short anchor's gold has at most this many real steps (and one part)
+ANCHOR_KINDS = ("dup_block", "drop_last", "drop_loop", "unwire", "drop_required", "wrong_input", "swap_action",
+                "drop_session")
+RETRAIN_SHARES = {"rft_train.jsonl (kept)": 0.40, "own fix rows (make_own_fix --samples failures.jsonl)": 0.20,
+                  "4jobs replay": 0.40}
+RETRAIN_EPOCHS = 1
+SAMPLES_FORMAT = "rft-2"           # samples rows keep the reward_v4 gold, ended and tokens per answer
+V4_FIELDS = ("total", "label", "V", "exact", "actions", "gold_actions", "loops", "gold_loops", "duplicates", "ended",
+             "solved", "kind", "answer_kind")
+
+
+def read_rows(path):
+    """JSONL rows; a line cut off by a crash (window closed, power) is skipped, so a rerun redoes that request."""
+    out = []
+    if not Path(path).exists():
+        return out
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def pick_requests(rpa, files, n, seed, log=MB.log):
+    """Up to n records with a flow, COMPOSED_SHARE of them composed ("compose:" source), test-close ones out."""
+    import rl_setup as RL
+    leak = RL.LeakCheck([], RL.eval_prompts(str(Path(rpa) / "eval")))
+    rng = random.Random(seed)
+    comp, single, seen = [], [], set()
+    for f in files:
+        if not Path(f).exists():
+            log(f"   (no {f})")
+            continue
+        for r in MB.read_jsonl(f):
+            req = " ".join(str(r.get("request") or "").split())
+            if not req or not isinstance(r.get("flow"), dict) or RL.norm(req) in seen:
+                continue
+            seen.add(RL.norm(req))
+            (comp if str(r.get("source", "")).startswith("compose:") else single).append(r)
+    rng.shuffle(comp)
+    rng.shuffle(single)
+    want_c = int(n * COMPOSED_SHARE)
+
+    def first_ok(pool, k):            # the leak check compares with every test prompt: only as many as needed
+        out_ = []
+        for r in pool:
+            if len(out_) >= k:
+                break
+            if leak.ok(r["request"]):
+                out_.append(r)
+        return out_
+    c_ok = first_ok(comp, n)
+    s_ok = first_ok(single, n)
+    out = c_ok[:want_c] + s_ok[:n - want_c]
+    if len(out) < n:                 # one group short: fill from the other
+        out += (c_ok[want_c:] + s_ok[n - want_c:])[:n - len(out)]
+    rng.shuffle(out)
+    out = out[:n]
+    nc = sum(1 for r in out if str(r.get("source", "")).startswith("compose:"))
+    log(f"   {len(out)} requests: {nc} composed (long), {len(out) - nc} single"
+        + (" -- no composed records found: run the 2d or 2e data step first" if not nc else ""))
+    return out
+
+
+def _prompt_key(r):
+    return (" ".join(str(r.get("request") or "").split()).lower(), json.dumps(r.get("done") or [], sort_keys=True),
+            bool(r.get("stop")))
+
+
+def pick_prompts(rpa, files, n, seed, log=MB.log, leak=None):
+    """Up to n job / state records (a flow to write, or a state row's stop), test-close requests out, no repeats."""
+    if leak is None:
+        import rl_setup as RL
+        leak = RL.LeakCheck([], RL.eval_prompts(str(Path(rpa) / "eval")))
+    rng = random.Random(seed)
+    pool, seen = [], set()
+    for f in files:
+        if not Path(f).exists():
+            log(f"   (no {f})")
+            continue
+        for r in MB.read_jsonl(f):
+            if not str(r.get("request") or "").strip():
+                continue
+            if not (isinstance(r.get("flow"), dict) and r["flow"].get("steps")) and not r.get("stop"):
+                continue
+            k = _prompt_key(r)
+            if k in seen:
+                continue
+            seen.add(k)
+            pool.append(r)
+    rng.shuffle(pool)
+    out, ok = [], {}
+    for r in pool:
+        if len(out) >= n:
+            break
+        req = r["request"]
+        if req not in ok:
+            ok[req] = leak.ok(req)
+        if ok[req]:
+            out.append(r)
+    st = sum(1 for r in out if r.get("kind") == "continue" or "done" in r)
+    log(f"   {len(out)} prompts: {st} state rows ({sum(1 for r in out if r.get('stop'))} stop), {len(out) - st} job rows")
+    return out
+
+
+def _ends_with_newline(path):
+    """False when the file's last line was cut off (a crash mid-write): the next row then starts on a new line."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        if fh.tell() == 0:
+            return True
+        fh.seek(-1, 2)
+        return fh.read(1) == b"\n"
+
+
+def keep_best(scored, k):
+    """(best sample or None, number correct) for one request's scored samples [(reward dict, text)]: the rule before
+    round 3 (--rule superset): valid and every needed action in order (extra steps allowed)."""
+    good = [(sc, t) for sc, t in scored if sc.get("kind") == "flow" and sc.get("valid") and sc.get("recall", 0) >= 1.0]
+    if not good:
+        return None, 0
+    best = max(good, key=lambda x: (x[0].get("solved", False), x[0]["total"], -len(x[1])))
+    return best, len(good)
+
+
+# ---------------------------------------------------------------------------------------------- strict rule (v4)
+def v4_gold_of(rec, cat=None):
+    """(reward_v4 gold dict, gold answer text) of a record: a neutral flow record, a job row (given "variables") or a
+    state row (kind "continue": the target block's flow, or the stop); (None, None) without a flow or a stop."""
+    import ooa_format as F
+    state = rec.get("kind") == "continue" or "done" in rec
+    g = {"kind": "continue" if state else "flow", "request": rec.get("request") or ""}
+    for k in ("variables", "given", "parts", "glue_edges", "glue_steps"):
+        if rec.get(k):
+            g[k] = copy.deepcopy(rec[k])
+    g0 = rec.get("gold") if isinstance(rec.get("gold"), dict) else {}
+    for k in ("parts", "glue_edges"):
+        if not g.get(k) and g0.get(k):
+            g[k] = copy.deepcopy(g0[k])
+    if state and rec.get("stop"):
+        import reward_v4 as V
+        g.update(stop=True, answer=V.STOP_TEXT)
+        return g, V.STOP_TEXT
+    flow = rec.get("flow")
+    if isinstance(flow, str):
+        try:
+            flow = json.loads(flow)
+        except ValueError:
+            flow = None
+    if not isinstance(flow, dict) or not flow.get("steps"):
+        return None, None
+    flow = copy.deepcopy(flow)
+    if cat:
+        try:
+            import repair as RP          # as rl_setup.gold_of: the gold is the session-fixed flow
+            RP.session_fix(flow, cat)
+        except Exception:
+            pass
+    g["flow"] = flow
+    return g, (F.render_flow_answer(flow, cat, F.ANSWER_COMPACT) if cat else None)
+
+
+def v4_summary(r):
+    """The reward_v4 fields kept per answer in samples.jsonl."""
+    out = {k: r[k] for k in V4_FIELDS if k in r}
+    out["problems"] = list(r.get("problems") or [])[:4]
+    return out
+
+
+def score_v4(gold, text, ended=True, tokens=0):
+    """reward_v4 summary of one answer (an answer the reader cannot follow is a wrong answer, never a stop)."""
+    import reward_v4 as V
+    try:
+        return v4_summary(V.reward(gold, text, ended=ended, tokens=tokens or 0))
+    except Exception as ex:
+        return {"total": 0.0, "label": "no_flow", "V": 0, "exact": 0.0, "ended": 1.0 if ended else 0.0,
+                "problems": ["unreadable: " + str(ex)[:80]]}
+
+
+def strict_ok(v):
+    """ROUND_4_PLAN C step 4: V == 1, exact == 1, |a| <= |g|, L_a == L_g, dup == 0 and ended. A state row's stop
+    answer (no flow terms) counts when reward_v4 calls it solved."""
+    if not v or not v.get("ended"):
+        return False
+    if "exact" not in v or v.get("kind") in ("question", "split") or (v.get("kind") == "state" and "V" not in v):
+        return bool(v.get("solved")) and v.get("label", "ok") == "ok"
+    return (v.get("V") == 1 and float(v.get("exact") or 0.0) >= 1.0
+            and int(v.get("actions", 1 << 30)) <= int(v.get("gold_actions", -1))
+            and v.get("loops") == v.get("gold_loops") and not v.get("duplicates"))
+
+
+def _size(text, tokens):
+    return (int(tokens or 0) or len(text) // 3, len(text))
+
+
+def keep_strict(v4s, texts, tokens=None):
+    """(index of the shortest answer that passes strict_ok, or None; how many pass)."""
+    tokens = tokens or [0] * len(texts)
+    ok = [i for i, v in enumerate(v4s) if strict_ok(v)]
+    if not ok:
+        return None, 0
+    return min(ok, key=lambda i: _size(texts[i], tokens[i])), len(ok)
+
+
+def real_sequence(gold, text):
+    """(answer's real actions, gold's real actions) as reward_v4 reads them; (None, gold's) when the answer holds no
+    flow."""
+    import reward_v4 as V
+    G = V.prepare(gold)
+    g_seq = [G.graph.act[i] for i in G.graph.real] if G.graph is not None else []
+    try:
+        ans, raw, _full, _ = V.read_answer(text, G.request, G.known)
+    except Exception:
+        return None, g_seq
+    if ans.get("kind") != "flow" or not isinstance(raw, dict):
+        return None, g_seq
+    A = V.Graph(raw, set(G.given))
+    return [A.act[i] for i in A.real], g_seq
+
+
+def equal_ok(gold, v, text):
+    """The fallback: V == 1, ended, the gold's loop count, and the answer's real action sequence is the gold's
+    (alternatives as reward_v4 allows them) -- equal, never a superset."""
+    import reward_v4 as V
+    if not v or not v.get("ended") or v.get("V") != 1 or v.get("loops") != v.get("gold_loops"):
+        return False
+    a, g = real_sequence(gold, text)
+    return a is not None and len(a) == len(g) and bool(g) and all(V.same_action(x, y) for x, y in zip(a, g))
+
+
+def keep_equal(gold, v4s, texts, tokens=None):
+    tokens = tokens or [0] * len(texts)
+    ok = [i for i, v in enumerate(v4s) if equal_ok(gold, v, texts[i])]
+    return (min(ok, key=lambda i: _size(texts[i], tokens[i])) if ok else None), len(ok)
+
+
+def _answer(text):
+    return str(text).split("<|assistant_end|>")[0].strip()
+
+
+def _row(user, text):
+    return {"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": _answer(text)}]}
+
+
+def cap_easy(hard, easy, share, rng):
+    """hard + at most `share` of the result from easy (shuffled)."""
+    easy = list(easy)
+    rng.shuffle(easy)
+    cap = int(len(hard) * share / max(1e-9, 1 - share))
+    return hard + easy[:cap], max(0, len(easy) - cap)
+
+
+def select_strict(samples, easy_share=EASY_SHARE["strict"], min_kept=MIN_KEPT, seed=2026):
+    """(training rows, failures rows, report) from samples rows with "v4" scores (strict rule, see the module doc).
+    A sample row: {"i", "user", "gold_v4", "texts", "v4", "ended"?, "tokens"?, "source"?}."""
+    hard, easy, failures, rest = [], [], [], []
+    rep = {"prompts": 0, "strict_kept": 0, "equal_kept": 0, "pass_at_1": 0, "pass_at_k": 0, "failed_answers": 0}
+    for s in samples:
+        if "v4" not in s or not s.get("texts"):
+            continue
+        rep["prompts"] += 1
+        v4s, texts = s["v4"], s["texts"]
+        toks = s.get("tokens") or [0] * len(texts)
+        best, n_ok = keep_strict(v4s, texts, toks)
+        rep["pass_at_1"] += bool(v4s and strict_ok(v4s[0]))
+        if best is not None:
+            rep["pass_at_k"] += 1
+            rep["strict_kept"] += 1
+            (easy if n_ok == len(texts) else hard).append(_row(s["user"], texts[best]))
+        else:
+            rest.append(s)
+        failed = [t for t, v in zip(texts, v4s) if v.get("ended") and not strict_ok(v)]
+        rep["failed_answers"] += len(failed)
+        if failed and s.get("gold_v4") and (s["gold_v4"].get("flow") or s["gold_v4"].get("stop")):
+            failures.append({"i": s.get("i"), "user": s["user"], "request": s["gold_v4"].get("request"),
+                             "answers": failed, "gold": s["gold_v4"], "source": s.get("source", ""),
+                             "labels": [v.get("label") for v in v4s if v.get("ended") and not strict_ok(v)]})
+    fallback = []
+    if rep["strict_kept"] < min_kept:               # too few: an equal real sequence, never a superset
+        for s in rest:
+            if not (s.get("gold_v4") or {}).get("flow"):
+                continue
+            best, _ = keep_equal(s["gold_v4"], s["v4"], s["texts"], s.get("tokens"))
+            if best is not None:
+                fallback.append(_row(s["user"], s["texts"][best]))
+        rep["equal_kept"] = len(fallback)
+    rng = random.Random(seed)
+    rows, dropped = cap_easy(hard + fallback, easy, easy_share, rng)
+    rng.shuffle(rows)
+    rep.update(hard_kept=len(hard), easy_kept=len(easy) - dropped, easy_dropped=dropped, rows=len(rows),
+               failure_prompts=len(failures), easy_share=easy_share, min_kept=min_kept)
+    n = max(1, rep["prompts"])
+    rep["pass_at_1"] = round(rep["pass_at_1"] / n, 4)
+    rep["pass_at_k"] = round(rep["pass_at_k"] / n, 4)
+    return rows, failures, rep
+
+
+def select_superset(samples, easy_share=EASY_SHARE["superset"], seed=2026):
+    """The rule before round 3 (keep_best on the old reward's "scores")."""
+    hard, easy, n_req, any_right, first_right = [], [], 0, 0, 0
+    for s in samples:
+        if "scores" not in s:
+            continue
+        n_req += 1
+        scored = list(zip(s["scores"], s["texts"]))
+        first_right += bool(scored and scored[0][0].get("valid") and scored[0][0].get("recall", 0) >= 1.0)
+        best, n_good = keep_best(scored, len(scored))
+        if best is None:
+            continue
+        any_right += 1
+        (easy if n_good == len(scored) else hard).append(_row(s["user"], best[1]))
+    rng = random.Random(seed)
+    rows, dropped = cap_easy(hard, easy, easy_share, rng)
+    rng.shuffle(rows)
+    rep = {"prompts": n_req, "pass_at_1": round(first_right / max(1, n_req), 4),
+           "pass_at_k": round(any_right / max(1, n_req), 4), "hard_kept": len(hard),
+           "easy_kept": len(easy) - dropped, "easy_dropped": dropped, "rows": len(rows), "easy_share": easy_share}
+    return rows, rep
+
+
+# ---------------------------------------------------------------------------------------------- DPO pairs
+def _corrupt(flow, kind, gold, cat, rng):
+    """One gen_fix corruption of a copy of flow (None when the kind does not apply)."""
+    import gen_fix as GF
+    f = copy.deepcopy(flow)
+    try:
+        if kind in GF.G4:
+            done = GF.G4[kind][0](f, cat, rng, gold)
+        elif kind in GF.CORRUPT:
+            done = GF.CORRUPT[kind][0](f, cat, rng)
+        else:
+            return None
+    except Exception:
+        return None
+    if done is None or not f.get("steps") or f == flow:
+        return None
+    return f
+
+
+def anchor_pair(s, cat, rng, margin=PAIR_MARGIN, kinds=ANCHOR_KINDS, tries=6):
+    """A short-anchor pair for one sample row: its gold answer vs one code corruption whose reward_v4 R is at least
+    margin lower and whose failure has a label; None when no corruption qualifies."""
+    import ooa_format as F
+    gold = s.get("gold_v4") or {}
+    if not gold.get("flow"):
+        return None
+    good = s.get("gold_text") or F.render_flow_answer(gold["flow"], cat, F.ANSWER_COMPACT)
+    gv = score_v4(gold, good, True, 0)
+    order = list(kinds)
+    rng.shuffle(order)
+    for kind in order[:tries]:
+        f = _corrupt(gold["flow"], kind, gold, cat, rng)
+        if f is None:
+            continue
+        bad = F.render_flow_answer(f, cat, F.ANSWER_COMPACT)
+        bv = score_v4(gold, bad, True, 0)
+        if bv.get("label", "ok") != "ok" and bv.get("total", 1.0) <= gv.get("total", 0.0) - margin:
+            return {"prompt": s["user"], "chosen": _answer(good), "rejected": bad, "chosen_R": gv.get("total"),
+                    "rejected_R": bv.get("total"), "label": bv.get("label"), "problems": bv.get("problems", []),
+                    "kind": "anchor", "corruption": kind, "chosen_from": "gold", "i": s.get("i"),
+                    "short": is_short(gold), "source": s.get("source", "")}
+    return None
+
+
+def is_short(gold):
+    """A short anchor prompt: one job (no parts, or one) and at most ANCHOR_MAX_REAL real steps."""
+    if not gold or not gold.get("flow") or len([p for p in gold.get("parts") or () if p]) > 1:
+        return False
+    import ooa_reward as R
+    return sum(1 for a in R.actions_of(gold["flow"]) if not a.startswith("core/")) <= ANCHOR_MAX_REAL
+
+
+def sample_pair(s, cat=None, margin=PAIR_MARGIN):
+    """chosen = the prompt's shortest strict-kept answer (else its gold answer), rejected = the best-scoring labelled
+    failure at least margin below it; None when there is none."""
+    import ooa_format as F
+    gold = s.get("gold_v4") or {}
+    v4s, texts = s.get("v4") or [], s.get("texts") or []
+    best, _ = keep_strict(v4s, texts, s.get("tokens"))
+    if best is not None:
+        chosen, cv, src = _answer(texts[best]), v4s[best], "kept"
+    else:
+        if gold.get("stop"):
+            chosen = gold.get("answer")
+        elif gold.get("flow") and (s.get("gold_text") or cat):
+            chosen = s.get("gold_text") or F.render_flow_answer(gold["flow"], cat, F.ANSWER_COMPACT)
+        else:
+            return None
+        cv, src = score_v4(gold, chosen, True, 0), "gold"
+    cR = float(cv.get("total", 0.0))
+    bad = [(float(v.get("total", 0.0)), -len(t), t, v) for t, v in zip(texts, v4s)
+           if v.get("label") not in (None, "ok") and float(v.get("total", 0.0)) <= cR - margin]
+    if not bad:
+        return None
+    r, _, t, v = max(bad, key=lambda x: (x[0], x[1]))
+    return {"prompt": s["user"], "chosen": _answer(chosen), "rejected": _answer(t), "chosen_R": round(cR, 4),
+            "rejected_R": round(r, 4), "label": v.get("label"), "problems": v.get("problems", []), "kind": "sample",
+            "chosen_from": src, "i": s.get("i"), "source": s.get("source", "")}
+
+
+def make_pairs(samples, cat, n_pairs, seed=2026, margin=PAIR_MARGIN, anchor_share=ANCHOR_SHARE):
+    """(pairs, report): up to (1 - anchor_share) x n_pairs sample pairs, then short anchors for anchor_share of all."""
+    rng = random.Random(seed)
+    rows = [s for s in samples if "v4" in s and s.get("texts")]
+    rng.shuffle(rows)
+    want_s = int(round(n_pairs * (1 - anchor_share)))
+    out = []
+    for s in rows:
+        if len(out) >= want_s:
+            break
+        p = sample_pair(s, cat, margin)
+        if p:
+            out.append(p)
+    want_a = int(round(len(out) * anchor_share / max(1e-9, 1 - anchor_share))) if out else int(n_pairs * anchor_share)
+    want_a = min(want_a, n_pairs - len(out))
+    short = [s for s in rows if is_short(s.get("gold_v4"))]
+    short_ids = {id(s) for s in short}
+    pool = short + [s for s in rows if id(s) not in short_ids and (s.get("gold_v4") or {}).get("flow")]
+    anchors = []
+    for s in pool:
+        if len(anchors) >= want_a:
+            break
+        p = anchor_pair(s, cat, rng, margin)
+        if p:
+            anchors.append(p)
+    pairs = out + anchors
+    rng.shuffle(pairs)
+    labels = {}
+    for p in pairs:
+        labels[p["label"]] = labels.get(p["label"], 0) + 1
+    return pairs, {"pairs": len(pairs), "sample_pairs": len(out), "anchor_pairs": len(anchors),
+                   "anchor_short": sum(1 for p in anchors if p.get("short")),
+                   "margin": margin, "labels": labels}
+
+
+# ---------------------------------------------------------------------------------------------- scoring
+def rescore(s, rule, v4=False):
+    """Fill the scores a samples row lacks for this rule (reward_v4 for strict or v4=True, the old reward for
+    superset), e.g. a row sampled under the other rule; True when something was added."""
+    texts = s.get("texts") or []
+    ended = s.get("ended") or [True] * len(texts)
+    toks = s.get("tokens") or [0] * len(texts)
+    added = False
+    if (rule == "strict" or v4) and "v4" not in s and s.get("gold_v4"):
+        s["v4"] = [score_v4(s["gold_v4"], t, e, k) for t, e, k in zip(texts, ended, toks)]
+        added = True
+    if rule == "superset" and "scores" not in s and s.get("gold_old"):
+        import rl_setup as RL
+        s["scores"] = [_old_score(RL, s["gold_old"], t, e, k) for t, e, k in zip(texts, ended, toks)]
+        added = True
+    return added
+
+
+def _old_score(RL, gold, text, ended, tokens):
+    try:
+        return RL.reward({k: v for k, v in gold.items() if k != "reward"}, text, ended=ended, tokens=tokens or 0)
+    except Exception as ex:          # one answer the checker cannot read is a wrong answer, never a stop
+        return {"kind": "error", "valid": False, "solved": False, "recall": 0.0, "total": 0.0, "error": str(ex)[:120]}
+
+
+def user_of(rec, prompt_fn):
+    """The served user turn of a record: Router.prompt(request), with a job row's given variables and a state
+    row's state block (request_split.state_block) as the server builds them."""
+    variables = [v for v in rec.get("variables") or [] if isinstance(v, dict)]
+    if rec.get("kind") == "continue" or "done" in rec:
+        import request_split as RS
+        block = RS.state_block(rec.get("done") or [], rec.get("variables") or [], rec.get("given") or ())
+        return prompt_fn(rec["request"], existing=variables, state=block)
+    if variables:
+        return prompt_fn(rec["request"], existing=variables)
+    return prompt_fn(rec["request"])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rpa", default=str(MB.RPA_DEFAULT))
+    ap.add_argument("--n", type=int, default=800, help="prompts")
+    ap.add_argument("--k", type=int, default=8, help="answers per prompt")
+    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--minutes", type=float, default=240, help="stop sampling after this long (what is done is kept)")
+    ap.add_argument("--records", nargs="*", default=None, help="neutral flow records (without --prompts)")
+    ap.add_argument("--prompts", nargs="*", default=None, help="job / state records (round 3 stage 3c)")
+    ap.add_argument("--rule", choices=RULES, default="strict", help="strict (reward_v4, ROUND_4_PLAN C4) or superset "
+                                                                    "(the rule before round 3)")
+    ap.add_argument("--easy-share", type=float, default=None, help="at most this share of kept rows from prompts "
+                                                                   "whose answers all pass (default 0.25 strict, 0.3 "
+                                                                   "superset)")
+    ap.add_argument("--min-kept", type=int, default=MIN_KEPT, help="strict: fewer kept rows than this turns on the "
+                                                                    "equal-real-sequence fallback")
+    ap.add_argument("--pairs", type=int, default=0, help="DPO pairs to write (0: none; the plan's 3d uses 5000)")
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--device", default=None, help="cuda / cpu (default: the GPU when there is one)")
+    a = ap.parse_args(argv)
+    easy_share = EASY_SHARE[a.rule] if a.easy_share is None else a.easy_share
+    t0 = time.time()
+    rpa = Path(a.rpa)
+    work = rpa / "train_data" / "rft"
+    work.mkdir(parents=True, exist_ok=True)
+    sft = rpa / "train_data" / "sft_render"
+    files = a.prompts or a.records or [str(rpa / "train_data" / "round2e" / "records.jsonl"),  # 2e's composed (if run)
+                                       str(rpa / "train_data" / "compose" / "records.jsonl"),  # 2d's composed
+                                       str(rpa / "train_data" / "dataflow_big" / "train_records.jsonl")]
+    for p in (rpa / "training", rpa / "serving", rpa / "assistant"):
+        sys.path.insert(0, str(p))
+    import eval_pc as E
+    import rl_setup as RL
+    root, cat_path, ex_path, fmt = E.current_pack(rpa)
+    schema = rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json"
+    RL.configure(str(cat_path), str(schema))
+    RL._reward_v4()                    # reward_v4 on the pack's catalog
+    cat = {json.loads(l)["id"]: json.loads(l) for l in open(cat_path, encoding="utf-8") if l.strip()}
+
+    req_f = work / "requests.jsonl"
+    meta_f = work / "requests_meta.json"
+    meta = json.dumps({"n": a.n, "seed": a.seed, "records": [str(f) for f in files], "prompts": bool(a.prompts)})
+    if req_f.exists() and (not meta_f.exists() or meta_f.read_text(encoding="utf-8") != meta):
+        req_f.unlink()                    # another --n or other record files: pick again (old answers go too)
+    if not req_f.exists():
+        if a.prompts:
+            MB.log(f"[1/4] picking {a.n} job / state prompts (none close to a test prompt)")
+            MB.write_jsonl(req_f, pick_prompts(rpa, files, a.n, a.seed))
+        else:
+            MB.log(f"[1/4] picking {a.n} requests (70% composed, none close to a test prompt)")
+            MB.write_jsonl(req_f, pick_requests(rpa, files, a.n, a.seed))
+        meta_f.write_text(meta, encoding="utf-8")
+    recs = read_rows(req_f)
+    prompt_fn = RL.router_prompter(str(cat_path), str(rpa / "platform"), str(ex_path) if ex_path else None,
+                                   str(rpa / "serving"))
+
+    samples_f = work / "samples.jsonl"
+    # answers belong to one model and one request list: another installed model (or new requests) starts over
+    stamp = json.dumps([E.file_id(p) for p in sorted((Path(root) / "chatsft_checkpoints" / "d8").glob("model_*.pt"))]
+                       + [E.file_id(req_f), a.k, a.temperature, SAMPLES_FORMAT])
+    stamp_f = work / "samples_stamp.json"
+    if not stamp_f.exists() or stamp_f.read_text(encoding="utf-8") != stamp:
+        samples_f.unlink(missing_ok=True)
+        stamp_f.write_text(stamp, encoding="utf-8")
+    done = {r["i"] for r in read_rows(samples_f) if "i" in r}
+    if len(done) < len(recs):
+        import torch
+        from model_backend import NanochatLocal
+        dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+        local = NanochatLocal(root, str(rpa / "nanochat"), source="sft", device=dev, catalog=str(cat_path))
+        MB.log(f"[2/4] the installed model (step {local.info.get('step')}, {dev}) writes {a.k} answers to "
+               f"{len(recs) - len(done)} prompts (at most {a.minutes:g} min)")
+        end = t0 + a.minutes * 60
+        cut = samples_f.exists() and not _ends_with_newline(samples_f)
+        with open(samples_f, "a", encoding="utf-8") as fo:
+            if cut:                       # a line cut off by a crash: the next row starts on its own line
+                fo.write("\n")
+            for i, r in enumerate(recs):
+                if i in done:
+                    continue
+                if time.time() > end:
+                    MB.log("   time limit reached: the answers so far are used")
+                    break
+                gold_v4, gold_text = v4_gold_of(r, cat)
+                gold_old = None
+                if isinstance(r.get("flow"), dict) and not r.get("stop"):
+                    gold_old, _ = RL.gold_of({"kind": "flow", "request": r["request"], "flow": r["flow"],
+                                              "gold": r.get("gold") or {}}, cat)
+                if gold_v4 is None and gold_old is None:
+                    fo.write(json.dumps({"i": i, "skip": "no gold"}) + "\n")
+                    continue
+                user = user_of(r, prompt_fn)
+                items = [{"prompt": user, "attempt": 0, "temperature": a.temperature, "seed": a.seed * 1000 + 97 * i + j}
+                         for j in range(a.k)]
+                texts = local.generate_batch(items)
+                stats = getattr(local, "last_batch_stats", None) or [{}] * len(texts)
+                ended = [str((st or {}).get("stop", "end")) == "end" for st in stats]
+                toks = [(st or {}).get("tokens") or 0 for st in stats]
+                row = {"i": i, "user": user, "source": r.get("source", ""), "texts": texts, "ended": ended,
+                       "tokens": toks, "gold_v4": gold_v4, "gold_text": gold_text, "gold_old": gold_old,
+                       "gold": (gold_old or {}).get("actions")}
+                rescore(row, a.rule)
+                fo.write(json.dumps(row, ensure_ascii=False) + "\n")
+                fo.flush()
+                if (i + 1) % 25 == 0:
+                    MB.log(f"   {i + 1}/{len(recs)} prompts ({(time.time() - t0) / 60:.0f} min)")
+
+    samples = read_rows(samples_f)
+    added = sum(rescore(s, a.rule, v4=a.pairs > 0) for s in samples if "texts" in s)
+    if added:
+        MB.log(f"   {added} sampled prompts scored now (sampled before this rule's scores existed)")
+    sft.mkdir(parents=True, exist_ok=True)
+    out = sft / "rft_train.jsonl"
+    rep = {"rule": a.rule, "k": a.k, "temperature": a.temperature}
+    if a.rule == "strict":
+        MB.log("[3/4] keeping the shortest answer that is whole-right by reward_v4 (V, exact, no padding, loops, "
+               "duplicates, ended)")
+        rows, failures, r3 = select_strict(samples, easy_share, a.min_kept, a.seed)
+        rep.update(r3)
+        MB.write_jsonl(work / "failures.jsonl", failures)
+        rep["failures_file"] = str(work / "failures.jsonl")
+    else:
+        MB.log("[3/4] keeping the best correct answer of each request (the rule before round 3)")
+        rows, r3 = select_superset(samples, easy_share, a.seed)
+        rep.update(r3)
+    MB.write_jsonl(out, rows)
+    if a.pairs > 0:
+        MB.log(f"[4/4] DPO pairs (up to {a.pairs}; {ANCHOR_SHARE:.0%} short anchors)")
+        pairs, rp = make_pairs(samples, cat, a.pairs, a.seed)
+        MB.write_jsonl(work / "dpo_pairs.jsonl", pairs)
+        rep["dpo"] = dict(rp, file=str(work / "dpo_pairs.jsonl"))
+    if a.rule == "strict":
+        rep.update(retrain_shares=RETRAIN_SHARES, retrain_epochs=RETRAIN_EPOCHS)
+    rep["minutes"] = round((time.time() - t0) / 60, 1)
+    (work / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    MB.log(f"done: {rep.get('prompts', 0)} prompts | right with 1 answer {rep.get('pass_at_1', 0):.1%}, with {a.k} "
+           f"answers {rep.get('pass_at_k', 0):.1%} | {len(rows)} training rows ({rep.get('hard_kept', 0)} from hard "
+           f"prompts" + (f", {rep.get('equal_kept', 0)} by the equal-sequence fallback" if a.rule == "strict" else "")
+           + f") -> {out}")
+    return 0 if rows else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,103 @@
+"""Build a laptop kit: its script + read-me + the code files the laptop's v7 folder needs, under "rpa model/" (the
+script copies them over the v7 folder; the laptop keeps its own model, data and catalog).
+
+    python training/local/launch/build_kit.py OUT_DIR            round2d_kit.zip (RUN_LAUNCH.ps1, READ_ME_FIRST.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round split split_kit.zip (RUN_SPLIT.ps1, READ_ME_SPLIT.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt)
+
+Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
+import sys, zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+RPA = HERE.parent.parent.parent
+CODE = [("serving", "*.py"), ("assistant", "*.py"),
+        ("assistant/static", "*"), ("training", "*.py"), ("training/dataflow_families", "*.py"),
+        ("training/local", "*.py"), ("training/pretrain", "*.py"), ("eval", "*.py")]
+FILES = ["data/action_graph.json", "eval/compose_requests.jsonl"]
+SKIP = ("__pycache__",)
+
+
+def files():
+    seen = set()
+    for d, pat in CODE:
+        for p in sorted((RPA / d).glob(pat)):
+            if p.is_file() and not any(s in p.parts for s in SKIP) and p not in seen:
+                seen.add(p)
+                yield p
+    for f in FILES:
+        p = RPA / f
+        if not p.exists():
+            raise SystemExit(f"missing {p}: build it first (python training/action_graph.py ...)")
+        yield p
+
+
+def crlf(b):
+    return b.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+
+KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
+        "2e": ("round2e_kit", ("RUN_ROUND2E.ps1", "READ_ME_2E.txt")),
+        "rft": ("rft_kit", ("RUN_RFT.ps1", "READ_ME_RFT.txt")),
+        "oracle": ("oracle_kit", ("RUN_ORACLE.ps1", "READ_ME_ORACLE.txt")),
+        "all": ("all_kit", ("RUN_ALL.ps1", "READ_ME_ALL.txt")),
+        "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt")),
+        "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt")),
+        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1"))}
+# modules a kit's data step runs: a kit without them would fail hours into the run
+NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
+                 "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
+                 "training/reword.py", "training/compose_flows.py", "training/local/make_round2e_data.py",
+                 "training/gen_fix.py", "training/render_dataflow.py", "training/diversity_check.py",
+                 "training/data_engine.py", "eval/compose_requests.jsonl"],
+         "2e2": ["training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
+                 "training/reword.py", "training/compose_flows.py", "training/local/make_round2e_data.py",
+                 "training/gen_dataflow.py", "training/gen_fix.py", "training/render_dataflow.py",
+                 "training/diversity_check.py", "training/data_engine.py"],
+         "oracle": ["training/local/oracle_check.py", "training/local/eval_pc.py", "serving/ooa_server.py",
+                    "assistant/model_backend.py", "eval/beginner_score.py", "eval/compose_requests.jsonl"],
+         "split": ["training/local/score_split.py", "serving/request_split.py", "training/local/eval_pc.py",
+                   "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
+                   "eval/compose_requests.jsonl"],
+         # round 3: the jobs data, its render, the recipe, the split flag at install and the split test
+         "round3": ["training/make_jobs_data.py", "training/local/make_round3_data.py", "training/render_dataflow.py",
+                    "training/ooa_format.py", "training/sft_setup.py", "training/local/train_pc.py",
+                    "training/local/eval_pc.py", "training/local/score_split.py", "serving/request_split.py",
+                    "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
+                    "eval/compose_requests.jsonl"],
+         "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
+                 "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
+
+
+def main(argv):
+    argv = list(argv)
+    rnd = "2d"
+    if "--round" in argv:
+        k = argv.index("--round")
+        if k + 1 >= len(argv) or argv[k + 1] not in KITS:
+            raise SystemExit(f"--round needs one of: {', '.join(KITS)}")
+        rnd = argv[k + 1]
+        del argv[k:k + 2]
+    name, docs = KITS[rnd]
+    out = Path(argv[0] if argv else ".").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    z = out / f"{name}.zip"
+    n = 0
+    put = {p.relative_to(RPA).as_posix() for p in files()}
+    missing = [f for f in NEEDS.get(rnd, []) if f not in put]
+    if missing:
+        raise SystemExit(f"the {rnd} kit needs: {', '.join(missing)}")
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+        for doc in docs:                                              # Windows line endings for PowerShell / Notepad
+            zf.writestr(f"{name}/{doc}", crlf((HERE / doc).read_bytes()))
+        for p in files():
+            zf.write(p, f"{name}/rpa model/{p.relative_to(RPA).as_posix()}")
+            n += 1
+    print(f"{z} ({z.stat().st_size / 1e6:.1f} MB, {n} code files)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

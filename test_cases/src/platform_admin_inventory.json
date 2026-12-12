@@ -1,0 +1,6807 @@
+[
+ {
+  "items": [
+   {
+    "area": "Users",
+    "activity": "List and filter users on Manage > Users",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Filter text",
+      "values": [
+       "matches username, display name, first or last name",
+       "empty"
+      ]
+     },
+     {
+      "name": "Role filter",
+      "values": [
+       "admin",
+       "bot_creator",
+       "bot_runner",
+       "viewer",
+       "custom role name",
+       "empty"
+      ]
+     },
+     {
+      "name": "Enabled filter",
+      "values": [
+       "true",
+       "false",
+       "empty"
+      ]
+     },
+     {
+      "name": "Paging",
+      "values": [
+       "offset >= 0",
+       "limit 1-1000 (default 1000)"
+      ]
+     },
+     {
+      "name": "Status column",
+      "values": [
+       "Active",
+       "Must change password",
+       "Disabled"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Manage > Users",
+     "Type in the filter, choose role and enabled",
+     "Page through results (GET /api/users?q=&role=&enabled=&offset=&limit=)"
+    ],
+    "expected": "Matching users are listed with User, Role, Further roles, Status, Default runner, Last sign-in, plus the total count.",
+    "negative_cases": [
+     "User without users.manage gets CR.FORBIDDEN and the page is hidden"
+    ],
+    "preconditions": "Signed in with users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 2); platform/control-room/src/main/java/com/oneofficeautomation/controlroom/ControlRoom.java (usersPage); ControlRoomServer.java (case \"users\")"
+   },
+   {
+    "area": "Users",
+    "activity": "Create a new user with a temporary password",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "User name",
+      "values": [
+       "valid 3-80 chars letters/digits . _ @ -",
+       "2 chars (too short)",
+       "81 chars (too long)",
+       "contains space or other symbol",
+       "duplicate existing user name"
+      ]
+     },
+     {
+      "name": "Display name",
+      "values": [
+       "given",
+       "empty (defaults to user name)"
+      ]
+     },
+     {
+      "name": "Role",
+      "values": [
+       "admin",
+       "bot_creator",
+       "bot_runner",
+       "viewer",
+       "custom role",
+       "non-existent role",
+       "switched-off built-in role"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > New user",
+     "Enter User name, Display name, Role",
+     "Press Create (POST /api/users {username, display_name, role})",
+     "Copy the temporary password from the User created box"
+    ],
+    "expected": "Account created enabled with must_change=true; temporary password shown once; audit user.create; the person must change the password at first sign-in.",
+    "negative_cases": [
+     "Invalid user name -> CR.BAD_INPUT 'User names use 3-80 letters, digits, . _ @ -'",
+     "Role that does not exist or is switched off is refused",
+     "No users.manage -> CR.FORBIDDEN"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Add a person); docs/functional/10-users-roles-teams-and-security-features.md (section 1); ControlRoom.java (createUser)"
+   },
+   {
+    "area": "Users",
+    "activity": "Edit a user's profile fields",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Field",
+      "values": [
+       "first_name (<=100)",
+       "last_name (<=100)",
+       "display_name",
+       "description (<=500)",
+       "email"
+      ]
+     },
+     {
+      "name": "Length",
+      "values": [
+       "within limit",
+       "101 chars name",
+       "501 chars description"
+      ]
+     },
+     {
+      "name": "E-mail",
+      "values": [
+       "valid address",
+       "empty (clears)",
+       "malformed",
+       "over 200 chars",
+       "already used by another user"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Edit on a row",
+     "Change first name, last name, display name, description, e-mail",
+     "Save (PATCH /api/users/{id})"
+    ],
+    "expected": "Fields updated; audit user.update with the changes.",
+    "negative_cases": [
+     "Too long -> CR.BAD_INPUT '... is too long'",
+     "Malformed e-mail -> CR.BAD_INPUT 'Not an e-mail address'",
+     "Duplicate e-mail -> CR.CONFLICT"
+    ],
+    "preconditions": "users.manage; target user exists",
+    "source": "docs/user-guide/06-administrators-guide.md (Change a person); ControlRoom.java (updateUser)"
+   },
+   {
+    "area": "Users",
+    "activity": "Change a user's main role in place",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "New role",
+      "values": [
+       "admin",
+       "bot_creator",
+       "bot_runner",
+       "viewer",
+       "custom role",
+       "non-existent",
+       "switched off"
+      ]
+     },
+     {
+      "name": "Target",
+      "values": [
+       "another user",
+       "self",
+       "the last enabled administrator"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users",
+     "Change the Role drop-down on the row (PATCH /api/users/{id} {role})"
+    ],
+    "expected": "Role changed; audit user.update.",
+    "negative_cases": [
+     "Self removing own admin role -> 'You cannot remove your own administrator role'",
+     "Demoting the last enabled admin -> 'At least one enabled administrator is required'",
+     "Unassignable role refused"
+    ],
+    "preconditions": "users.manage",
+    "source": "ControlRoom.java (updateUser); docs/functional/10-users-roles-teams-and-security-features.md (section 1)"
+   },
+   {
+    "area": "Users",
+    "activity": "Assign or remove further roles",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Further roles",
+      "values": [
+       "none",
+       "one custom role",
+       "several roles",
+       "admin (refused)",
+       "duplicate entries (deduplicated)",
+       "non-existent role"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Edit",
+     "Tick roles under Further roles",
+     "Save (PATCH /api/users/{id} {further_roles})"
+    ],
+    "expected": "The person has every permission of each role; role:NAME rules apply to further roles too.",
+    "negative_cases": [
+     "Administrator as further role -> 'Administrator can only be a main role'",
+     "Unknown or switched-off role refused"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 4); ControlRoom.java (updateUser further_roles)"
+   },
+   {
+    "area": "Users",
+    "activity": "Disable or enable a user",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "Disable",
+       "Enable"
+      ]
+     },
+     {
+      "name": "Target",
+      "values": [
+       "another user",
+       "self",
+       "last enabled administrator"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Disable / Enable (PATCH /api/users/{id} {enabled})"
+    ],
+    "expected": "Disabled person cannot sign in (CR.USER_DISABLED), their sessions end, schedules/triggers they own stop starting runs.",
+    "negative_cases": [
+     "Disabling yourself -> 'You cannot disable your own account'",
+     "Disabling last enabled admin refused"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Change a person); ControlRoom.java (updateUser enabled)"
+   },
+   {
+    "area": "Users",
+    "activity": "Delete a user",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Target state",
+      "values": [
+       "owns nothing",
+       "owns schedule",
+       "owns trigger",
+       "owns Agent API task",
+       "run-as of a processing work queue",
+       "only owner of a vault folder",
+       "self"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Delete",
+     "Confirm (DELETE /api/users/{id})"
+    ],
+    "expected": "Sessions, API keys, devices, team places, own vault values, own global values, further roles, folder/queue/locker rules naming user:NAME are removed; audit user.delete keeps the name.",
+    "negative_cases": [
+     "Owns items -> CR.IN_USE listing them ('Hand those to someone else first, or disable the user instead')",
+     "Deleting yourself -> CR.BAD_INPUT 'You cannot delete yourself'"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md; ControlRoom.java (deleteUser)"
+   },
+   {
+    "area": "Users",
+    "activity": "Reset a user's password",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Account state",
+      "values": [
+       "active",
+       "locked out",
+       "must change password"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Reset password (POST /api/users/{id}/reset-password)",
+     "Copy the temporary password shown once"
+    ],
+    "expected": "New temporary password; must_change set; failed count cleared and account unlocked; sessions ended; audit user.reset_password.",
+    "negative_cases": [
+     "Unknown user -> CR.NOT_FOUND",
+     "No users.manage -> CR.FORBIDDEN"
+    ],
+    "preconditions": "users.manage",
+    "source": "ControlRoom.java (resetPassword); docs/user-guide/06-administrators-guide.md"
+   },
+   {
+    "area": "Users",
+    "activity": "Unlock a locked-out account",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "State",
+      "values": [
+       "locked (after lockout_attempts failures)",
+       "not locked"
+      ]
+     }
+    ],
+    "steps": [
+     "POST /api/users/{id}/unlock (Unlock on Users page)"
+    ],
+    "expected": "failed=0, locked_until cleared; password unchanged; audit user.unlock.",
+    "negative_cases": [
+     "Unknown user -> CR.NOT_FOUND"
+    ],
+    "preconditions": "users.manage",
+    "source": "ControlRoom.java (unlockUser); ControlRoomServer.java (users/{id}/unlock)"
+   },
+   {
+    "area": "Users",
+    "activity": "Reset a user's two-step sign-in (lost phone)",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "User MFA state",
+      "values": [
+       "enabled",
+       "not enabled"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Reset two-step (POST /api/users/{id}/reset-mfa)"
+    ],
+    "expected": "Their sign-ins end and they must set up two-step again (if required).",
+    "negative_cases": [
+     "No users.manage -> CR.FORBIDDEN"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md; ControlRoomServer.java (reset-mfa); platform/control-room/src/main/java/com/oneofficeautomation/controlroom/auth/Mfa.java"
+   },
+   {
+    "area": "Users",
+    "activity": "Set a user's default runner",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Runner",
+      "values": [
+       "a registered runner",
+       "none"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Users > Default runner drop-down (PUT /api/users/{id}/default-device {device_id})"
+    ],
+    "expected": "Runs as that run-as user go to the chosen runner.",
+    "negative_cases": [
+     "Unknown runner refused"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md; ControlRoomServer.java (default-device)"
+   },
+   {
+    "area": "Users",
+    "activity": "View a user's details and recent activity",
+    "roles": [
+     "admin",
+     "custom role with users.manage + audit.view"
+    ],
+    "dimensions": [
+     {
+      "name": "Permission",
+      "values": [
+       "audit.view present (Recent activity shown)",
+       "audit.view absent"
+      ]
+     }
+    ],
+    "steps": [
+     "Click a person on Manage > Users (GET /api/users/{id})"
+    ],
+    "expected": "Details and Recent activity from the audit trail.",
+    "negative_cases": [
+     "Unknown user -> not found"
+    ],
+    "preconditions": "users.manage",
+    "source": "docs/user-guide/06-administrators-guide.md; ControlRoom.java (userDetail)"
+   },
+   {
+    "area": "Users",
+    "activity": "Recover the administrator account from the command line",
+    "roles": [
+     "server operator with machine access"
+    ],
+    "dimensions": [
+     {
+      "name": "Target",
+      "values": [
+       "admin (default)",
+       "--user NAME"
+      ]
+     }
+    ],
+    "steps": [
+     "Stop One CommandCenter",
+     "Run ooa reset-admin [--user NAME]"
+    ],
+    "expected": "One-time password, account re-enabled and unlocked, two-step cleared, sessions ended, reset audited.",
+    "negative_cases": [
+     "Running while server is up is not the documented procedure"
+    ],
+    "preconditions": "Shell access to the server",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 13)"
+   },
+   {
+    "area": "Roles",
+    "activity": "View built-in and custom roles with permissions",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Role kind",
+      "values": [
+       "admin (Administrator)",
+       "bot_creator (Agent builder)",
+       "bot_runner (Agent operator)",
+       "viewer (Viewer)",
+       "custom"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Manage > Roles (GET /api/roles, GET /api/roles/{name})"
+    ],
+    "expected": "Roles listed with permissions and user count; full permission list returned for building roles.",
+    "negative_cases": [
+     "Unknown role -> CR.NOT_FOUND"
+    ],
+    "preconditions": "users.manage",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/Rbac.java; docs/user-guide/06-administrators-guide.md (section 3)"
+   },
+   {
+    "area": "Roles",
+    "activity": "Create or edit a custom role",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Name",
+      "values": [
+       "valid ^[a-z][a-z0-9_]{2,39}$ e.g. invoice_clerk",
+       "upper-case",
+       "starts with digit",
+       "2 chars",
+       "41 chars",
+       "built-in name admin/bot_creator/bot_runner/viewer"
+      ]
+     },
+     {
+      "name": "Permissions",
+      "values": [
+       "repo.view",
+       "repo.checkin",
+       "repo.delete",
+       "repo.production",
+       "repo.approve",
+       "repo.permissions",
+       "lifecycle.export",
+       "lifecycle.import",
+       "runs.view",
+       "runs.start",
+       "runs.stop",
+       "devices.view",
+       "devices.manage",
+       "devices.choose_own",
+       "devices.register_own",
+       "pools.manage",
+       "schedules.view",
+       "schedules.manage",
+       "triggers.view",
+       "triggers.manage",
+       "queues.view",
+       "queues.work",
+       "queues.manage",
+       "queues.all",
+       "globals.view",
+       "globals.manage",
+       "lockers.own",
+       "lockers.manage",
+       "analytics.view",
+       "alerts.manage",
+       "insights.design",
+       "insights.admin",
+       "apitasks.manage",
+       "skills.view",
+       "skills.manage",
+       "skills.all",
+       "connections.manage",
+       "toolkits.manage",
+       "users.manage",
+       "teams.manage",
+       "audit.view",
+       "settings.manage",
+       "events.manage",
+       "metrics.view",
+       "locks.manage",
+       "outside_tools.manage",
+       "unknown permission"
+      ]
+     },
+     {
+      "name": "Description",
+      "values": [
+       "text",
+       "empty"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Roles > New role",
+     "Enter Name and Description",
+     "Tick permissions grouped by area",
+     "Save role (PUT /api/roles/{name})"
+    ],
+    "expected": "Role inserted or updated; audit role.save with permissions.",
+    "negative_cases": [
+     "Bad name -> 'Role names use 3-40 lower-case letters, digits and _'",
+     "Built-in name -> 'Built-in roles cannot be changed'",
+     "Unknown permission -> CR.BAD_INPUT"
+    ],
+    "preconditions": "users.manage",
+    "source": "Platform.java (saveRole); Rbac.java; docs/functional/10-users-roles-teams-and-security-features.md (sections 3,4)"
+   },
+   {
+    "area": "Roles",
+    "activity": "Delete a custom role",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Usage",
+      "values": [
+       "no users",
+       "main role of a user",
+       "further role of a user"
+      ]
+     },
+     {
+      "name": "Existence",
+      "values": [
+       "exists",
+       "not found"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Roles > Delete (DELETE /api/roles/{name})"
+    ],
+    "expected": "Role removed; audit role.delete.",
+    "negative_cases": [
+     "In use -> CR.CONFLICT 'N user(s) still have the role'",
+     "Unknown -> not found"
+    ],
+    "preconditions": "users.manage",
+    "source": "Platform.java (deleteRole)"
+   },
+   {
+    "area": "Roles",
+    "activity": "Switch off unused built-in roles",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Role",
+      "values": [
+       "bot_creator",
+       "bot_runner",
+       "viewer",
+       "admin (cannot be switched off)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > Built-in roles in use",
+     "Switch off roles",
+     "Save Sign-in and security (setting switched_off_roles)"
+    ],
+    "expected": "Switched-off roles grant nothing and cannot be assigned; holders keep only other roles.",
+    "negative_cases": [
+     "Admin cannot be switched off",
+     "Assigning a switched-off role is refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 3); Platform.java (switched_off_roles)"
+   },
+   {
+    "area": "Teams",
+    "activity": "Create, rename or delete a team",
+    "roles": [
+     "admin",
+     "custom role with teams.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "create",
+       "edit name/description",
+       "delete"
+      ]
+     },
+     {
+      "name": "Delete state",
+      "values": [
+       "unused",
+       "named by a rule (team:NAME)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Teams > New team",
+     "Enter Name and Description, Save (POST/PUT /api/teams)",
+     "Delete (DELETE /api/teams/{id})"
+    ],
+    "expected": "Team usable as team:NAME in folder permissions, vault folders and work queues.",
+    "negative_cases": [
+     "Team still named by a rule is not deleted"
+    ],
+    "preconditions": "teams.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 4); ControlRoomServer.java (case \"teams\"); Teams.java"
+   },
+   {
+    "area": "Teams",
+    "activity": "Set team members and leads",
+    "roles": [
+     "admin",
+     "custom role with teams.manage",
+     "team lead (own team)"
+    ],
+    "dimensions": [
+     {
+      "name": "Member type",
+      "values": [
+       "Member",
+       "Lead (changes the members)"
+      ]
+     },
+     {
+      "name": "Actor",
+      "values": [
+       "teams.manage holder",
+       "lead of this team",
+       "non-lead member"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Teams > Members of ...",
+     "Pick people or type a user name, + Add, choose Member or Lead",
+     "Save (PUT /api/teams/{id}/members)"
+    ],
+    "expected": "Membership saved; leads may change their own team.",
+    "negative_cases": [
+     "Non-lead without teams.manage cannot change members"
+    ],
+    "preconditions": "Team exists",
+    "source": "docs/user-guide/06-administrators-guide.md (section 4); docs/functional/10-users-roles-teams-and-security-features.md (section 5)"
+   },
+   {
+    "area": "Licences",
+    "activity": "Install a licence file",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "File",
+      "values": [
+       "valid .lic for this install id",
+       "valid any-install licence",
+       "empty",
+       "over 20,000 characters",
+       "tampered signature",
+       "grace period passed",
+       "issued for another install id",
+       "fewer seats than assigned"
+      ]
+     },
+     {
+      "name": "Database",
+      "values": [
+       "SQL Server",
+       "PostgreSQL",
+       "built-in database (customer build)"
+      ]
+     },
+     {
+      "name": "Deployment",
+      "values": [
+       "on-premises",
+       "SaaS tenant"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Licenses, copy Install id (OOA-XXXX-XXXX-XXXX-XXXX)",
+     "Optionally check with ooa license show FILE",
+     "Choose or paste the License file",
+     "Install license (POST /api/license {content})"
+    ],
+    "expected": "Licence replaces the one in force; evaluation ends; seats already given stay; audit license.install.",
+    "negative_cases": [
+     "LICENSE.INVALID",
+     "LICENSE.EXPIRED_FILE",
+     "LICENSE.OTHER_INSTALL",
+     "LICENSE.DB_REQUIRED (page shows SQL Server steps)",
+     "LICENSE.TOO_FEW_SEATS",
+     "SaaS tenant: installation refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/functional/13-licensing-and-editions.md (section 3); Licensing.java (install); ControlRoomServer.java (case \"license\")"
+   },
+   {
+    "area": "Licences",
+    "activity": "Assign or take back seats",
+    "roles": [
+     "admin",
+     "custom role with users.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "license_type",
+      "values": [
+       "developer",
+       "citizen_developer",
+       "attended_runner",
+       "unattended_runner",
+       "nonproduction runner"
+      ]
+     },
+     {
+      "name": "Principal",
+      "values": [
+       "user name (person seats)",
+       "runner id (Unattended/Non-production Runner)"
+      ]
+     },
+     {
+      "name": "assigned",
+      "values": [
+       "true",
+       "false"
+      ]
+     },
+     {
+      "name": "Capacity",
+      "values": [
+       "seats free",
+       "all seats in use"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Licenses",
+     "Tick boxes in People table (Developer, Citizen Developer, Attended Runner) or Runners table (Unattended Runner)",
+     "PUT /api/license/assignments {license_type, principal, assigned}"
+    ],
+    "expected": "Seat assigned/unassigned; audit license.assign / license.unassign.",
+    "negative_cases": [
+     "Over the file's count -> CR.LICENSE_LIMIT 'All N ... seats are in use'",
+     "Only settings.manage (no users.manage) -> cannot assign"
+    ],
+    "preconditions": "users.manage; licence in force",
+    "source": "docs/functional/13-licensing-and-editions.md (sections 5,7,10); Licensing.java (assign)"
+   },
+   {
+    "area": "Licences",
+    "activity": "View licence state, seats card and usage report; export CSV",
+    "roles": [
+     "admin",
+     "custom role with users.manage",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "State",
+      "values": [
+       "unlicensed",
+       "evaluation",
+       "evaluation_ended",
+       "database_required",
+       "active",
+       "expiring",
+       "grace",
+       "expired",
+       "subscription"
+      ]
+     },
+     {
+      "name": "days",
+      "values": [
+       "90 (default)",
+       "other number"
+      ]
+     },
+     {
+      "name": "Seat activity",
+      "values": [
+       "active",
+       "idle (no sign-in or runs 30 days)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Licenses (GET /api/license, GET /api/license/assignments)",
+     "Usage card (GET /api/license/usage?days=90)",
+     "Export CSV (GET /api/license/usage/export)"
+    ],
+    "expected": "Seats per type per day, holders with Since, Last active, Runs (30 days); idle seats marked; license-use.csv downloaded with formula-safe cells.",
+    "negative_cases": [
+     "Without users.manage or settings.manage -> denied 'see license use'"
+    ],
+    "preconditions": "Signed in",
+    "source": "docs/functional/13-licensing-and-editions.md (sections 4,7); Licensing.java (usage, usageCsv)"
+   },
+   {
+    "area": "Licences",
+    "activity": "Receive licence expiry reminder e-mails",
+    "roles": [
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Days left",
+      "values": [
+       "30",
+       "15",
+       "7",
+       "3",
+       "2",
+       "1",
+       "expired"
+      ]
+     },
+     {
+      "name": "Extra recipients",
+      "values": [
+       "license_mail_to set",
+       "empty"
+      ]
+     }
+    ],
+    "steps": [
+     "Set up e-mail in Settings > E-mail, proxy and SIEM",
+     "Fill Also send licence reminders to"
+    ],
+    "expected": "One e-mail per threshold to admins with e-mail and extra addresses; audit license.mail.",
+    "negative_cases": [
+     "No e-mail configured -> no reminders"
+    ],
+    "preconditions": "Mail server configured",
+    "source": "docs/functional/13-licensing-and-editions.md (section 8); Licensing.java (license.mail)"
+   },
+   {
+    "area": "Licences",
+    "activity": "Issue a licence (vendor only) via License Studio or CLI",
+    "roles": [
+     "vendor (vendor build only)"
+    ],
+    "dimensions": [
+     {
+      "name": "Edition",
+      "values": [
+       "Community",
+       "Standard",
+       "Enterprise"
+      ]
+     },
+     {
+      "name": "Features",
+      "values": [
+       "workflows",
+       "ai_agents",
+       "event_subscriptions",
+       "git_sync",
+       "insights_business",
+       "sso",
+       "none"
+      ]
+     },
+     {
+      "name": "Install target",
+      "values": [
+       "--install-id ID",
+       "--any-install"
+      ]
+     },
+     {
+      "name": "Seats",
+      "values": [
+       "--developer",
+       "--citizen-developer",
+       "--attended",
+       "--unattended",
+       "--nonproduction",
+       "--testing"
+      ]
+     },
+     {
+      "name": "grace days",
+      "values": [
+       "14 default",
+       "0-90",
+       "over 90 (capped)"
+      ]
+     },
+     {
+      "name": "Expires",
+      "values": [
+       "future date",
+       "past date (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "ooa license ui or ooa license issue --key ... --customer ... --expires ... --out ...",
+     "Check with ooa license show FILE"
+    ],
+    "expected": "Signed .lic file; License Studio keeps a copy in issued.",
+    "negative_cases": [
+     "Customer build has no vendor-tools",
+     "Past expiry refused",
+     "Key mismatch: License Studio refuses issuing"
+    ],
+    "preconditions": "Vendor build and private.key",
+    "source": "docs/functional/13-licensing-and-editions.md (section 11)"
+   },
+   {
+    "area": "Tenants (SaaS)",
+    "activity": "Create a tenant",
+    "roles": [
+     "service operator (operator token)"
+    ],
+    "dimensions": [
+     {
+      "name": "slug",
+      "values": [
+       "3-40 lower-case letters, digits, hyphens starting with a letter",
+       "reserved (www, api, admin)",
+       "taken in another region"
+      ]
+     },
+     {
+      "name": "seats",
+      "values": [
+       "developer=N",
+       "citizen_developer=N",
+       "attended_runner=N",
+       "unattended_runner=N",
+       "none (no limit)"
+      ]
+     },
+     {
+      "name": "Interface",
+      "values": [
+       "ooa region tenant create",
+       "POST /api/operator/tenants {slug,name,admin_email,seats}"
+      ]
+     }
+    ],
+    "steps": [
+     "ooa region tenant create --url https://REGION --token-env VAR --slug acme --name \"Acme Ltd\" --admin-email ... --seats ..."
+    ],
+    "expected": "Schema, folder, vault key and first admin created; address and one-time admin password printed once.",
+    "negative_cases": [
+     "Operator API off when operator.token_sha256 not set",
+     "Called on a tenant address -> not answered",
+     "Reserved or invalid slug refused"
+    ],
+    "preconditions": "Region with operator token",
+    "source": "docs/infrastructure/09-saas-and-multi-region-operations.md (sections 6,7); Tenants.java"
+   },
+   {
+    "area": "Tenants (SaaS)",
+    "activity": "List tenants, change seats, suspend, resume, delete",
+    "roles": [
+     "service operator (operator token)"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "list",
+       "seats",
+       "suspend",
+       "resume",
+       "delete"
+      ]
+     },
+     {
+      "name": "Delete precondition",
+      "values": [
+       "suspended",
+       "active (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "ooa region tenant list|seats|suspend|resume|delete NAME --url ... --token-env VAR"
+    ],
+    "expected": "Suspend: people and runners refused, address answers 404, schedules stop within 30s, data stays. Delete removes schema, folder and catalog entry for good.",
+    "negative_cases": [
+     "Delete of non-suspended tenant refused"
+    ],
+    "preconditions": "Operator token",
+    "source": "docs/infrastructure/09-saas-and-multi-region-operations.md (section 7)"
+   },
+   {
+    "area": "Tenants (SaaS)",
+    "activity": "Move an on-premises install into a tenant",
+    "roles": [
+     "customer administrator (export)",
+     "service operator (import)"
+    ],
+    "dimensions": [
+     {
+      "name": "History",
+      "values": [
+       "--with-history",
+       "without"
+      ]
+     },
+     {
+      "name": "Target tenant",
+      "values": [
+       "exists",
+       "does not exist (created, --name needed)"
+      ]
+     }
+    ],
+    "steps": [
+     "On-prem: ooa tenant export --out FILE --password-env VAR [--with-history]",
+     "Region: ooa region tenant import NAME --file FILE --password-env VAR --url ... --token-env ..."
+    ],
+    "expected": "Tenant filled with the on-prem data.",
+    "negative_cases": [
+     "Wrong passphrase fails import"
+    ],
+    "preconditions": "Export file and passphrase",
+    "source": "docs/infrastructure/09-saas-and-multi-region-operations.md (section 12.1)"
+   },
+   {
+    "area": "Tenants (SaaS)",
+    "activity": "Approve or reject shared templates offered by tenants",
+    "roles": [
+     "service operator (operator token)"
+    ],
+    "dimensions": [
+     {
+      "name": "status",
+      "values": [
+       "pending",
+       "approved",
+       "rejected",
+       "all"
+      ]
+     },
+     {
+      "name": "Decision",
+      "values": [
+       "approve",
+       "reject"
+      ]
+     }
+    ],
+    "steps": [
+     "ooa region template list --status pending",
+     "ooa region template approve|reject tpl_..."
+    ],
+    "expected": "Approved templates installable by every tenant; rejecting removes from catalogue, installed copies stay.",
+    "negative_cases": [],
+    "preconditions": "Operator token",
+    "source": "docs/infrastructure/09-saas-and-multi-region-operations.md (section 8)"
+   },
+   {
+    "area": "Tenants (SaaS)",
+    "activity": "Tenant administrator acts within SaaS restrictions",
+    "roles": [
+     "admin (tenant)"
+    ],
+    "dimensions": [
+     {
+      "name": "Restricted action",
+      "values": [
+       "install licence file",
+       "upload custom toolkit",
+       "change backup or repository folder",
+       "private/loopback addresses for mail, syslog, vaults, IdP, Git",
+       "outbound proxy setting"
+      ]
+     }
+    ],
+    "steps": [
+     "Attempt the action in the tenant console"
+    ],
+    "expected": "Refused: SAAS.NOT_AVAILABLE, SAAS.ADDRESS_BLOCKED, licence install refused; proxy has no effect; seats from operator (state subscription).",
+    "negative_cases": [
+     "All restricted actions above"
+    ],
+    "preconditions": "SaaS tenant",
+    "source": "docs/infrastructure/09-saas-and-multi-region-operations.md (section 2); docs/functional/13-licensing-and-editions.md (section 9)"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Create a vault folder",
+    "roles": [
+     "admin",
+     "custom role with lockers.manage",
+     "bot_creator (lockers.own)"
+    ],
+    "dimensions": [
+     {
+      "name": "Consumers",
+      "values": [
+       "user:NAME",
+       "role:NAME",
+       "team:NAME",
+       "non-existent principal"
+      ]
+     },
+     {
+      "name": "Name",
+      "values": [
+       "valid",
+       "duplicate"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Credential vault > Vault folders tab > Create vault folder",
+     "Name, Description, Consumers",
+     "Create (POST /api/lockers)"
+    ],
+    "expected": "Folder created; creator becomes owner.",
+    "negative_cases": [
+     "Non-existent principal refused",
+     "No lockers.own/lockers.manage -> forbidden"
+    ],
+    "preconditions": "lockers.own or lockers.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 7); ControlRoomServer.java (case \"lockers\")"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Set vault folder members",
+    "roles": [
+     "vault folder owner",
+     "admin (lockers.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "Member kind",
+      "values": [
+       "Owners (user names)",
+       "Managers",
+       "Participants",
+       "Consumers"
+      ]
+     },
+     {
+      "name": "Principal",
+      "values": [
+       "user:jane",
+       "role:bot_runner",
+       "team:finance"
+      ]
+     },
+     {
+      "name": "Owners",
+      "values": [
+       "one or more",
+       "empty (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open the folder > Members tab",
+     "Edit lists",
+     "Save members (PUT /api/lockers/{name}/members)"
+    ],
+    "expected": "Members saved with their rights.",
+    "negative_cases": [
+     "No owners -> 'A vault folder needs at least one owner'"
+    ],
+    "preconditions": "Owner or lockers.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 7); vault/VaultAdmin.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Delete a vault folder",
+    "roles": [
+     "vault folder owner",
+     "admin (lockers.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "Folder state",
+      "values": [
+       "empty",
+       "has credentials"
+      ]
+     }
+    ],
+    "steps": [
+     "Folder page > ... menu > Delete folder... (DELETE /api/lockers/{name})"
+    ],
+    "expected": "Empty folder deleted.",
+    "negative_cases": [
+     "Has credentials -> CR.CONFLICT 'The vault folder still has credentials'"
+    ],
+    "preconditions": "Owner",
+    "source": "vault/VaultAdmin.java; docs/user-guide/06-administrators-guide.md"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Create a credential with attributes",
+    "roles": [
+     "vault folder owner",
+     "manager",
+     "participant",
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Credential name",
+      "values": [
+       "letters, digits, . _ -",
+       "other characters"
+      ]
+     },
+     {
+      "name": "Attribute value type",
+      "values": [
+       "shared value",
+       "Each person's own"
+      ]
+     },
+     {
+      "name": "Attribute name",
+      "values": [
+       "valid",
+       "invalid characters"
+      ]
+     },
+     {
+      "name": "Attribute description",
+      "values": [
+       "<=300 chars",
+       "301 chars"
+      ]
+     }
+    ],
+    "steps": [
+     "Credentials tab > Create credential",
+     "Choose Vault folder, Credential name, Description",
+     "Add attributes with Value or Each person's own",
+     "Create credential (PUT /api/vault/credential)"
+    ],
+    "expected": "Values encrypted AES-256-GCM, never shown again.",
+    "negative_cases": [
+     "Bad names -> CR.BAD_INPUT",
+     "Each-person attribute that already has a shared value -> CR.CONFLICT",
+     "Description too long"
+    ],
+    "preconditions": "Folder membership allowing add",
+    "source": "docs/user-guide/06-administrators-guide.md (section 7); vault/VaultAdmin.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Edit credential details (masked, password-fields-only, owner, expiry)",
+    "roles": [
+     "vault folder owner",
+     "manager",
+     "credential owner (participant)"
+    ],
+    "dimensions": [
+     {
+      "name": "Masked",
+      "values": [
+       "on (default)",
+       "off (Show allowed, audited)"
+      ]
+     },
+     {
+      "name": "Password fields only",
+      "values": [
+       "on",
+       "off"
+      ]
+     },
+     {
+      "name": "Expires on",
+      "values": [
+       "date",
+       "empty"
+      ]
+     },
+     {
+      "name": "Expiry status",
+      "values": [
+       "Expired",
+       "In N days (within 14)",
+       "not expiring"
+      ]
+     }
+    ],
+    "steps": [
+     "Click a credential",
+     "Change attribute value (Change), Description, Masked, Password fields only, Owner, Expires on",
+     "Save details"
+    ],
+    "expected": "Changes saved; Expired or expiring filter shows those.",
+    "negative_cases": [
+     "Show on masked value -> 'This value is masked: it is never shown'",
+     "External vault value not shown"
+    ],
+    "preconditions": "Owner/manager",
+    "source": "docs/user-guide/06-administrators-guide.md (Credential details); vault/VaultAdmin.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Delete a credential",
+    "roles": [
+     "vault folder owner",
+     "manager",
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Interface",
+      "values": [
+       "DELETE /api/vault/credential",
+       "DELETE /api/lockers/{l}/{c}/{a}"
+      ]
+     }
+    ],
+    "steps": [
+     "Open credential > Delete"
+    ],
+    "expected": "Credential removed and audited.",
+    "negative_cases": [
+     "Participant not owning the credential cannot delete"
+    ],
+    "preconditions": "Manager rights",
+    "source": "ControlRoomServer.java (vault/credential DELETE, lockers DELETE)"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Fill in own values (My requests)",
+    "roles": [
+     "any vault folder member including consumers"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "Save mine",
+       "Clear mine"
+      ]
+     },
+     {
+      "name": "Value",
+      "values": [
+       "non-empty",
+       "empty (refused)"
+      ]
+     },
+     {
+      "name": "Attribute",
+      "values": [
+       "user-provided",
+       "shared (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "Credential vault > My requests",
+     "Enter value, Save (PUT /api/vault/my-value) or Clear (DELETE /api/vault/my-value)"
+    ],
+    "expected": "Own value stored; runs as that person read it.",
+    "negative_cases": [
+     "'The value is empty'",
+     "Not a user-provided attribute -> CR.BAD_INPUT"
+    ],
+    "preconditions": "Member of the folder",
+    "source": "docs/user-guide/06-administrators-guide.md; vault/VaultAdmin.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "View vault key status and rotate the key",
+    "roles": [
+     "admin",
+     "custom role with lockers.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Key source",
+      "values": [
+       "master.key file",
+       "OOA_MASTER_KEY env",
+       "azure-keyvault:",
+       "aws-secrets:",
+       "gcp-secret:",
+       "prompt"
+      ]
+     },
+     {
+      "name": "Method",
+      "values": [
+       "Rotate key (UI, file key)",
+       "ooa vault rekey --new-key-env VAR (server stopped)"
+      ]
+     }
+    ],
+    "steps": [
+     "Credential vault > Vault key (GET /api/vault/status)",
+     "Rotate key (POST /api/vault/rotate)"
+    ],
+    "expected": "All values re-encrypted in one transaction; old key kept as master.key.old-...",
+    "negative_cases": [
+     "Key from env/key store -> CR.VAULT_KEY 'cannot be changed here'",
+     "New key equals current -> refused"
+    ],
+    "preconditions": "lockers.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (The vault key); vault/VaultAdmin.java; vault/KeySources.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Link a vault folder to an external company vault",
+    "roles": [
+     "vault folder owner/manager",
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Provider",
+      "values": [
+       "HashiCorp Vault",
+       "Azure Key Vault",
+       "AWS Secrets Manager",
+       "CyberArk Central Credential Provider",
+       "Delinea Secret Server",
+       "BeyondTrust Password Safe",
+       "ARCON PAM"
+      ]
+     },
+     {
+      "name": "Action",
+      "values": [
+       "Link",
+       "Test reading",
+       "Unlink..."
+      ]
+     }
+    ],
+    "steps": [
+     "Folder > Company vault tab",
+     "Choose Provider, fill fields and secret",
+     "Link (PUT /api/lockers/{name}/external)",
+     "Test reading (POST /api/lockers/{name}/test)",
+     "Unlink (DELETE /api/lockers/{name}/external)"
+    ],
+    "expected": "Secrets read live from provider; test does not show value.",
+    "negative_cases": [
+     "SaaS: private addresses -> SAAS.ADDRESS_BLOCKED",
+     "Wrong credentials -> test fails"
+    ],
+    "preconditions": "Manage rights on folder",
+    "source": "docs/user-guide/06-administrators-guide.md (External vaults); vault/ExternalVaults.java"
+   },
+   {
+    "area": "Credential vault",
+    "activity": "Allow agents to save credential values",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "agents_write_credentials",
+      "values": [
+       "0 (off, default)",
+       "1 (on)"
+      ]
+     },
+     {
+      "name": "Run user rights",
+      "values": [
+       "owner/manager",
+       "participant owning credential",
+       "consumer (own values only)",
+       "folder linked to company vault (not written)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Agents and repository > Agents may save credentials",
+     "Save"
+    ],
+    "expected": "ooa.vault Save credential value works within rules; every save/refusal audited credential.set.",
+    "negative_cases": [
+     "Off -> refused",
+     "Typed text value refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Agents that save credentials); Platform.java"
+   },
+   {
+    "area": "Shared values and Connections",
+    "activity": "Manage shared Global values",
+    "roles": [
+     "admin",
+     "custom role with globals.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Value (JSON)",
+      "values": [
+       "string",
+       "number",
+       "object",
+       "invalid JSON"
+      ]
+     },
+     {
+      "name": "People may set their own value",
+      "values": [
+       "on",
+       "off (removes own values)"
+      ]
+     },
+     {
+      "name": "Scope",
+      "values": [
+       "shared",
+       "team value",
+       "my value"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Shared Global values > New shared value",
+     "Name, Value (JSON), tick People may set their own value",
+     "Save (PUT /api/globals/{name}); delete (DELETE)"
+    ],
+    "expected": "Agents read $global.name; audit global changes.",
+    "negative_cases": [
+     "globals.view only cannot change"
+    ],
+    "preconditions": "globals.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 8); ControlRoomServer.java (case \"globals\")"
+   },
+   {
+    "area": "Shared values and Connections",
+    "activity": "Create, edit, delete a saved Connection",
+    "roles": [
+     "admin",
+     "custom role with globals.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Settings",
+      "values": [
+       "plain value",
+       "vault reference (secret)",
+       "empty (set per step)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Connections > New connection",
+     "Name, Toolkit, Description, toolkit settings",
+     "Save (PUT /api/saved-connections/{id}); Delete"
+    ],
+    "expected": "Steps choose the connection by name; deleting makes using steps fail until another is chosen.",
+    "negative_cases": [
+     "No globals.manage -> forbidden"
+    ],
+    "preconditions": "globals.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 8)"
+   },
+   {
+    "area": "Mail accounts",
+    "activity": "Add a mail account",
+    "roles": [
+     "admin",
+     "custom role with globals.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Vendor",
+      "values": [
+       "Microsoft 365",
+       "Outlook.com/Hotmail",
+       "own Microsoft app",
+       "Gmail",
+       "Google Workspace",
+       "Zoho",
+       "Yahoo",
+       "AOL",
+       "iCloud",
+       "Fastmail",
+       "GMX",
+       "Rediffmail",
+       "Exchange",
+       "other server"
+      ]
+     },
+     {
+      "name": "Sign-in",
+      "values": [
+       "Sign in with Microsoft (device code)",
+       "app password from vault",
+       "password from vault"
+      ]
+     },
+     {
+      "name": "Microsoft audience",
+      "values": [
+       "organizations",
+       "personal"
+      ]
+     },
+     {
+      "name": "Allow mail rules to mark emails read and move them",
+      "values": [
+       "on",
+       "off"
+      ]
+     },
+     {
+      "name": "Who may use it",
+      "values": [
+       "people",
+       "teams",
+       "roles"
+      ]
+     },
+     {
+      "name": "Advanced",
+      "values": [
+       "server",
+       "port",
+       "SSL"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Connections > Mail accounts > New mail account",
+     "Type address (vendor detected via GET /api/mail-accounts/detect)",
+     "Sign in or pick vault reference",
+     "Set who may use it",
+     "Save (POST /api/mail-accounts)"
+    ],
+    "expected": "Account saved with vault reference only; reads as owner audited mail-account:ID for USER.",
+    "negative_cases": [
+     "No globals.manage -> 'make mail accounts' forbidden"
+    ],
+    "preconditions": "globals.manage",
+    "source": "docs/MAIL_ACCOUNTS.md; mail/MailAccounts.java; ControlRoomServer.java (case \"mail-accounts\")"
+   },
+   {
+    "area": "Mail accounts",
+    "activity": "Edit, test or delete a mail account",
+    "roles": [
+     "mail account owner",
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Health",
+      "values": [
+       "Working",
+       "Sign-in expired",
+       "Wrong password",
+       "Not reached"
+      ]
+     },
+     {
+      "name": "Delete state",
+      "values": [
+       "unused",
+       "used by rules"
+      ]
+     }
+    ],
+    "steps": [
+     "Open the account",
+     "Test now (POST /api/mail-accounts/{id}/test)",
+     "Change (PUT) or Delete (DELETE /api/mail-accounts/{id})"
+    ],
+    "expected": "Test reaches Inbox; signing in again fixes all users of the account.",
+    "negative_cases": [
+     "Non-owner non-admin -> CR.FORBIDDEN",
+     "Delete while used by rules -> CR.CONFLICT"
+    ],
+    "preconditions": "Owner or admin",
+    "source": "docs/MAIL_ACCOUNTS.md (section 2); mail/MailAccounts.java"
+   },
+   {
+    "area": "Mail accounts",
+    "activity": "Manage mail rules and Not matched emails",
+    "roles": [
+     "mail account owner",
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Match mode",
+      "values": [
+       "first matching rule takes it",
+       "every matching rule"
+      ]
+     },
+     {
+      "name": "Conditions",
+      "values": [
+       "from",
+       "to/cc",
+       "subject",
+       "text",
+       "attachment type pdf/image/xml/office/zip",
+       "attachment name",
+       "has attachments",
+       "received after",
+       "Except when"
+      ]
+     },
+     {
+      "name": "After reading",
+      "values": [
+       "leave it",
+       "mark read",
+       "move to folder"
+      ]
+     },
+     {
+      "name": "Not matched",
+      "values": [
+       "send to rule target",
+       "ignore"
+      ]
+     }
+    ],
+    "steps": [
+     "Account > Mail rules",
+     "Add rule (POST /api/mail-accounts/{id}/rules), reorder (PUT rules/order)",
+     "Try the rule (POST rules/try) on latest 200 emails",
+     "Read now (POST /read)",
+     "Not matched: send (POST /api/mail-unmatched/{id}/send) or ignore"
+    ],
+    "expected": "Each email handled once; unmatched kept (newest 500).",
+    "negative_cases": [
+     "Microsoft account without write sign-in cannot mark/move"
+    ],
+    "preconditions": "Account exists",
+    "source": "docs/MAIL_ACCOUNTS.md (section 3); mail/MailRouter.java"
+   },
+   {
+    "area": "API keys",
+    "activity": "Create and revoke own API keys",
+    "roles": [
+     "any signed-in user"
+    ],
+    "dimensions": [
+     {
+      "name": "Valid for",
+      "values": [
+       "30 days",
+       "90 days (API default)",
+       "1 year",
+       "never"
+      ]
+     },
+     {
+      "name": "Scope",
+      "values": [
+       "all (Everything you may do)",
+       "repo (Repository only)",
+       "other (refused)"
+      ]
+     },
+     {
+      "name": "api_key_max_days",
+      "values": [
+       "0 (no limit up to 730)",
+       "1-730 (caps keys)"
+      ]
+     }
+    ],
+    "steps": [
+     "User menu > API keys > New key",
+     "Name, Valid for, scope",
+     "Copy ooak_... shown once (POST /api/apikeys)",
+     "Revoke (DELETE /api/apikeys/{id})"
+    ],
+    "expected": "Key stored as hash; Authorization: Bearer ooak_... acts as the person; repo-scoped key reaches only /api/repo.",
+    "negative_cases": [
+     "Invalid scope -> CR.BAD_INPUT",
+     "Repo-only key on other routes refused"
+    ],
+    "preconditions": "Signed in",
+    "source": "docs/user-guide/06-administrators-guide.md (section 6); Platform.java (createApiKey); ControlRoomServer.java (case \"apikeys\")"
+   },
+   {
+    "area": "API keys",
+    "activity": "Exchange an API key for a session token, refresh and check it",
+    "roles": [
+     "any API key holder"
+    ],
+    "dimensions": [
+     {
+      "name": "Call",
+      "values": [
+       "POST /api/auth/token",
+       "POST /api/auth/refresh",
+       "GET /api/auth/token"
+      ]
+     }
+    ],
+    "steps": [
+     "POST /api/auth/token {api_key}",
+     "POST /api/auth/refresh",
+     "GET /api/auth/token"
+    ],
+    "expected": "8-hour token extended while used; refresh replaces and ends old one; check reports validity without extending.",
+    "negative_cases": [
+     "Refresh not for API keys",
+     "Invalid key -> 401"
+    ],
+    "preconditions": "Valid key",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 11); ControlRoomServer.java"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Configure sessions settings",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "session_hours",
+      "values": [
+       "1-720 (default 8)"
+      ]
+     },
+     {
+      "name": "max_sessions_per_user",
+      "values": [
+       "1-50 (default 5)"
+      ]
+     },
+     {
+      "name": "inactive_user_days",
+      "values": [
+       "0 never",
+       "1-3650"
+      ]
+     },
+     {
+      "name": "idle_minutes",
+      "values": [
+       "0 off",
+       "1-1440"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > Sign-in and security",
+     "Edit Sessions values",
+     "Save Sign-in and security (PUT /api/settings)"
+    ],
+    "expected": "Applied; change audited with what changed.",
+    "negative_cases": [
+     "Out-of-range value refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Sessions); Platform.java (ranges)"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Configure password rules",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "password_min_length",
+      "values": [
+       "12-64",
+       "11 (refused)"
+      ]
+     },
+     {
+      "name": "password_history",
+      "values": [
+       "0-24"
+      ]
+     },
+     {
+      "name": "password_max_days",
+      "values": [
+       "0 never",
+       "1-3650"
+      ]
+     },
+     {
+      "name": "password_expiry_warn_days",
+      "values": [
+       "0-60"
+      ]
+     },
+     {
+      "name": "password_min_days",
+      "values": [
+       "0-365"
+      ]
+     },
+     {
+      "name": "password_needs_mixed_case",
+      "values": [
+       "0",
+       "1"
+      ]
+     },
+     {
+      "name": "password_needs_symbol",
+      "values": [
+       "0",
+       "1"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > Password rules",
+     "Save"
+    ],
+    "expected": "New rules apply to new passwords; SSO/directory users unaffected.",
+    "negative_cases": [
+     "Out-of-range refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 8); Platform.java"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Configure lockout",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "lockout_attempts",
+      "values": [
+       "0 (never locks)",
+       "1-20 (default 5)"
+      ]
+     },
+     {
+      "name": "lockout_minutes",
+      "values": [
+       "1-1440 (default 15)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > Lockout",
+     "Save"
+    ],
+    "expected": "Accounts lock after N wrong passwords/codes (CR.LOCKED_OUT).",
+    "negative_cases": [
+     "Out of range refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Lockout); Platform.java"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Set sign-in page notice and acceptance",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Notice text",
+      "values": [
+       "text",
+       "empty"
+      ]
+     },
+     {
+      "name": "signin_notice_accept",
+      "values": [
+       "0",
+       "1 (must tick I have read and accept this)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > The sign-in page",
+     "Save"
+    ],
+    "expected": "Notice shown; with acceptance, sign-in and SSO buttons work only after the tick (Studio too).",
+    "negative_cases": [],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (The sign-in page)"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Configure IP allow list and trusted proxies",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "ip_allow_list",
+      "values": [
+       "empty (all)",
+       "addresses/CIDR",
+       "list locking out the saver (refused)"
+      ]
+     },
+     {
+      "name": "trusted_proxies",
+      "values": [
+       "empty",
+       "addresses/CIDR"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > Network",
+     "Save"
+    ],
+    "expected": "Other addresses get CR.IP_BLOCKED; this computer always allowed; X-Forwarded-For honoured only from trusted proxies.",
+    "negative_cases": [
+     "List that would lock out the person saving it is refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 12); IpAllowList.java"
+   },
+   {
+    "area": "Sign-in and security",
+    "activity": "Require two-step sign-in (MFA policy)",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "mfa_required",
+      "values": [
+       "0 Optional (each person decides)",
+       "1 Required for administrators",
+       "2 Required for everyone with a password"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Sign-in and security > Two-step sign-in",
+     "Save"
+    ],
+    "expected": "People who must set it up can do nothing else (CR.MFA_SETUP_REQUIRED); SSO users and API keys unaffected.",
+    "negative_cases": [
+     "Value 3 refused"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 9); Platform.java"
+   },
+   {
+    "area": "My account",
+    "activity": "Turn own two-step sign-in on or off",
+    "roles": [
+     "any user with a local password"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "setup",
+       "enable with code",
+       "disable with password and code",
+       "status"
+      ]
+     },
+     {
+      "name": "Code",
+      "values": [
+       "correct",
+       "wrong (CR.MFA_WRONG_CODE)",
+       "expired challenge (CR.MFA_EXPIRED)"
+      ]
+     }
+    ],
+    "steps": [
+     "User menu > Two-step sign-in",
+     "POST /api/auth/mfa/setup, scan in authenticator",
+     "POST /api/auth/mfa/enable {code}; save ten recovery codes",
+     "Disable: POST /api/auth/mfa/disable {password, code}"
+    ],
+    "expected": "TOTP enabled with issuer ONEOFFICEAUTOMATION and ten recovery codes.",
+    "negative_cases": [
+     "Wrong code refused",
+     "Disable without password refused"
+    ],
+    "preconditions": "Local password account",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 9); ControlRoomServer.java (auth/mfa/*)"
+   },
+   {
+    "area": "My account",
+    "activity": "Change own password and manage own sessions",
+    "roles": [
+     "any signed-in user"
+    ],
+    "dimensions": [
+     {
+      "name": "New password",
+      "values": [
+       "meets rules",
+       "too short",
+       "same as current",
+       "in history",
+       "contains user name",
+       "common password"
+      ]
+     },
+     {
+      "name": "Sessions",
+      "values": [
+       "list",
+       "end others"
+      ]
+     }
+    ],
+    "steps": [
+     "POST /api/auth/password {current,new}",
+     "My account: GET /api/me/sessions, POST /api/me/sessions/end-others"
+    ],
+    "expected": "Password changed and audited; other sessions ended.",
+    "negative_cases": [
+     "Rule violations refused",
+     "Wrong current password refused"
+    ],
+    "preconditions": "Signed in",
+    "source": "ControlRoomServer.java (auth/password, me/sessions); MyAccount.java"
+   },
+   {
+    "area": "Single sign-on",
+    "activity": "Configure OpenID Connect single sign-on",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Fields",
+      "values": [
+       "Issuer URL",
+       "Client id",
+       "Client secret (vault reference)",
+       "OpenID Connect button text",
+       "Role for new people (empty = existing accounts only)"
+      ]
+     },
+     {
+      "name": "IdP",
+      "values": [
+       "Microsoft Entra ID",
+       "Okta",
+       "Google",
+       "Keycloak"
+      ]
+     }
+    ],
+    "steps": [
+     "Register redirect <public address>/api/auth/sso/callback in IdP",
+     "Settings > Single sign-on: fill fields",
+     "Save Single sign-on"
+    ],
+    "expected": "Sign-in page shows button; accounts linked by verified e-mail or user name, else created with role for new people; PKCE, nonce, signature checked.",
+    "negative_cases": [
+     "Public address not set breaks redirects",
+     "Licence without sso feature (feature tier)"
+    ],
+    "preconditions": "settings.manage; public address set",
+    "source": "docs/user-guide/06-administrators-guide.md (OpenID Connect); auth/Sso.java"
+   },
+   {
+    "area": "Single sign-on",
+    "activity": "Configure SAML 2.0 single sign-on",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Fields",
+      "values": [
+       "Identity provider sign-in address",
+       "Identity provider entity id",
+       "This One CommandCenter's entity id (empty = metadata address)",
+       "SAML button text",
+       "Identity provider signing certificate (PEM)"
+      ]
+     },
+     {
+      "name": "Assertion",
+      "values": [
+       "signed",
+       "unsigned (refused)",
+       "encrypted (refused)"
+      ]
+     },
+     {
+      "name": "Start",
+      "values": [
+       "SP-initiated",
+       "IdP-initiated (not supported)"
+      ]
+     }
+    ],
+    "steps": [
+     "Give IdP /api/auth/saml/metadata (ACS /api/auth/saml/acs)",
+     "Fill fields in Settings > Single sign-on",
+     "Save"
+    ],
+    "expected": "SAML button works.",
+    "negative_cases": [
+     "Encrypted assertions refused",
+     "Sign-ins must start at the sign-in page"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (SAML 2.0); auth/Saml.java"
+   },
+   {
+    "area": "Single sign-on",
+    "activity": "Map groups to roles",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Line",
+      "values": [
+       "group = role (existing role)",
+       "role that does not exist (refused)"
+      ]
+     },
+     {
+      "name": "Source",
+      "values": [
+       "SSO",
+       "Active Directory/LDAP",
+       "SCIM"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Single sign-on > New people and groups > Groups to roles",
+     "One line per group e.g. OOA Admins = admin",
+     "Save"
+    ],
+    "expected": "Role assigned at every sign-in; first matching line wins.",
+    "negative_cases": [
+     "Every role named must exist"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Groups to roles)"
+   },
+   {
+    "area": "Single sign-on",
+    "activity": "Configure and test Active Directory / LDAP sign-in",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Fields",
+      "values": [
+       "Directory addresses (ldaps://, several; empty = off)",
+       "Where people are found",
+       "Service account",
+       "Service account password (vault reference)",
+       "Search filter",
+       "User name from",
+       "Groups inside groups count"
+      ]
+     },
+     {
+      "name": "Test",
+      "values": [
+       "with user name",
+       "empty (service account only)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Single sign-on > Active Directory or LDAP",
+     "Fill fields and Groups to roles",
+     "Save Single sign-on",
+     "Test the directory (POST /api/settings/ldap-test)"
+    ],
+    "expected": "Test reports directory answer, user found, groups, role; directory users sign in on normal page.",
+    "negative_cases": [
+     "User in no mapped group cannot sign in",
+     "Directory unreachable -> sign-in fails, no local fallback",
+     "Disabled account stays off"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Active Directory or LDAP); auth/Directory.java"
+   },
+   {
+    "area": "Single sign-on",
+    "activity": "Make and revoke SCIM provisioning tokens",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "Make a SCIM token",
+       "Revoke"
+      ]
+     },
+     {
+      "name": "Accounts touched",
+      "values": [
+       "SCIM-made (changed)",
+       "local/administrator (never changed)"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Single sign-on > SCIM provisioning",
+     "Type IdP name, Make a SCIM token (POST /api/settings/scim-tokens)",
+     "Copy token shown once into IdP with <public address>/scim/v2",
+     "Revoke (DELETE /api/settings/scim-tokens/{id})"
+    ],
+    "expected": "IdP creates, updates and disables people; token list shows creator, created, last used.",
+    "negative_cases": [
+     "IP allow list blocks IdP if not allowed",
+     "Revoked token stops at once"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (SCIM provisioning); auth/Scim.java; ControlRoomServer.java"
+   },
+   {
+    "area": "Settings",
+    "activity": "Find and change settings by section, with undo",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Section",
+      "values": [
+       "General",
+       "Sign-in and security",
+       "Single sign-on",
+       "Runner Machines",
+       "Agents and repository",
+       "Document Automation",
+       "AI assistants",
+       "E-mail, proxy and SIEM",
+       "Data retention and backups",
+       "This One CommandCenter"
+      ]
+     },
+     {
+      "name": "Action",
+      "values": [
+       "Find a setting search",
+       "Save section",
+       "Undo changes"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings",
+     "Choose section or Find a setting",
+     "Change values, press Save <section> (PUT /api/settings)"
+    ],
+    "expected": "Each section saves separately; audit shows What changed.",
+    "negative_cases": [
+     "No settings.manage -> forbidden"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 12); Platform.java (updateSettings)"
+   },
+   {
+    "area": "Settings",
+    "activity": "Set General settings (announcement, public address, environment)",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Environment colour",
+      "values": [
+       "blue",
+       "green",
+       "amber",
+       "red",
+       "grey"
+      ]
+     },
+     {
+      "name": "Fields",
+      "values": [
+       "Announcement",
+       "Public address",
+       "Environment name",
+       "Time zone for new schedules",
+       "Largest upload (max_upload_mb 1-1024, default 25)",
+       "Template catalogue (https address or off)",
+       "Documentation/Video addresses"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > General",
+     "Save General"
+    ],
+    "expected": "Banner, top bar environment name/colour and sign-in page show values.",
+    "negative_cases": [
+     "max_upload_mb out of range"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 12 table)"
+   },
+   {
+    "area": "Settings",
+    "activity": "Configure outgoing e-mail and send a test",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Security",
+      "values": [
+       "STARTTLS",
+       "SSL/TLS",
+       "None (trusted network)"
+      ]
+     },
+     {
+      "name": "Port",
+      "values": [
+       "1-65535"
+      ]
+     },
+     {
+      "name": "Notifications",
+      "values": [
+       "notify_run_failed 0/1",
+       "notify_task_assigned 0/1"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > E-mail, proxy and SIEM > E-mail",
+     "Server, Port, Security, Mail account, password vault ref, Sender address, licence reminder recipients",
+     "Save, then Send a test e-mail (POST /api/settings/mail-test)"
+    ],
+    "expected": "Test mail delivered.",
+    "negative_cases": [
+     "Test before saving uses old settings"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 12); Mailer.java"
+   },
+   {
+    "area": "Settings",
+    "activity": "Configure SIEM forwarding (syslog and HTTPS collector) and test",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Syslog protocol",
+      "values": [
+       "UDP",
+       "TCP"
+      ]
+     },
+     {
+      "name": "Collector sign-in",
+      "values": [
+       "Bearer token",
+       "Splunk HTTP Event Collector"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > E-mail, proxy and SIEM > SIEM",
+     "Syslog target host:port, protocol; HTTPS collector, token (vault ref)",
+     "Save; Send a test syslog message (POST /api/settings/syslog-test); Send a test SIEM entry (POST /api/settings/siem-test)"
+    ],
+    "expected": "Audit entries forwarded.",
+    "negative_cases": [
+     "No settings.manage -> forbidden"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md; SyslogForwarder.java; ControlRoomServer.java"
+   },
+   {
+    "area": "Settings",
+    "activity": "Configure outbound proxy",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "outbound_proxy",
+      "values": [
+       "http://host:port",
+       "empty"
+      ]
+     },
+     {
+      "name": "outbound_proxy_bypass",
+      "values": [
+       "host list",
+       "empty"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > E-mail, proxy and SIEM > Proxy",
+     "Save"
+    ],
+    "expected": "Server's own connections (SSO, Git, AI, external vaults) use proxy.",
+    "negative_cases": [
+     "SaaS: no effect"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/functional/10-users-roles-teams-and-security-features.md (section 12)"
+   },
+   {
+    "area": "Settings",
+    "activity": "Configure data retention and backups",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Retention",
+      "values": [
+       "run_log_retention_days",
+       "run_retention_days",
+       "audit_retention_days (>=90)",
+       "ai_call_retention_days",
+       "ai_feedback_retention_days",
+       "work_item_retention_days",
+       "runner_usage_retention_days",
+       "trigger_history_retention_days",
+       "0 = always"
+      ]
+     },
+     {
+      "name": "Backups",
+      "values": [
+       "backup_hours 0-168 (0 never)",
+       "backup_keep_days 1-3650",
+       "Backup folder",
+       "Back up now"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Data retention and backups",
+     "Save; Back up now",
+     "CLI: ooa backup now|list, ooa backup restore FILE [--replace]"
+    ],
+    "expected": "Backup zip with tables, repository files, config, never the vault key.",
+    "negative_cases": [
+     "Restore refuses another vault key's backup",
+     "SaaS: backup folder cannot be changed"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (section 12); Backups.java"
+   },
+   {
+    "area": "Settings",
+    "activity": "Set repository security rules (approval before production, block executables, promotion targets)",
+    "roles": [
+     "admin",
+     "custom role with settings.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "production_approval",
+      "values": [
+       "0",
+       "1"
+      ]
+     },
+     {
+      "name": "block_executable_uploads",
+      "values": [
+       "0",
+       "1"
+      ]
+     },
+     {
+      "name": "Promote agents only to",
+      "values": [
+       "comma list of addresses",
+       "empty"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Agents and repository > Rules",
+     "Save"
+    ],
+    "expected": "Approval required by second person with repo.approve; executable uploads refused (CR.FILE_TYPE_BLOCKED); other promotion targets refused CR.TARGET_NOT_ALLOWED.",
+    "negative_cases": [
+     "Nobody approves own request"
+    ],
+    "preconditions": "settings.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (sections 10,12)"
+   },
+   {
+    "area": "Audit Trail",
+    "activity": "Search the audit trail",
+    "roles": [
+     "admin",
+     "custom role with audit.view"
+    ],
+    "dimensions": [
+     {
+      "name": "Filters",
+      "values": [
+       "Search everything",
+       "Who",
+       "Action prefix (repo.) or exact (run.start)",
+       "Object type",
+       "From",
+       "To"
+      ]
+     },
+     {
+      "name": "Result",
+      "values": [
+       "Succeeded",
+       "Failed",
+       "Refused",
+       "Not found"
+      ]
+     },
+     {
+      "name": "Order",
+      "values": [
+       "Newest first",
+       "Oldest first"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Audit Trail (GET /api/audit)",
+     "Set filters, page 100 per page"
+    ],
+    "expected": "Records with totals; settings changes show What changed.",
+    "negative_cases": [
+     "No audit.view -> forbidden"
+    ],
+    "preconditions": "audit.view",
+    "source": "docs/user-guide/06-administrators-guide.md (section 14); Audit.java"
+   },
+   {
+    "area": "Audit Trail",
+    "activity": "Export audit trail CSV and verify integrity",
+    "roles": [
+     "admin",
+     "custom role with audit.view"
+    ],
+    "dimensions": [
+     {
+      "name": "Export size",
+      "values": [
+       "up to 50,000 records"
+      ]
+     },
+     {
+      "name": "Verify result",
+      "values": [
+       "Chain intact: n records verified",
+       "TAMPERING DETECTED at record n"
+      ]
+     }
+    ],
+    "steps": [
+     "Export CSV (GET /api/audit/export)",
+     "Verify integrity (GET /api/audit/verify)"
+    ],
+    "expected": "audit-trail.csv downloaded and export recorded; verify also compares with audit-checkpoints.log.",
+    "negative_cases": [
+     "Deleted newest records detected"
+    ],
+    "preconditions": "audit.view",
+    "source": "docs/user-guide/06-administrators-guide.md (section 14); ControlRoomServer.java (audit)"
+   },
+   {
+    "area": "Event subscriptions",
+    "activity": "Create and manage event subscriptions",
+    "roles": [
+     "admin",
+     "custom role with events.manage"
+    ],
+    "dimensions": [
+     {
+      "name": "Format",
+      "values": [
+       "JSON, signed",
+       "Splunk HTTP Event Collector"
+      ]
+     },
+     {
+      "name": "Events",
+      "values": [
+       "runs queued/started/finished/failed/paused/resumed/log lines",
+       "work items added/started/finished/abandoned",
+       "runners online/offline",
+       "alerts raised",
+       "every audit entry"
+      ]
+     },
+     {
+      "name": "Receiver",
+      "values": [
+       "public https",
+       "http (needs events_allow_http)",
+       "private network (needs events_allow_private)"
+      ]
+     },
+     {
+      "name": "Action",
+      "values": [
+       "create",
+       "edit",
+       "enable/disable",
+       "delete",
+       "Send a test event",
+       "Make a new signing secret"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Event subscriptions > New subscription",
+     "Name, Receiver address, Format, Events, folder filter",
+     "Make the subscription (POST /api/event-subscriptions); copy secret shown once"
+    ],
+    "expected": "Signed deliveries with X-OOA-Signature; failures counted.",
+    "negative_cases": [
+     "http/private receivers refused unless allowed"
+    ],
+    "preconditions": "events.manage",
+    "source": "docs/user-guide/06-administrators-guide.md (Event subscriptions); EventSubscriptions.java"
+   },
+   {
+    "area": "Event subscriptions",
+    "activity": "Make or delete the metrics token",
+    "roles": [
+     "admin",
+     "custom role with events.manage or metrics.view"
+    ],
+    "dimensions": [
+     {
+      "name": "Action",
+      "values": [
+       "Make a metrics token (replaces old)",
+       "Delete"
+      ]
+     }
+    ],
+    "steps": [
+     "Event subscriptions page > Make a metrics token (POST /api/metrics-token)",
+     "DELETE /api/metrics-token"
+    ],
+    "expected": "Token shown once; Prometheus reads /metrics with Bearer token.",
+    "negative_cases": [
+     "Old token stops after a new one"
+    ],
+    "preconditions": "Administrator",
+    "source": "docs/user-guide/06-administrators-guide.md (Metrics); Metrics.java"
+   },
+   {
+    "area": "Setup",
+    "activity": "Use Setup > Install and set up checklist",
+    "roles": [
+     "admin"
+    ],
+    "dimensions": [
+     {
+      "name": "Phase",
+      "values": [
+       "Server",
+       "People and runners",
+       "Developers and AI",
+       "First run"
+      ]
+     },
+     {
+      "name": "Visibility",
+      "values": [
+       "Hide Setup from my menu",
+       "Settings > Show Setup in the menu > Off for everyone"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Setup > Install and set up (#/setup)",
+     "Follow each checked step; run sample (POST /api/setup/sample)"
+    ],
+    "expected": "Live checks per step; sample agent Hello OOA runs on first runner.",
+    "negative_cases": [
+     "Non-admins do not see it"
+    ],
+    "preconditions": "Administrator",
+    "source": "docs/user-guide/06-administrators-guide.md (section 1); SetupGuide.java"
+   }
+  ],
+  "roles_found": [
+   "admin (Administrator)",
+   "bot_creator (Agent builder)",
+   "bot_runner (Agent operator)",
+   "viewer (Viewer)",
+   "custom roles (name ^[a-z][a-z0-9_]{2,39}$)",
+   "team lead",
+   "vault folder Owner/Manager/Participant/Consumer",
+   "mail account owner",
+   "service operator (operator token, SaaS region)",
+   "vendor (vendor build)",
+   "permissions: users.manage, teams.manage, settings.manage, audit.view, lockers.manage, lockers.own, globals.manage, globals.view, events.manage, metrics.view, connections.manage, toolkits.manage, repo.approve, repo.production, repo.permissions, lifecycle.export, lifecycle.import, devices.manage, pools.manage, locks.manage, queues.all, outside_tools.manage"
+  ]
+ },
+ {
+  "roles_found": [
+   "admin",
+   "bot_creator",
+   "bot_runner",
+   "viewer",
+   "custom roles (built from Rbac.all() permissions via PUT /api/roles/{name})",
+   "pool owners (people named as Owners on a runner pool)",
+   "queue members: Owner / Participant / Consumer (user:, role:, team:)",
+   "task assignees (user:NAME, role:NAME, role:*, starter, random:team:NAME, random:role:NAME)"
+  ],
+  "items": [
+   {
+    "area": "Runner Machines",
+    "activity": "Create a runner registration key (Register a runner)",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "validity hours",
+      "values": [
+       "1",
+       "24 (console default)",
+       "168",
+       "0 (clamped to 1)",
+       "200 (clamped to 168)"
+      ]
+     },
+     {
+      "name": "temporary",
+      "values": [
+       "false (normal runner)",
+       "true (Temporary runner (VDI or pooled desktop))"
+      ]
+     },
+     {
+      "name": "install command shown",
+      "values": [
+       "bin\\ooa.bat agent register --url <address> --key ooareg_... then agent install-task",
+       "msiexec /i ooa.msi /qn ROLE=Runner URL=... REGISTRATION_KEY=...",
+       "Install.cmd -Silent -Role Runner -Url ... -RegistrationKey ...",
+       "Download the runner installer (needs ooa-setup-<version>.zip in data/downloads)"
+      ]
+     },
+     {
+      "name": "key state on use",
+      "values": [
+       "valid",
+       "expired",
+       "already used",
+       "wrong -> CR.BAD_REGISTRATION_KEY"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Run > Runner Machines",
+     "Press Register a runner",
+     "Optionally tick Temporary runner",
+     "Press Create key (POST /api/devices/registration-key {hours, temporary})",
+     "Copy the key / command or Download the runner installer (key shown once)"
+    ],
+    "expected": "A one-time key ooareg_... valid for the chosen hours is shown once with ready-made commands; the key later shows which runner used it.",
+    "negative_cases": [
+     "bot_creator/bot_runner/viewer gets CR.FORBIDDEN (devices.manage)",
+     "Reusing a used key or an expired key -> CR.BAD_REGISTRATION_KEY",
+     "No setup package on server -> download unavailable, dialog shows commands instead"
+    ],
+    "preconditions": "Signed in as administrator.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/ControlRoomServer.java (devices/registration-key); ControlRoom.java createRegistrationKey (require devices.manage, clamp 1-168); docs/functional/03-runs-runners-and-devices.md s10; docs/user-guide/07-runner-guide.md s3"
+   },
+   {
+    "area": "Runner (CLI)",
+    "activity": "Register/connect a runner machine from the command line",
+    "roles": [
+     "machine operator holding a registration key"
+    ],
+    "dimensions": [
+     {
+      "name": "method",
+      "values": [
+       "ooa agent register --url URL --key KEY [--name NAME] [--ca FILE]",
+       "ooa agent register ... --keep-existing (auto-scaling machines)",
+       "Install.cmd -Silent -Role Runner -Url -RegistrationKey [-CaFile] [-RunnerName] [-Proxy system|none|URL] [-Service]",
+       "msiexec ROLE=Runner URL= REGISTRATION_KEY= [DATA_DIR RUNNER_NAME CA_FILE]"
+      ]
+     },
+     {
+      "name": "start mode",
+      "values": [
+       "ooa agent install-task (start at sign-in)",
+       "ooa agent start",
+       "service (ooa service install / -Service / MSI)"
+      ]
+     },
+     {
+      "name": "Install.cmd exit code",
+      "values": [
+       "0 installed",
+       "1 parameter missing/wrong",
+       "2 install failed",
+       "3 administrator rights needed",
+       "4 prerequisite check failed"
+      ]
+     }
+    ],
+    "steps": [
+     "Obtain key from administrator",
+     "Run ooa agent register --url ... --key ...",
+     "Run ooa agent install-task or ooa agent start",
+     "Check Run > Runner Machines for green dot/online"
+    ],
+    "expected": "Runner appears online within seconds with its name, host, OS and version and gets its own secret.",
+    "negative_cases": [
+     "Wrong/expired key -> CR.BAD_REGISTRATION_KEY",
+     "Untrusted certificate -> register with --ca FILE",
+     "Install from inside an MSIX app terminal (browser connector) not applicable here"
+    ],
+    "preconditions": "Product installed on the machine; network to One CommandCenter.",
+    "source": "docs/user-guide/07-runner-guide.md s3, s9.1; docs/functional/03-runs-runners-and-devices.md s10"
+   },
+   {
+    "area": "My devices",
+    "activity": "Connect own computer as a runner and choose own default runner",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (devices.register_own, devices.choose_own)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "Connect to my computer > Download the runner installer (POST /api/me/connect-key; key 1 hour, once)",
+       "Choose default runner (PUT /api/me/default-runner {device_id})",
+       "Save device sign-in credentials (PUT /api/me/device-credentials)",
+       "Clear device credentials (DELETE /api/me/device-credentials)",
+       "check-login / apply-login on a device"
+      ]
+     },
+     {
+      "name": "runner type of chosen runner",
+      "values": [
+       "multi-user",
+       "single-user already used by another person -> CR.CONFLICT"
+      ]
+     }
+    ],
+    "steps": [
+     "Open My devices",
+     "Press Connect to my computer and download installer",
+     "Run Install.cmd on own computer",
+     "Pick the default runner from runner choices (GET /api/me/runner-choices)"
+    ],
+    "expected": "The person's own computer registers as their local runner; their default runner is set.",
+    "negative_cases": [
+     "viewer lacks devices.register_own/choose_own -> CR.FORBIDDEN",
+     "Choosing a single-user runner already default for someone else -> CR.CONFLICT"
+    ],
+    "preconditions": "Signed in user with Bot Runner or Bot Creator role.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/Rbac.java; ControlRoomServer.java (me/connect-key, me/default-runner, me/device-credentials); MyAccount.java; DeviceLogin.java; docs/user-guide/07-runner-guide.md s3"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "View and filter runners list and runner details",
+    "roles": [
+     "viewer",
+     "bot_runner",
+     "bot_creator",
+     "admin (devices.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "status filter",
+      "values": [
+       "online",
+       "offline",
+       "disabled",
+       "maintenance",
+       "busy"
+      ]
+     },
+     {
+      "name": "URL keys",
+      "values": [
+       "tab",
+       "searchIn",
+       "q",
+       "status",
+       "pool",
+       "group",
+       "page"
+      ]
+     },
+     {
+      "name": "screen state",
+      "values": [
+       "Unlocked",
+       "Locked",
+       "No desktop"
+      ]
+     },
+     {
+      "name": "program column",
+      "values": [
+       "Up to date",
+       "Update available"
+      ]
+     },
+     {
+      "name": "runner pill",
+      "values": [
+       "Temporary",
+       "none"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Run > Runner Machines (#/devices)",
+     "Filter by status/pool, search",
+     "Open a runner to see details, toolkits, screen state, CPU/memory"
+    ],
+    "expected": "Runners listed with state (online = heartbeat within 60 s), screen, version, pools; details show reported toolkits.",
+    "negative_cases": [
+     "User without devices.view cannot open the page",
+     "Runner newer than One CommandCenter shown as getting no work"
+    ],
+    "preconditions": "At least one registered runner.",
+    "source": "docs/functional/03-runs-runners-and-devices.md s11, s15; docs/functional/11-operations-audit-and-dashboards.md s1; ControlRoomServer.java (GET devices, devices/{id})"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Enable, disable or rename a runner, set nickname and description",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "enabled",
+      "values": [
+       "true",
+       "false"
+      ]
+     },
+     {
+      "name": "fields",
+      "values": [
+       "name",
+       "nickname",
+       "description"
+      ]
+     }
+    ],
+    "steps": [
+     "Open the runner's details",
+     "Disable/Enable, or edit name/nickname/description",
+     "Save (PATCH /api/devices/{id})"
+    ],
+    "expected": "Disabled runner gets no work; runs started on it fail with CR.DEVICE_DISABLED.",
+    "negative_cases": [
+     "Start a run on a disabled runner -> CR.DEVICE_DISABLED",
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Registered runner.",
+    "source": "ControlRoomServer.java (PATCH devices/{id}: name, enabled, nickname, description); docs/functional/03-runs-runners-and-devices.md s11, s16"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Update runners (bulk settings on ticked runners)",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "log_level",
+      "values": [
+       "error",
+       "warning",
+       "info (default)",
+       "debug"
+      ]
+     },
+     {
+      "name": "after_run (After unattended runs)",
+      "values": [
+       "nothing (default)",
+       "lock",
+       "sign_out"
+      ]
+     },
+     {
+      "name": "device_type (Runner type)",
+      "values": [
+       "single_user",
+       "multi_user",
+       "single_user while several use it as default -> CR.CONFLICT"
+      ]
+     },
+     {
+      "name": "cpu_max / mem_max",
+      "values": [
+       "50-95 %",
+       "One CommandCenter's setting (runner_cpu_max/runner_mem_max, 0 none)",
+       "49 or 96 (out of range)"
+      ]
+     }
+    ],
+    "steps": [
+     "Tick runners in Runner Machines",
+     "Choose Update runners",
+     "Set log level, after-run action, runner type, CPU/memory limits",
+     "Save (PATCH /api/devices {ids, ...})"
+    ],
+    "expected": "Log level and after-run take effect at next heartbeat; type and limits at once; above CPU/memory limit runner shows Busy and takes no new work.",
+    "negative_cases": [
+     "Making a runner single-user while several people use it as default -> CR.CONFLICT"
+    ],
+    "preconditions": "One or more runners ticked.",
+    "source": "ControlRoom.java updateDevices (log_level, device_type, after_run, cpu_max, mem_max); docs/functional/03-runs-runners-and-devices.md s11, s13, s15, s16"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Put runners into or out of maintenance",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "mode",
+      "values": [
+       "drain (runs going on finish)",
+       "stop (stopped after current step)",
+       "end maintenance"
+      ]
+     }
+    ],
+    "steps": [
+     "Tick runners",
+     "Choose Maintenance",
+     "Pick drain or stop (POST /api/devices/maintenance {ids, mode})",
+     "Later end maintenance"
+    ],
+    "expected": "Runner stays connected but takes no new work; queued runs wait; pools route elsewhere; audited device.maintenance / device.maintenance_end.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Online runner(s).",
+    "source": "ControlRoomServer.java (devices/maintenance); runs/RunnerCare.java setMaintenance; docs/functional/03-runs-runners-and-devices.md s11"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Collect runner logs or take a screen picture",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "request",
+      "values": [
+       "logs (last 2,000 log lines + end of 3 newest run logs)",
+       "screen (JPEG of screens)"
+      ]
+     },
+     {
+      "name": "runner_screen_pictures setting",
+      "values": [
+       "off (default) -> screen refused",
+       "on"
+      ]
+     },
+     {
+      "name": "runner answer",
+      "values": [
+       "answers at next heartbeat",
+       "no answer within 2 minutes -> not answering",
+       "screen locked / nobody signed in -> no picture"
+      ]
+     }
+    ],
+    "steps": [
+     "Open runner details",
+     "Press Collect logs or Take a screen picture (POST /api/devices/{id}/logs|screen)",
+     "Download result (GET /api/devices/{id}/logs|screen)"
+    ],
+    "expected": "Latest logs/picture kept; every request and answer audited (device.logs_request, device.screen_request, device.logs, device.screen).",
+    "negative_cases": [
+     "Screen pictures disabled in Settings",
+     "Runner offline"
+    ],
+    "preconditions": "Runner connected (works also in maintenance).",
+    "source": "ControlRoomServer.java (devices/{id}/logs|screen); runs/RunnerCare.java; docs/functional/03-runs-runners-and-devices.md s16"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Update runner program files (upgrade runners)",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "trigger",
+      "values": [
+       "Update on selected runners (POST /api/devices/update {ids})",
+       "Settings runner_auto_update on (idle runners update automatically)"
+      ]
+     },
+     {
+      "name": "availability",
+      "values": [
+       "update available (manifest build/version)",
+       "no manifest / development build -> nothing offered"
+      ]
+     },
+     {
+      "name": "runner install kind",
+      "values": [
+       "service runner (restarted by Windows)",
+       "signed-in runner (restarted by its task)",
+       "all-users install started at sign-in without Program Files write -> use MSI"
+      ]
+     }
+    ],
+    "steps": [
+     "Check Program column (GET /api/devices/update)",
+     "Tick runners and press Update",
+     "Runner downloads files, checks SHA-256, swaps program folder, restarts"
+    ],
+    "expected": "Runner becomes Up to date; bundled Java is not updated this way.",
+    "negative_cases": [
+     "Runner busy (only idle runners update)",
+     "Checksum mismatch aborts update"
+    ],
+    "preconditions": "One CommandCenter has an update manifest.",
+    "source": "runs/RunnerUpdates.java; ControlRoomServer.java (devices/update, agent/update/manifest, agent/update/file); docs/user-guide/07-runner-guide.md s11"
+   },
+   {
+    "area": "Runner Machines",
+    "activity": "Remove a runner",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "runner state",
+      "values": [
+       "idle and unused",
+       "run queued or running -> CR.CONFLICT",
+       "used by schedule or trigger -> CR.IN_USE (lists them)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open runner details",
+     "Press Remove (DELETE /api/devices/{id})",
+     "On machine: ooa agent uninstall-task or ooa service uninstall --mode agent"
+    ],
+    "expected": "Runner removed from pools and default runners; licence seat freed.",
+    "negative_cases": [
+     "Runner with queued/running work -> CR.CONFLICT",
+     "Runner used by schedule/trigger -> CR.IN_USE"
+    ],
+    "preconditions": "Runner exists.",
+    "source": "ControlRoomServer.java (DELETE devices/{id}); docs/functional/03-runs-runners-and-devices.md s17; docs/user-guide/07-runner-guide.md s14"
+   },
+   {
+    "area": "Users",
+    "activity": "Set a user's default runner",
+    "roles": [
+     "admin (users.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "runner type",
+      "values": [
+       "multi-user",
+       "single-user free",
+       "single-user already default for another -> CR.CONFLICT"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Manage > Users > user",
+     "Choose Default runner (PUT /api/users/{name}/default-device {device_id})"
+    ],
+    "expected": "Runs as that user and run-as schedules without runner use it.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN",
+     "Second person on single-user runner -> CR.CONFLICT"
+    ],
+    "preconditions": "User and runner exist.",
+    "source": "ControlRoomServer.java (users/{id}/default-device); docs/functional/03-runs-runners-and-devices.md s13"
+   },
+   {
+    "area": "Runner pools",
+    "activity": "Create, edit or delete a runner pool",
+    "roles": [
+     "admin (pools.manage)",
+     "pool Owners (change/delete own pool)"
+    ],
+    "dimensions": [
+     {
+      "name": "fields",
+      "values": [
+       "name",
+       "description",
+       "devices",
+       "owners (people)",
+       "consumers / Users (roles; empty = anyone with runs.start)"
+      ]
+     },
+     {
+      "name": "delete state",
+      "values": [
+       "unused",
+       "used by a work queue -> refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Runner Machines > Runner pools",
+     "Make a pool from ticked runners (POST /api/pools) or edit (PUT /api/pools/{id})",
+     "Set owners and users",
+     "Delete (DELETE /api/pools/{id})"
+    ],
+    "expected": "Runs sent to pool go to least busy online enabled runner meeting requires.runtime; consumer roles restrict who may send runs.",
+    "negative_cases": [
+     "Run to pool by a role not in Users -> CR.FORBIDDEN",
+     "Pool with no online runner -> CR.NO_RUNNER",
+     "Deleting a pool a work queue uses -> refused"
+    ],
+    "preconditions": "Runners registered.",
+    "source": "ControlRoomServer.java (pools); Platform.java savePool/deletePool; docs/functional/03-runs-runners-and-devices.md s12"
+   },
+   {
+    "area": "Runner pools",
+    "activity": "Configure pool auto-scaling",
+    "roles": [
+     "admin (devices.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "enabled",
+      "values": [
+       "true",
+       "false"
+      ]
+     },
+     {
+      "name": "min / max",
+      "values": [
+       "0-500",
+       "501 (refused)"
+      ]
+     },
+     {
+      "name": "runs_per_runner",
+      "values": [
+       "1-100 (default 1)"
+      ]
+     },
+     {
+      "name": "cooldown_minutes",
+      "values": [
+       "1-1440 (default 5)"
+      ]
+     },
+     {
+      "name": "provider",
+      "values": [
+       "webhook (https url, optional secret_ref; http only to this computer)",
+       "aws_asg (group, region like eu-west-1, access_key_ref, secret_key_ref)",
+       "azure_vmss (subscription, resource_group, scale_set, tenant, client_id, client_secret_ref)"
+      ]
+     }
+    ],
+    "steps": [
+     "Pool row menu > Auto-scaling",
+     "Tick Scale this pool by its work",
+     "Set fewest/most machines, runs per machine, minutes between changes, where the size goes",
+     "Save (PUT /api/pool-scaling/{pool})"
+    ],
+    "expected": "Every minute desired size computed from queued+running+recently refused runs and sent when changed; audited pool.scaling_set and pool.scale.",
+    "negative_cases": [
+     "Invalid AWS region -> CR.BAD_INPUT 'Not an AWS region'",
+     "Non-https webhook to remote host refused",
+     "Missing required vault reference"
+    ],
+    "preconditions": "Pool exists; vault credentials for cloud keys.",
+    "source": "platform/modules/runner-management/src/main/java (PoolScaling, ctx.route(\"pool-scaling\")); docs/user-guide/07-runner-guide.md s9.1"
+   },
+   {
+    "area": "Settings (Runner Machines)",
+    "activity": "Configure runner-wide settings (temporary runner cleanup, secrets rotation, run time limit, limits)",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "temporary_runner_hours",
+      "values": [
+       "1-720 (default 8)"
+      ]
+     },
+     {
+      "name": "runner_secret_days",
+      "values": [
+       "0 (off)",
+       "30 (default)",
+       "365"
+      ]
+     },
+     {
+      "name": "run_max_hours",
+      "values": [
+       "1-168 (default 24)"
+      ]
+     },
+     {
+      "name": "runner_cpu_max / runner_mem_max",
+      "values": [
+       "0 none (default)",
+       "percent"
+      ]
+     },
+     {
+      "name": "runner_auto_update",
+      "values": [
+       "on",
+       "off"
+      ]
+     },
+     {
+      "name": "runner_screen_pictures",
+      "values": [
+       "on",
+       "off (default)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > Runner Machines",
+     "Edit values",
+     "Save (PUT /api/settings)"
+    ],
+    "expected": "Settings applied; change audited settings.update with was/now.",
+    "negative_cases": [
+     "Values out of range refused",
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Admin.",
+    "source": "docs/functional/03-runs-runners-and-devices.md s11, s14, s16; ControlRoomServer.java (settings PUT)"
+   },
+   {
+    "area": "Environment locks",
+    "activity": "View and release environment locks",
+    "roles": [
+     "viewer/bot_runner/bot_creator/admin view (devices.view)",
+     "admin release (locks.manage: Release environment locks)"
+    ],
+    "dimensions": [
+     {
+      "name": "lease state",
+      "values": [
+       "active",
+       "lease passed (marked)"
+      ]
+     },
+     {
+      "name": "lock name",
+      "values": [
+       "normal",
+       "name containing a slash (query parameter)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Run > Environment locks (GET /api/environment-locks)",
+     "Press Release on a lock (DELETE /api/environment-locks?name=)"
+    ],
+    "expected": "Lock released, holding run not stopped, release audited.",
+    "negative_cases": [
+     "Non-admin release -> CR.FORBIDDEN"
+    ],
+    "preconditions": "A run holds a lock via the Environment locks toolkit.",
+    "source": "runs/EnvironmentLocks.java; ControlRoomServer.java (environment-locks); Rbac.java (locks.manage); docs/user-guide/07-runner-guide.md Environment locks"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Create, rename and delete repository folders",
+    "roles": [
+     "bot_creator",
+     "admin (repo.checkin create; repo.delete delete)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "New folder (POST /api/repo/folders {path, description})",
+       "Rename folder (POST /api/repo/folders/rename {from,to})",
+       "Delete folder (DELETE /api/repo/folders)"
+      ]
+     },
+     {
+      "name": "folder state",
+      "values": [
+       "empty",
+       "has items/deleted items/files -> delete refused",
+       "item checked out by someone else -> rename refused",
+       "workflow names an item by path -> rename refused"
+      ]
+     },
+     {
+      "name": "path",
+      "values": [
+       "valid",
+       "containing .. -> CR.BAD_PATH"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Build > Agents (Agent Repository)",
+     "New folder / Rename / Delete"
+    ],
+    "expected": "Folder created/renamed with everything below (files, permissions, run history) or deleted when empty.",
+    "negative_cases": [
+     "Deleting non-empty folder refused",
+     "Rename while item checked out by other refused"
+    ],
+    "preconditions": "Folder access edit.",
+    "source": "repository/Folders.java; ControlRoomServer.java (repo/folders); docs/functional/08-repository-versions-and-templates.md s2, s8"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Set folder permissions",
+    "roles": [
+     "admin (repo.permissions)"
+    ],
+    "dimensions": [
+     {
+      "name": "principal",
+      "values": [
+       "user:",
+       "role:",
+       "team:"
+      ]
+     },
+     {
+      "name": "level",
+      "values": [
+       "View",
+       "Run",
+       "Edit",
+       "Manage"
+      ]
+     },
+     {
+      "name": "list",
+      "values": [
+       "non-empty (shuts out everyone not named)",
+       "empty (removes folder's own permissions, inherits parent)"
+      ]
+     }
+    ],
+    "steps": [
+     "Select folder > Permissions (GET /api/repo/permissions?folder=)",
+     "Add principals with levels",
+     "Save (PUT /api/repo/permissions)"
+    ],
+    "expected": "Nearest folder with permissions decides; role permissions still apply.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN",
+     "Unnamed user acting in folder -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Folder exists.",
+    "source": "repository/Folders.java setPermissions; docs/functional/08-repository-versions-and-templates.md s2"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Check out, undo check-out and check in an agent/workflow/form",
+    "roles": [
+     "bot_creator",
+     "admin (repo.checkin; undo others' check-out: repo.production)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "Check-out (POST /api/repo/checkout {path, version})",
+       "Undo check-out (POST /api/repo/undo-checkout)",
+       "Check-in (POST /api/repo/checkin)",
+       "Check-in as production",
+       "Publish to One CommandCenter (workflows, forms)"
+      ]
+     },
+     {
+      "name": "item kind",
+      "values": [
+       ".flow.json",
+       ".process.json",
+       ".form.json"
+      ]
+     },
+     {
+      "name": "state",
+      "values": [
+       "free",
+       "checked out by another -> CR.LOCKED",
+       "not checked out by me -> CR.NOT_CHECKED_OUT",
+       "invalid -> CR.INVALID_BOT",
+       "duplicate id -> CR.DUPLICATE_ID",
+       "deleted path -> CR.DELETED",
+       "analysis errors with Refuse check-ins -> CR.POLICY_VIOLATION"
+      ]
+     }
+    ],
+    "steps": [
+     "Select item, Check out",
+     "Edit in Studio",
+     "Check in with comment, optionally Make this the live version"
+    ],
+    "expected": "New immutable version with SHA-256, comment, author; code analysis report stored.",
+    "negative_cases": [
+     "CR.LOCKED",
+     "CR.NOT_CHECKED_OUT",
+     "CR.INVALID_BOT",
+     "CR.POLICY_VIOLATION",
+     "Check-in as production with production_approval on creates a request instead"
+    ],
+    "preconditions": "Folder access edit (manage for production).",
+    "source": "ControlRoomServer.java (repo/checkout, undo-checkout, checkin, production); docs/functional/08-repository-versions-and-templates.md s3, s4"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Manage versions, labels and the live production version",
+    "roles": [
+     "bot_creator label (repo.checkin + folder manage)",
+     "admin set production (repo.production + folder manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "version selector",
+      "values": [
+       "latest",
+       "production",
+       "number",
+       "label"
+      ]
+     },
+     {
+      "name": "label",
+      "values": [
+       "letters/digits/._- up to 40",
+       "latest or production (reserved, refused)"
+      ]
+     },
+     {
+      "name": "production_approval",
+      "values": [
+       "off (set live directly)",
+       "on (direct set refused CR.APPROVAL_REQUIRED)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open item > Versions (GET /api/repo/versions)",
+     "Label a version (PUT /api/repo/labels) or remove (DELETE)",
+     "Set live version (POST /api/repo/production)"
+    ],
+    "expected": "One live version per item; runs use it; change audited repo.set_production and mirrored to Git.",
+    "negative_cases": [
+     "Tampered content -> CR.AGENT_TAMPERED",
+     "No live version -> runs fail CR.NO_PRODUCTION"
+    ],
+    "preconditions": "Item with versions.",
+    "source": "ControlRoomServer.java (repo/labels, repo/production, repo/versions); docs/functional/08-repository-versions-and-templates.md s4-s6"
+   },
+   {
+    "area": "Agent Repository > Production approvals",
+    "activity": "Ask for, approve, reject or withdraw a production request",
+    "roles": [
+     "bot_creator ask (repo.checkin)",
+     "admin decide (repo.approve, governance module)"
+    ],
+    "dimensions": [
+     {
+      "name": "request state",
+      "values": [
+       "pending",
+       "approved",
+       "rejected",
+       "withdrawn",
+       "replaced"
+      ]
+     },
+     {
+      "name": "decider",
+      "values": [
+       "other person",
+       "requester (refused: nobody decides own request)"
+      ]
+     },
+     {
+      "name": "note",
+      "values": [
+       "empty",
+       "text"
+      ]
+     }
+    ],
+    "steps": [
+     "With production_approval on, check in as production or press Ask to make live",
+     "Approver opens Production approvals",
+     "Approve or reject with optional note"
+    ],
+    "expected": "Approving makes the version live; every step audited.",
+    "negative_cases": [
+     "Deciding own request refused",
+     "Direct set production -> CR.APPROVAL_REQUIRED"
+    ],
+    "preconditions": "Settings > Security production_approval on.",
+    "source": "platform/modules/governance/src/main/java/com/oneofficeautomation/modules/governance/ProductionApproval.java (repo.checkin/repo.approve/repo.view); GovernanceModule.java ctx.route(\"repo/production-requests\"); docs/functional/08-repository-versions-and-templates.md s7"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Delete, recover, move and copy agents",
+    "roles": [
+     "bot_creator",
+     "admin (repo.delete for delete/recover; repo.checkin for move/copy)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "Delete with reason (POST /api/repo/delete)",
+       "Recover (POST /api/repo/recover)",
+       "Move (POST /api/repo/move {path, folder})",
+       "Copy (POST /api/repo/copy {path, to})",
+       "List deleted (GET /api/repo?deleted=true)"
+      ]
+     },
+     {
+      "name": "blockers",
+      "values": [
+       "used by schedule/trigger/work queue/API task -> CR.IN_USE",
+       "checked out by other",
+       "item exists at target",
+       "workflow names it by path"
+      ]
+     }
+    ],
+    "steps": [
+     "Select agent",
+     "Choose Delete / Move / Copy",
+     "For recovery open Deleted agents and Recover"
+    ],
+    "expected": "Delete keeps versions; move carries versions, schedules, triggers, queues, history; copy makes version 1 with id +_copy, 'Copy of ...'.",
+    "negative_cases": [
+     "CR.IN_USE listing users",
+     "Move onto existing item refused"
+    ],
+    "preconditions": "Folder access edit (both folders for move).",
+    "source": "ControlRoomServer.java (repo/delete, recover, move, copy); docs/functional/08-repository-versions-and-templates.md s8"
+   },
+   {
+    "area": "Agent Repository",
+    "activity": "Upload, download and delete repository files",
+    "roles": [
+     "bot_creator",
+     "admin (repo.checkin upload; repo.delete delete)"
+    ],
+    "dimensions": [
+     {
+      "name": "size",
+      "values": [
+       "<= 25 MB",
+       "> 25 MB refused"
+      ]
+     },
+     {
+      "name": "extension with block_executable_uploads on",
+      "values": [
+       ".exe",
+       ".dll",
+       ".msi",
+       ".bat",
+       ".cmd",
+       ".com",
+       ".scr",
+       ".ps1",
+       ".vbs",
+       ".jar (refused)",
+       "other (allowed)"
+      ]
+     },
+     {
+      "name": "same name",
+      "values": [
+       "new file",
+       "existing name -> new version"
+      ]
+     }
+    ],
+    "steps": [
+     "Open folder in Agent Repository",
+     "Upload a file (PUT /api/repo/files)",
+     "Download (GET /api/repo/files/content) or Delete (DELETE /api/repo/files)"
+    ],
+    "expected": "File stored under folder permissions; agents listing it in requires.files get it at run time.",
+    "negative_cases": [
+     "Executable blocked",
+     "Deleting a file agents need -> warning, those agents fail to start"
+    ],
+    "preconditions": "Folder access edit.",
+    "source": "repository/RepoFiles.java; ControlRoomServer.java (repo/files); docs/functional/08-repository-versions-and-templates.md s9"
+   },
+   {
+    "area": "Agent Repository > Code analysis",
+    "activity": "Set code analysis policy and analyse agents",
+    "roles": [
+     "admin (settings.manage for policy)",
+     "all with repo.view to analyse"
+    ],
+    "dimensions": [
+     {
+      "name": "rule severity",
+      "values": [
+       "off",
+       "warning",
+       "error"
+      ]
+     },
+     {
+      "name": "Refuse check-ins that have errors",
+      "values": [
+       "true",
+       "false"
+      ]
+     },
+     {
+      "name": "rules",
+      "values": [
+       "Passwords/tokens typed into steps",
+       "Forbidden actions or toolkits",
+       "No Try/Catch",
+       "Empty Catch",
+       "No description",
+       "Variable naming",
+       "Unused variables",
+       "Switched-off steps",
+       "Long fixed delays",
+       "Too many steps",
+       "Deep nesting",
+       "AI agent limits",
+       "AI agent sensitive tools",
+       "AI agent tool description"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Code analysis",
+     "Edit policy (PUT /api/repo/policy)",
+     "Analyse an agent (POST /api/repo/analyze) or download report (GET /api/repo/analysis/report)"
+    ],
+    "expected": "Every check-in analysed; error findings block when refusal on (CR.POLICY_VIOLATION); policy change audited analysis.policy.",
+    "negative_cases": [
+     "Non-admin changing policy -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Governance module present.",
+    "source": "platform/modules/governance/src/main/java (ctx.route repo/policy, repo/analyze, repo/analysis); docs/functional/08-repository-versions-and-templates.md s11"
+   },
+   {
+    "area": "Agent Repository (Lifecycle)",
+    "activity": "Export, import and promote agents between installations",
+    "roles": [
+     "admin (lifecycle.export, lifecycle.import)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "Export (POST /api/lifecycle/export)",
+       "Import (POST /api/lifecycle/import)",
+       "Promote (POST /api/lifecycle/promote)"
+      ]
+     },
+     {
+      "name": "version",
+      "values": [
+       "production",
+       "latest",
+       "number",
+       "label"
+      ]
+     },
+     {
+      "name": "include called agents",
+      "values": [
+       "yes",
+       "no"
+      ]
+     },
+     {
+      "name": "import outcome",
+      "values": [
+       "all valid -> all stored",
+       "one invalid -> none stored",
+       "checksum mismatch -> refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Tick items, Export bundle",
+     "On target: Import, review preview (agent, version, included-by, target folder, already here)",
+     "Or Promote with API key stored in a vault folder"
+    ],
+    "expected": "Bundle with per-item SHA-256 and bundle checksum; import is all-or-nothing with validation and folder permissions.",
+    "negative_cases": [
+     "bot_creator lacks lifecycle.* -> CR.FORBIDDEN",
+     "Tampered bundle refused"
+    ],
+    "preconditions": "View access (export), edit access (import).",
+    "source": "repository/Lifecycle.java; ControlRoomServer.java (lifecycle/*); Rbac.java ADMIN_ONLY; docs/functional/08-repository-versions-and-templates.md s13"
+   },
+   {
+    "area": "Templates",
+    "activity": "Manage templates catalogue and install/share templates",
+    "roles": [
+     "admin (settings.manage upload catalogue; lifecycle.import install; lifecycle.export share)"
+    ],
+    "dimensions": [
+     {
+      "name": "source",
+      "values": [
+       "ONEOFFICEAUTOMATION signed catalogue",
+       "template_catalog_url https://",
+       "off",
+       "Upload a catalogue file (offline)",
+       "region shared templates (SaaS only)"
+      ]
+     },
+     {
+      "name": "install folder",
+      "values": [
+       "Templates (default)",
+       "other"
+      ]
+     },
+     {
+      "name": "catalogue signature",
+      "values": [
+       "valid",
+       "changed -> refused as a whole"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Platform > Templates (GET /api/templates)",
+     "Install (POST /api/templates/install) / Upload catalogue (POST /api/templates/catalogue) / Share as template (POST /api/templates/share)"
+    ],
+    "expected": "Templates installed like an import (all agents checked; nothing installed unless all pass).",
+    "negative_cases": [
+     "Tampered catalogue refused"
+    ],
+    "preconditions": "Admin.",
+    "source": "repository/Templates.java; ControlRoomServer.java (templates); docs/functional/08-repository-versions-and-templates.md s14"
+   },
+   {
+    "area": "Settings > Git sync",
+    "activity": "Configure Git mirror of the repository",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "git_remote_url",
+      "values": [
+       "https://...",
+       "file: (tests)",
+       "http:// (refused)"
+      ]
+     },
+     {
+      "name": "git_branch",
+      "values": [
+       "main (default)",
+       "letters digits . _ / -"
+      ]
+     },
+     {
+      "name": "git_token_ref",
+      "values": [
+       "vault reference"
+      ]
+     },
+     {
+      "name": "git_auto_push",
+      "values": [
+       "on",
+       "off (Save and sync now)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > Git sync",
+     "Set remote, branch, user name, token reference",
+     "Save and sync now"
+    ],
+    "expected": "Latest version of each item mirrored under agents/ with ooa-repository.json; each change a commit.",
+    "negative_cases": [
+     "Changes made in Git are overwritten at next sync"
+    ],
+    "preconditions": "Integration module; token in vault.",
+    "source": "platform/modules/integration/src/main/java (ctx.setting git_*; route git); docs/functional/08-repository-versions-and-templates.md s12"
+   },
+   {
+    "area": "Agent Repository / Agent Activity",
+    "activity": "Run an agent now (manual run) on a runner, pool or as a user, with inputs",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (runs.start + folder access run)"
+    ],
+    "dimensions": [
+     {
+      "name": "target",
+      "values": [
+       "device_id",
+       "pool_id",
+       "run_as (user's default runner)",
+       "virtual serverless runner (refused for manual)"
+      ]
+     },
+     {
+      "name": "mode",
+      "values": [
+       "unattended (default)",
+       "attended",
+       "headless",
+       "other -> CR.BAD_INPUT"
+      ]
+     },
+     {
+      "name": "priority",
+      "values": [
+       "0 default",
+       "other integer"
+      ]
+     },
+     {
+      "name": "inputs",
+      "values": [
+       "declared inputs",
+       "undeclared input -> CR.BAD_INPUT",
+       "Credential input as vault reference"
+      ]
+     },
+     {
+      "name": "callback_url",
+      "values": [
+       "http(s)://",
+       "other scheme -> CR.BAD_INPUT"
+      ]
+     },
+     {
+      "name": "run_window",
+      "values": [
+       "small",
+       "medium",
+       "large (when run_window_per_run on)"
+      ]
+     },
+     {
+      "name": "source",
+      "values": [
+       "manual",
+       "api"
+      ]
+     }
+    ],
+    "steps": [
+     "Select agent > Run",
+     "Choose runner/pool or run-as user, mode, inputs",
+     "Start (POST /api/runs)"
+    ],
+    "expected": "Run queued, runner woken; run.start audited.",
+    "negative_cases": [
+     "CR.NOT_AN_AGENT",
+     "CR.NO_PRODUCTION",
+     "CR.DELETED",
+     "CR.NO_RUNNER",
+     "CR.NO_DEFAULT_RUNNER",
+     "CR.DEVICE_DISABLED",
+     "CR.TOOLKIT_DISABLED",
+     "CR.LICENSE_REQUIRED/CR.LICENSE_EXPIRED",
+     "headless run of desktop agent -> CR.BAD_INPUT",
+     "viewer -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Agent has a live production version.",
+    "source": "ControlRoomServer.java (POST runs: bot_path, device_id, pool_id, inputs, source, priority, callback_url, run_as, mode, run_window); docs/functional/03-runs-runners-and-devices.md s2, s8"
+   },
+   {
+    "area": "Agent Repository (Deploy)",
+    "activity": "Deploy an agent to several targets (run-as users and/or runners)",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (runs.start)"
+    ],
+    "dimensions": [
+     {
+      "name": "targets",
+      "values": [
+       "run_as_users list",
+       "device_ids list",
+       "both"
+      ]
+     },
+     {
+      "name": "per-target result",
+      "values": [
+       "started",
+       "failed with error"
+      ]
+     }
+    ],
+    "steps": [
+     "POST /api/runs with run_as_users and/or device_ids"
+    ],
+    "expected": "One run per target; answer gives number started and failed.",
+    "negative_cases": [
+     "Target runner disabled -> that target reported failed, others start"
+    ],
+    "preconditions": "Live production version.",
+    "source": "ControlRoomServer.java (cr.deploy); docs/functional/03-runs-runners-and-devices.md s7"
+   },
+   {
+    "area": "Agent Activity",
+    "activity": "Pause, resume, stop or rerun a run",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (runs.stop; rerun runs.start)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "pause",
+       "resume",
+       "stop",
+       "rerun"
+      ]
+     },
+     {
+      "name": "run state",
+      "values": [
+       "queued (stop -> stopped at once RUN.CANCELLED)",
+       "running (Paused / Stopping)",
+       "suspended (only stop allowed; others -> CR.CONFLICT)",
+       "ended (rerun only)"
+      ]
+     }
+    ],
+    "steps": [
+     "Agent Activity > In progress",
+     "Pause/Resume/Stop (POST /api/runs/{id}/pause|resume|stop)",
+     "Completed tab > Rerun (POST /api/runs/{id}/rerun)"
+    ],
+    "expected": "Controls reach runner within seconds; rerun starts current live version on same runner with same inputs (source rerun).",
+    "negative_cases": [
+     "viewer -> CR.FORBIDDEN",
+     "Pause on suspended run -> CR.CONFLICT"
+    ],
+    "preconditions": "A run exists.",
+    "source": "ControlRoom.java control (require runs.stop, suspended handling); ControlRoomServer.java (runs/{id}/rerun, runs/{id}/{action}); docs/functional/03-runs-runners-and-devices.md s5"
+   },
+   {
+    "area": "Agent Activity > Suspended",
+    "activity": "Resume now or cancel a suspended (long-running) run",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (runs.stop)"
+    ],
+    "dimensions": [
+     {
+      "name": "wait kind",
+      "values": [
+       "time",
+       "task",
+       "queue_item",
+       "job",
+       "callback"
+      ]
+     },
+     {
+      "name": "status filter",
+      "values": [
+       "open",
+       "all"
+      ]
+     },
+     {
+      "name": "action",
+      "values": [
+       "resume (POST /api/run-waits/{id}/resume)",
+       "cancel (POST /api/run-waits/{id}/cancel)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Agent Activity > Suspended (GET /api/run-waits)",
+     "Resume now or Cancel a wait"
+    ],
+    "expected": "Resume starts a new run of the same version at the waiting step; cancel stops the run; audited.",
+    "negative_cases": [
+     "Next run cannot be queued -> LONGRUN.RESUME_FAILED"
+    ],
+    "preconditions": "A run suspended via ooa.longrunning.",
+    "source": "runs/RunWaits.java; ControlRoomServer.java (run-waits); docs/functional/03-runs-runners-and-devices.md s3.1"
+   },
+   {
+    "area": "Agent Activity",
+    "activity": "Search and inspect run history, logs, trace, AI calls and explanation",
+    "roles": [
+     "viewer",
+     "bot_runner",
+     "bot_creator",
+     "admin (runs.view + folder view)"
+    ],
+    "dimensions": [
+     {
+      "name": "tab",
+      "values": [
+       "In progress",
+       "Scheduled",
+       "Completed",
+       "Suspended"
+      ]
+     },
+     {
+      "name": "status",
+      "values": [
+       "queued",
+       "running",
+       "success",
+       "failed",
+       "stopped",
+       "waiting_person"
+      ]
+     },
+     {
+      "name": "source",
+      "values": [
+       "manual",
+       "api",
+       "schedule",
+       "trigger",
+       "queue",
+       "workflow",
+       "api_task",
+       "test",
+       "mcp",
+       "rerun"
+      ]
+     },
+     {
+      "name": "period",
+      "values": [
+       "24h",
+       "7 days",
+       "90 days (default)",
+       "custom dates"
+      ]
+     },
+     {
+      "name": "kind",
+      "values": [
+       "attended",
+       "unattended",
+       "headless",
+       "serverless"
+      ]
+     },
+     {
+      "name": "healed",
+      "values": [
+       "1",
+       "unset"
+      ]
+     },
+     {
+      "name": "explain lang",
+      "values": [
+       "en",
+       "de",
+       "fr",
+       "es",
+       "ja"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Agent Activity (#/activity)",
+     "Filter, page (up to 500), Export CSV",
+     "Open run (#/activity?run=ID): Steps, log, variables, AI calls (GET /api/runs/{id}/ai-calls), Trace (GET /api/runs/{id}/trace)",
+     "On failed run press Why did this fail? (POST /api/runs/{id}/explain)"
+    ],
+    "expected": "Run details with timeline, log, masked variables, trace spans and AI costs.",
+    "negative_cases": [
+     "No folder view access -> hidden/forbidden",
+     "AI off -> only plain explanation"
+    ],
+    "preconditions": "Runs exist.",
+    "source": "ControlRoomServer.java (runs, runs/{id}/trace, ai-calls, explain); runs/RunTrace.java; docs/functional/11-operations-audit-and-dashboards.md s3, s4; docs/functional/03-runs-runners-and-devices.md s3.2"
+   },
+   {
+    "area": "Settings / Agent Activity",
+    "activity": "Purge run history now",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "run_days",
+      "values": [
+       "> 0",
+       "0"
+      ]
+     },
+     {
+      "name": "log_days",
+      "values": [
+       "> 0",
+       "0"
+      ]
+     },
+     {
+      "name": "both 0",
+      "values": [
+       "CR.BAD_INPUT"
+      ]
+     }
+    ],
+    "steps": [
+     "POST /api/runs/purge {run_days, log_days}"
+    ],
+    "expected": "Finished runs and/or step logs older than the days removed.",
+    "negative_cases": [
+     "Both zero -> CR.BAD_INPUT 'Give run_days and/or log_days'",
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Admin.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/Platform.java purgeNow"
+   },
+   {
+    "area": "Agent APIs",
+    "activity": "Create and manage an Agent API task (incl. serverless)",
+    "roles": [
+     "bot_creator",
+     "admin (apitasks.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "where",
+      "values": [
+       "runner",
+       "runner pool",
+       "One CommandCenter (serverless, Run on One CommandCenter)"
+      ]
+     },
+     {
+      "name": "name",
+      "values": [
+       "1-120 chars",
+       "empty/121 chars (refused)"
+      ]
+     },
+     {
+      "name": "time limit",
+      "values": [
+       "1-300 s (default 60)"
+      ]
+     },
+     {
+      "name": "switch",
+      "values": [
+       "on",
+       "off"
+      ]
+     },
+     {
+      "name": "token",
+      "values": [
+       "shown once",
+       "replaced (old stops at once)"
+      ]
+     },
+     {
+      "name": "serverless toolkit use",
+      "values": [
+       "allowed list",
+       "desktop/browser/scripts/databases/custom toolkits -> CR.NOT_SERVERLESS"
+      ]
+     }
+    ],
+    "steps": [
+     "Run > Start agents > Agent APIs",
+     "Create task: name, agent, where, time limit",
+     "Copy token; call POST /api/apitasks/{id}/run with X-OOA-Task-Token"
+    ],
+    "expected": "200 with result when finished in time, else 202 with run id; serverless max 4 concurrent per node, 5 min default up to 60.",
+    "negative_cases": [
+     "Maker disabled -> refused",
+     "Wrong token refused",
+     "Serverless with disallowed toolkit -> CR.NOT_SERVERLESS"
+    ],
+    "preconditions": "Agent with live version; Integration module.",
+    "source": "platform/modules/integration/src/main/java/com/oneofficeautomation/modules/integration/IntegrationModule.java (apitasks, apitasks.manage); runs/ServerlessRuns.java; docs/functional/03-runs-runners-and-devices.md s9"
+   },
+   {
+    "area": "Schedules",
+    "activity": "Create a schedule",
+    "roles": [
+     "bot_creator",
+     "admin (schedules.manage + folder run)"
+    ],
+    "dimensions": [
+     {
+      "name": "kind",
+      "values": [
+       "every (every_minutes >= 1)",
+       "daily (at_time HH:mm)",
+       "weekly (at_time + days MON..SUN)",
+       "monthly (rule: days=1,15,last; weekday=first MON; every=1-120; start=YYYY-MM; missing=skip|last)",
+       "cron (5 fields, Quartz 6/7 fields, @hourly @daily @weekly @monthly @yearly)"
+      ]
+     },
+     {
+      "name": "time_zone",
+      "values": [
+       "UTC (default)",
+       "Asia/Kolkata",
+       "Europe/London",
+       "unknown zone -> CR.BAD_SCHEDULE"
+      ]
+     },
+     {
+      "name": "where",
+      "values": [
+       "runner",
+       "runner pool",
+       "none with run-as user having default runner"
+      ]
+     },
+     {
+      "name": "run-as user",
+      "values": [
+       "none",
+       "enabled user",
+       "user without default runner and no runner -> CR.NO_DEFAULT_RUNNER"
+      ]
+     },
+     {
+      "name": "overlap",
+      "values": [
+       "allow (empty, Start another run)",
+       "skip (Skip this time)"
+      ]
+     },
+     {
+      "name": "missed_runs",
+      "values": [
+       "once (default, Run once for them)",
+       "skip (Skip them)"
+      ]
+     },
+     {
+      "name": "holiday calendar",
+      "values": [
+       "none",
+       "calendar name"
+      ]
+     },
+     {
+      "name": "name",
+      "values": [
+       "1-200 chars (default Schedule)"
+      ]
+     },
+     {
+      "name": "rule",
+      "values": [
+       "valid",
+       "invalid or never runs again -> CR.BAD_SCHEDULE",
+       "> 200 chars"
+      ]
+     }
+    ],
+    "steps": [
+     "Run > Start agents > Schedules > New",
+     "Pick agent, kind, timing, time zone, runner/pool/run-as, inputs, calendar, overlap and missed-run options",
+     "Preview next runs (POST /api/schedules/preview, count 1-20)",
+     "Check conflicts (POST /api/schedules/conflicts)",
+     "Save (POST /api/schedules)"
+    ],
+    "expected": "Enabled schedule with computed next run; schedule.create audited.",
+    "negative_cases": [
+     "CR.BAD_SCHEDULE",
+     "agent without live version refused",
+     "bot_runner -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Agent with live production version.",
+    "source": "ControlRoomServer.java (schedules); runs/ScheduleRules.java; docs/functional/04-schedules-and-triggers.md s1, s3, s4"
+   },
+   {
+    "area": "Schedules",
+    "activity": "Edit, enable/disable, hand over, run now, delete schedules (single and bulk)",
+    "roles": [
+     "bot_creator",
+     "admin (schedules.manage; Run now needs runs.start)"
+    ],
+    "dimensions": [
+     {
+      "name": "change",
+      "values": [
+       "rename",
+       "timing in place (PUT, audited schedule.timing)",
+       "holiday calendar",
+       "owner (enabled user)",
+       "run-as user set/clear",
+       "enabled true/false (PATCH)"
+      ]
+     },
+     {
+      "name": "bulk action",
+      "values": [
+       "enable",
+       "disable",
+       "hand to owner (POST /api/schedules/bulk)"
+      ]
+     },
+     {
+      "name": "run now",
+      "values": [
+       "POST /api/schedules/{id}/run (source schedule:ID)"
+      ]
+     },
+     {
+      "name": "agent/where change",
+      "values": [
+       "not in place: make a copy"
+      ]
+     }
+    ],
+    "steps": [
+     "Open schedule list (#/schedules; q, state, agent filters)",
+     "Open a schedule; edit and save, or toggle",
+     "Tick several and use bulk actions",
+     "Delete (DELETE /api/schedules/{id})"
+    ],
+    "expected": "Changes audited (schedule.update/enable/disable/bulk_*/delete); disabling clears next run.",
+    "negative_cases": [
+     "Clearing run-as on a schedule without a runner refused",
+     "Handing to disabled user refused"
+    ],
+    "preconditions": "Schedule exists.",
+    "source": "ControlRoomServer.java (schedules PUT/PATCH/DELETE, bulk, run); docs/functional/04-schedules-and-triggers.md s1, s3"
+   },
+   {
+    "area": "Schedules",
+    "activity": "Skip or move one upcoming run and view schedule history",
+    "roles": [
+     "bot_creator",
+     "admin (schedules.manage); viewing schedules.view"
+    ],
+    "dimensions": [
+     {
+      "name": "change",
+      "values": [
+       "skip",
+       "move (to a later time within 90 days)",
+       "undo"
+      ]
+     },
+     {
+      "name": "check",
+      "values": [
+       "true (only report overlaps)",
+       "false"
+      ]
+     },
+     {
+      "name": "reason",
+      "values": [
+       "empty",
+       "<= 500 chars"
+      ]
+     },
+     {
+      "name": "schedule kind",
+      "values": [
+       "daily/weekly/monthly/cron (can_change true)",
+       "every (can_change false)"
+      ]
+     },
+     {
+      "name": "upcoming count",
+      "values": [
+       "1-30 (default 10)"
+      ]
+     },
+     {
+      "name": "history limit",
+      "values": [
+       "1-200 (default 50)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open schedule > Upcoming runs (GET /api/schedules/{id}/upcoming)",
+     "Skip or Move... with Why (POST /api/schedules/{id}/run-changes)",
+     "Undo (DELETE /api/schedules/{id}/run-changes/{change})",
+     "View History (GET /api/schedules/{id}/history)"
+    ],
+    "expected": "Only that run changes; audited schedule.run_skip/run_move/run_undo; moved run warns on overlap.",
+    "negative_cases": [
+     "Every-N-minutes schedule -> no single runs to change",
+     "at not one of the schedule's own next runs refused",
+     "Second change on same run refused"
+    ],
+    "preconditions": "Enabled schedule.",
+    "source": "ControlRoomServer.java (schedules/{id}/upcoming, run-changes, history); docs/functional/04-schedules-and-triggers.md s3"
+   },
+   {
+    "area": "Holiday calendars",
+    "activity": "Create, edit and delete holiday calendars",
+    "roles": [
+     "bot_creator",
+     "admin (schedules.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "name",
+      "values": [
+       "letters digits spaces . _ - up to 80",
+       "invalid chars"
+      ]
+     },
+     {
+      "name": "dates",
+      "values": [
+       "YYYY-MM-DD list (sorted, unique)"
+      ]
+     },
+     {
+      "name": "weekend",
+      "values": [
+       "SAT,SUN (default)",
+       "NONE",
+       "any MON..SUN subset leaving one working day",
+       "all seven days (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Calendars",
+     "PUT /api/calendars/{name} {dates, weekend}",
+     "DELETE /api/calendars/{name}"
+    ],
+    "expected": "Schedules skip listed dates in their own time zone (schedule.skip_holiday); calendar.save audited.",
+    "negative_cases": [
+     "No working day left refused"
+    ],
+    "preconditions": "none",
+    "source": "ControlRoomServer.java (calendars); docs/functional/04-schedules-and-triggers.md s2"
+   },
+   {
+    "area": "Triggers",
+    "activity": "Create a runner trigger",
+    "roles": [
+     "bot_creator",
+     "admin (triggers.manage + folder run)"
+    ],
+    "dimensions": [
+     {
+      "name": "kind",
+      "values": [
+       "file",
+       "file_changed",
+       "file_deleted",
+       "folder_created",
+       "folder_deleted",
+       "window_opened (Windows)",
+       "window_closed (Windows)",
+       "process_started",
+       "process_stopped",
+       "service_started (Windows)",
+       "service_stopped (Windows)",
+       "hotkey (Windows)",
+       "key_pressed (Windows)",
+       "mouse_clicked (Windows)"
+      ]
+     },
+     {
+      "name": "file settings",
+      "values": [
+       "folder (required)",
+       "pattern (default *)",
+       "sub-folders up to 10 levels"
+      ]
+     },
+     {
+      "name": "key_pressed",
+      "values": [
+       "key with CTRL/ALT/SHIFT/WIN",
+       "window pattern",
+       "process",
+       "debounce_ms 0-60000 (default 500)"
+      ]
+     },
+     {
+      "name": "mouse_clicked button",
+      "values": [
+       "left (default)",
+       "right",
+       "middle",
+       "any"
+      ]
+     },
+     {
+      "name": "runner OS",
+      "values": [
+       "Windows",
+       "non-Windows for Windows-only kind -> last error"
+      ]
+     }
+    ],
+    "steps": [
+     "Run > Start agents > Triggers > Create trigger",
+     "Choose kind, agent, runner, run-as user, settings",
+     "Save (POST /api/triggers)"
+    ],
+    "expected": "Runner receives trigger at heartbeat; first look records state; later differences fire.",
+    "negative_cases": [
+     "Folder missing / hotkey taken -> last error shown",
+     "Agent without live version refused"
+    ],
+    "preconditions": "Runner online.",
+    "source": "runs/TriggerKinds.java; ControlRoomServer.java (triggers); docs/functional/04-schedules-and-triggers.md s5-s7"
+   },
+   {
+    "area": "Triggers",
+    "activity": "Create a polled or webhook trigger (email, Outlook, ServiceNow, HTTP poller, webhook, Document Automation)",
+    "roles": [
+     "bot_creator",
+     "admin (triggers.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "kind",
+      "values": [
+       "email (IMAP)",
+       "mail (any mail account)",
+       "outlook (Microsoft 365, Sign in with Microsoft / own app / Graph token)",
+       "servicenow",
+       "http_poll (Universal poller)",
+       "webhook",
+       "On Document Automation: Document processed, Document needs review, Review approved, Review rejected, Delivery failed, Review overdue"
+      ]
+     },
+     {
+      "name": "interval_seconds",
+      "values": [
+       "15 (min)",
+       "60 (default)",
+       "86400 (max)",
+       "14 (refused)"
+      ]
+     },
+     {
+      "name": "fire_existing",
+      "values": [
+       "on",
+       "off"
+      ]
+     },
+     {
+      "name": "IMAP",
+      "values": [
+       "host",
+       "SSL on (port 993) / off (143)",
+       "user",
+       "password vault ref",
+       "folder INBOX",
+       "from/subject contains"
+      ]
+     },
+     {
+      "name": "secrets",
+      "values": [
+       "vault reference (owner must be consumer)",
+       "plain Authorization header refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Create trigger, choose kind",
+     "Fill settings and vault references",
+     "Save; webhook returns /api/hooks/{id} and secret shown once",
+     "Optionally Poll now (POST /api/triggers/{id}/poll)"
+    ],
+    "expected": "Polls on leader node, max 50 events per poll; webhook call with right secret starts agent with payload.",
+    "negative_cases": [
+     "Owner not vault consumer -> VAULT.DENIED",
+     "Wrong webhook secret -> CR.FORBIDDEN (audited denied)",
+     "Paused webhook -> CR.TRIGGER_DISABLED",
+     "Outbound address check fails"
+    ],
+    "preconditions": "Vault credentials set up.",
+    "source": "runs/TriggerPollers.java; runs/Webhooks.java; MicrosoftSignIn.java; ControlRoomServer.java (triggers); docs/functional/04-schedules-and-triggers.md s8, s9; docs/DOCUMENT_AUTOMATION.md s6"
+   },
+   {
+    "area": "Triggers",
+    "activity": "Edit, pause, resume, hand over, delete triggers and view trigger history",
+    "roles": [
+     "bot_creator",
+     "admin (triggers.manage); history triggers.view + folder view"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "update (PUT)",
+       "enabled true/false (PATCH)",
+       "pause / resume (POST)",
+       "poll now",
+       "delete"
+      ]
+     },
+     {
+      "name": "state",
+      "values": [
+       "active",
+       "error",
+       "paused"
+      ]
+     },
+     {
+      "name": "history outcome filter",
+      "values": [
+       "started",
+       "failed"
+      ]
+     },
+     {
+      "name": "history paging",
+      "values": [
+       "limit default 50, max 200",
+       "offset"
+      ]
+     },
+     {
+      "name": "list filters",
+      "values": [
+       "q",
+       "where",
+       "health",
+       "group"
+      ]
+     }
+    ],
+    "steps": [
+     "Open #/triggers",
+     "Open trigger: Details or History tab (GET /api/triggers/{id}/history)",
+     "Pause/Resume, edit, Delete"
+    ],
+    "expected": "Resume clears last error; history shows Started N / Failed N in last 90 days.",
+    "negative_cases": [
+     "viewer cannot change",
+     "Auto switched off after trigger_max_failures (trigger.switched_off)"
+    ],
+    "preconditions": "Trigger exists.",
+    "source": "ControlRoomServer.java (triggers PUT/PATCH/pause/resume/poll/history/DELETE); docs/functional/04-schedules-and-triggers.md s5, s11, s11.1"
+   },
+   {
+    "area": "Settings",
+    "activity": "Configure trigger failure switch-off and history retention",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "trigger_max_failures",
+      "values": [
+       "0 never (default)",
+       "N"
+      ]
+     },
+     {
+      "name": "trigger_failure_grace_days",
+      "values": [
+       "0-30 (default 0)"
+      ]
+     },
+     {
+      "name": "trigger_history_retention_days",
+      "values": [
+       "0 keep always",
+       "90 (default)",
+       "36500"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Runner Machines > Runs, triggers and work queues",
+     "Set values, save"
+    ],
+    "expected": "Trigger paused after N consecutive failed runs (respecting grace).",
+    "negative_cases": [
+     "Out-of-range values refused"
+    ],
+    "preconditions": "Admin.",
+    "source": "docs/functional/04-schedules-and-triggers.md s11, s11.1"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Create, edit, delete a work queue",
+    "roles": [
+     "bot_creator",
+     "admin (queues.manage; queue Owner when members set)"
+    ],
+    "dimensions": [
+     {
+      "name": "name",
+      "values": [
+       "1-120 chars, unique on import"
+      ]
+     },
+     {
+      "name": "attempts per item",
+      "values": [
+       "1 (default)",
+       "10",
+       "0 or 11 (refused)"
+      ]
+     },
+     {
+      "name": "wait before trying again",
+      "values": [
+       "0 (at once)",
+       "up to 1 day",
+       "double each time with longest wait up to 7 days"
+      ]
+     },
+     {
+      "name": "dead-letter queue",
+      "values": [
+       "none",
+       "another queue"
+      ]
+     },
+     {
+      "name": "service level minutes",
+      "values": [
+       "empty",
+       "N"
+      ]
+     },
+     {
+      "name": "work item model",
+      "values": [
+       "none",
+       "model (change only while queue empty)"
+      ]
+     },
+     {
+      "name": "delete state",
+      "values": [
+       "no item in progress",
+       "item in progress -> CR.CONFLICT"
+      ]
+     }
+    ],
+    "steps": [
+     "Run > Work queues > New",
+     "Set agent, runner pool, attempts, retry wait, dead-letter, SLA, model",
+     "Save (POST /api/queues, PUT /api/queues/{id})",
+     "Delete (DELETE /api/queues/{id})"
+    ],
+    "expected": "Queue listed with waiting/in progress/done/overdue counts; processing off for new queue.",
+    "negative_cases": [
+     "CR.CONFLICT deleting with item in progress",
+     "bot_runner -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Agent and pool exist.",
+    "source": "ControlRoomServer.java (queues); Platform.java saveQueue; docs/functional/05-work-queues.md s1, s6"
+   },
+   {
+    "area": "Work item models",
+    "activity": "Create, change, delete a work item model",
+    "roles": [
+     "bot_creator",
+     "admin (queues.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "field type",
+      "values": [
+       "text",
+       "number",
+       "boolean",
+       "date"
+      ]
+     },
+     {
+      "name": "fields count",
+      "values": [
+       "1-100",
+       "0 or 101 refused"
+      ]
+     },
+     {
+      "name": "field name",
+      "values": [
+       "letter/_ start, up to 64",
+       "invalid"
+      ]
+     },
+     {
+      "name": "change while in use",
+      "values": [
+       "add optional field / relabel (ok)",
+       "remove, change type, make required -> CR.CONFLICT"
+      ]
+     },
+     {
+      "name": "delete",
+      "values": [
+       "unused",
+       "used by queues -> CR.IN_USE"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Work item models (GET /api/queue-models)",
+     "Create/edit (POST/PUT /api/queue-models)",
+     "Delete"
+    ],
+    "expected": "Items checked against model (CR.BAD_ITEM).",
+    "negative_cases": [
+     "CR.CONFLICT",
+     "CR.IN_USE"
+    ],
+    "preconditions": "none",
+    "source": "ControlRoomServer.java (queue-models); docs/functional/05-work-queues.md s2"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Add work items (JSON, CSV, Excel, API)",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (queues.work; Participant)"
+    ],
+    "dimensions": [
+     {
+      "name": "way",
+      "values": [
+       "Paste JSON (_reference, _priority)",
+       "CSV (reference, priority columns)",
+       "Excel .xlsx (first or named sheet)",
+       "API POST /api/queues/{id}/items, /items/csv, /items/xlsx",
+       "agent ooa.workload"
+      ]
+     },
+     {
+      "name": "count",
+      "values": [
+       "1-10000",
+       "10001 -> CR.TOO_LARGE"
+      ]
+     },
+     {
+      "name": "file",
+      "values": [
+       "header + >=1 row",
+       "no header/empty refused"
+      ]
+     },
+     {
+      "name": "model check",
+      "values": [
+       "valid",
+       "missing required / wrong type / unknown field -> CR.BAD_ITEM"
+      ]
+     }
+    ],
+    "steps": [
+     "Open queue > Add items",
+     "Choose format, paste or upload",
+     "Submit"
+    ],
+    "expected": "All items stored together as new, priority 0 unless given, or none.",
+    "negative_cases": [
+     "CR.TOO_LARGE",
+     "CR.BAD_ITEM"
+    ],
+    "preconditions": "Queue exists.",
+    "source": "ControlRoomServer.java (queues/{id}/items, csv, xlsx); docs/functional/05-work-queues.md s3"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Start and stop queue processing",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (queues.work; Consumer)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "start",
+       "stop"
+      ]
+     },
+     {
+      "name": "prerequisites",
+      "values": [
+       "agent and pool set",
+       "missing -> CR.BAD_INPUT"
+      ]
+     },
+     {
+      "name": "queue_poll_seconds",
+      "values": [
+       "3-3600 (default 15)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open queue",
+     "Start processing (POST /api/queues/{id}/start) / Stop (POST .../stop)"
+    ],
+    "expected": "Starter becomes run-as user; idle pool runners get next item by priority then age.",
+    "negative_cases": [
+     "No agent/pool -> CR.BAD_INPUT"
+    ],
+    "preconditions": "Queue with agent and pool.",
+    "source": "Platform.java setProcessing; ControlRoomServer.java (queues/{id}/start|stop); docs/functional/05-work-queues.md s5"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Act on work items (retry, defer, unlock, tag, change, copy, move, delete, purge, export)",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (queues.work; Participant/Consumer per action)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "retry",
+       "defer {until?}",
+       "unlock",
+       "tag {add, remove}",
+       "change {priority?, set?} (max 1000)",
+       "copy {to_queue}",
+       "move {to_queue}",
+       "delete",
+       "purge {status, older_than_hours?}",
+       "Export CSV (by status)"
+      ]
+     },
+     {
+      "name": "item status",
+      "values": [
+       "new",
+       "in_progress",
+       "retry",
+       "review",
+       "success",
+       "failed",
+       "deferred"
+      ]
+     },
+     {
+      "name": "priority",
+      "values": [
+       "-2147483648..2147483647",
+       "decimal or larger -> CR.BAD_INPUT"
+      ]
+     },
+     {
+      "name": "set reserved keys",
+      "values": [
+       "_reference",
+       "_priority",
+       "_tags",
+       "_if_exists (refused)"
+      ]
+     }
+    ],
+    "steps": [
+     "Open queue items (filter by status, search 1-500 per page)",
+     "Tick items, choose action",
+     "Confirm"
+    ],
+    "expected": "Items updated; in-progress items skipped; single audit per action (e.g. queue.items_change).",
+    "negative_cases": [
+     "Change >1000 -> CR.TOO_LARGE",
+     "Model check fails -> nothing changed, CR.BAD_ITEM",
+     "Edit item in progress refused"
+    ],
+    "preconditions": "Items exist.",
+    "source": "ControlRoomServer.java (queues/{id}/items/*); Platform.java changeItems; docs/functional/05-work-queues.md s4, s6, s9"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Validate (approve/reject) an uncertain work item (To validate)",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (queues.work; Consumer)"
+    ],
+    "dimensions": [
+     {
+      "name": "decision",
+      "values": [
+       "approve with corrected fields",
+       "reject with reason"
+      ]
+     },
+     {
+      "name": "item state",
+      "values": [
+       "review",
+       "other -> CR.CONFLICT"
+      ]
+     }
+    ],
+    "steps": [
+     "Open item in To validate",
+     "Correct highlighted fields",
+     "Approve or Reject (POST /api/queues/{id}/items/{item}/validate)"
+    ],
+    "expected": "Approve returns item to new with validated_fields; reject fails with VALIDATION.REJECTED.",
+    "negative_cases": [
+     "Reject without reason refused",
+     "Not in review -> CR.CONFLICT"
+    ],
+    "preconditions": "Agent returned output validation.",
+    "source": "Platform.java validateItem; docs/functional/05-work-queues.md s8"
+   },
+   {
+    "area": "Work queues",
+    "activity": "Set queue members, export and import queue definitions",
+    "roles": [
+     "bot_creator",
+     "admin (queues.manage; Owner); queues.all bypass"
+    ],
+    "dimensions": [
+     {
+      "name": "member place",
+      "values": [
+       "Owner",
+       "Participant",
+       "Consumer"
+      ]
+     },
+     {
+      "name": "principal",
+      "values": [
+       "user:",
+       "role:",
+       "team:"
+      ]
+     },
+     {
+      "name": "owner rule",
+      "values": [
+       "at least one owner",
+       "saver must remain owner unless queues.all"
+      ]
+     },
+     {
+      "name": "export items",
+      "values": [
+       "false",
+       "true (waiting new/retry/deferred up to 10000)"
+      ]
+     },
+     {
+      "name": "import name",
+      "values": [
+       "new name",
+       "existing name refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Queue > Members (PUT /api/queues/{id}/members)",
+     "Export definition (GET /api/queues/{id}/export?items=)",
+     "Import queue (POST /api/queues/import {definition, name})"
+    ],
+    "expected": "Import links agent/pool by name, reuses or creates model, lists everything missing.",
+    "negative_cases": [
+     "No owner left refused"
+    ],
+    "preconditions": "Queue exists.",
+    "source": "ControlRoomServer.java (queues members/export/import); docs/functional/05-work-queues.md s10, s11"
+   },
+   {
+    "area": "Workflow runs",
+    "activity": "Start, cancel, remind, reassign or skip a step in a workflow run",
+    "roles": [
+     "bot_runner",
+     "bot_creator",
+     "admin (start runs.start; cancel others/remind/reassign/skip runs.stop; starter may cancel own)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "start (optional data, start form, reference <=200)",
+       "cancel",
+       "remind",
+       "reassign",
+       "skip (with reason)"
+      ]
+     },
+     {
+      "name": "run state",
+      "values": [
+       "running",
+       "waiting",
+       "completed",
+       "failed",
+       "cancelled"
+      ]
+     },
+     {
+      "name": "stage types",
+      "values": [
+       "bot",
+       "form",
+       "approval",
+       "decision",
+       "notify",
+       "parallel",
+       "wait",
+       "subflow",
+       "end"
+      ]
+     }
+    ],
+    "steps": [
+     "Run > Workflow runs",
+     "Start a workflow with data/start form",
+     "Open a run timeline; Cancel, Remind, Reassign or Skip step"
+    ],
+    "expected": "Timeline events recorded; audited workflow.start/cancel/remind/reassign/skip.",
+    "negative_cases": [
+     "No stages -> WF.EMPTY",
+     "No live version -> CR.NO_PRODUCTION",
+     "Cancelling an ended run refused"
+    ],
+    "preconditions": "Workflow published (.process.json).",
+    "source": "platform/modules/orchestration/src/main/java/com/oneofficeautomation/modules/orchestration/OrchestrationModule.java (start, cancel, remind, reassign, skip); Workflows.java; docs/functional/06-workflows-and-human-tasks.md s4-s6, s13"
+   },
+   {
+    "area": "Task inbox",
+    "activity": "Claim, give back and complete human tasks and approvals",
+    "roles": [
+     "any assignee",
+     "admin (users.manage acts on any task)"
+    ],
+    "dimensions": [
+     {
+      "name": "kind",
+      "values": [
+       "form",
+       "approval",
+       "notification",
+       "Review document (Document Automation)"
+      ]
+     },
+     {
+      "name": "state",
+      "values": [
+       "open",
+       "claimed",
+       "completed",
+       "cancelled"
+      ]
+     },
+     {
+      "name": "outcome",
+      "values": [
+       "submitted",
+       "approved",
+       "rejected",
+       "done"
+      ]
+     },
+     {
+      "name": "filters",
+      "values": [
+       "tab",
+       "q",
+       "kind",
+       "overdue",
+       "mine",
+       "all"
+      ]
+     },
+     {
+      "name": "form field checks",
+      "values": [
+       "Number min/max",
+       "Dropdown/Radio option",
+       "Email",
+       "Date YYYY-MM-DD",
+       "required empty -> 'LABEL is required'"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Task inbox (#/inbox)",
+     "Take (POST /api/tasks/{id}/claim) or Give back (release)",
+     "Fill form or Approve/Reject with comment (POST /api/tasks/{id}/complete)"
+    ],
+    "expected": "Task completed; workflow continues; audited task.claim/release/complete.",
+    "negative_cases": [
+     "Someone else took it -> 'Someone else took this task'",
+     "Completing completed/cancelled task -> CR.CONFLICT",
+     "Reject without reason when reason_required"
+    ],
+    "preconditions": "Task assigned.",
+    "source": "TaskInbox.java; ControlRoomServer.java (tasks); docs/functional/06-workflows-and-human-tasks.md s8-s11"
+   },
+   {
+    "area": "Settings (Notifications)",
+    "activity": "Configure approval channels: e-mail action links, Teams cards, phone push",
+    "roles": [
+     "admin (settings.manage); push opt-in by each user"
+    ],
+    "dimensions": [
+     {
+      "name": "task_action_links",
+      "values": [
+       "off (default)",
+       "on (needs public_url)"
+      ]
+     },
+     {
+      "name": "task_link_hours",
+      "values": [
+       "link validity hours"
+      ]
+     },
+     {
+      "name": "teams_approval_webhook_ref",
+      "values": [
+       "vault reference",
+       "empty"
+      ]
+     },
+     {
+      "name": "push_server",
+      "values": [
+       "ntfy.sh",
+       "own ntfy server"
+      ]
+     },
+     {
+      "name": "user push",
+      "values": [
+       "enable (POST /api/me/push)",
+       "disable (DELETE)",
+       "test (POST /api/me/push/test)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings: set public_url, task_action_links, Teams webhook ref, push server",
+     "Test Teams (POST /api/settings/teams-test)",
+     "Users enable push in profile"
+    ],
+    "expected": "Assignees get signed Approve/Reject links, Teams Adaptive Cards, phone pushes.",
+    "negative_cases": [
+     "Links without public_url do not work",
+     "Link opened by scanner decides nothing (confirm page)"
+    ],
+    "preconditions": "Admin.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/ApprovalChannels.java; ControlRoomServer.java (me/push, settings/teams-test)"
+   },
+   {
+    "area": "Settings > E-mail",
+    "activity": "Configure outgoing e-mail and send a test",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "port",
+      "values": [
+       "587 (default)",
+       "other"
+      ]
+     },
+     {
+      "name": "security",
+      "values": [
+       "starttls",
+       "ssl",
+       "none (trusted network only)"
+      ]
+     },
+     {
+      "name": "password",
+      "values": [
+       "vault reference"
+      ]
+     },
+     {
+      "name": "certificate",
+      "values": [
+       "names the server",
+       "mismatch refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > E-mail",
+     "Set server, port, security, account, password ref, sender",
+     "Send a test e-mail (POST /api/settings/mail-test {to})"
+    ],
+    "expected": "Used for workflow notifications, alerts and licence reminders.",
+    "negative_cases": [
+     "Wrong credentials -> test fails"
+    ],
+    "preconditions": "Vault credential.",
+    "source": "Mailer.java; ControlRoomServer.java (settings/mail-test); docs/functional/11-operations-audit-and-dashboards.md s9"
+   },
+   {
+    "area": "Alerts / Alert rules",
+    "activity": "Create, change, test, enable/disable, delete alert rules",
+    "roles": [
+     "admin (alerts.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "kind",
+      "values": [
+       "A run fails",
+       "Too many runs fail (default 50% over 60 min)",
+       "A run takes too long (default 60 min)",
+       "A runner stops reporting (default 5 min)",
+       "Work queue items are overdue (default 1)",
+       "An AI budget is nearly used (default 80%)",
+       "A schedule did not run",
+       "An agent raises an alert"
+      ]
+     },
+     {
+      "name": "severity",
+      "values": [
+       "warning",
+       "critical"
+      ]
+     },
+     {
+      "name": "notify_to",
+      "values": [
+       "user:NAME",
+       "role:NAME",
+       "e-mail address",
+       "teams:FOLDER/CREDENTIAL/ATTRIBUTE"
+      ]
+     },
+     {
+      "name": "webhook_url",
+      "values": [
+       "empty",
+       "URL (SaaS: public only)"
+      ]
+     },
+     {
+      "name": "enabled",
+      "values": [
+       "true",
+       "false"
+      ]
+     }
+    ],
+    "steps": [
+     "Monitor > Alert rules",
+     "Create (POST /api/alert-rules) with kind, scope, threshold, window_minutes, notify_to, webhook_url, severity",
+     "Test (POST /api/alert-rules/{id}/test)",
+     "Toggle (PATCH) or delete"
+    ],
+    "expected": "Leader checks rules each minute; one alert per subject; sent to inbox/e-mail/Teams/webhook.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN",
+     "Teams credential author may not use -> refused"
+    ],
+    "preconditions": "Insights module.",
+    "source": "platform/modules/insights/src/main/java (alert-rules, alerts.manage); docs/functional/11-operations-audit-and-dashboards.md Alerts"
+   },
+   {
+    "area": "Alerts",
+    "activity": "View and acknowledge alerts; set personal Notify me",
+    "roles": [
+     "viewer",
+     "bot_runner",
+     "bot_creator",
+     "admin (analytics.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "status",
+      "values": [
+       "open",
+       "acknowledged",
+       "cleared",
+       "all"
+      ]
+     },
+     {
+      "name": "severity",
+      "values": [
+       "critical",
+       "warning"
+      ]
+     },
+     {
+      "name": "notify me on",
+      "values": [
+       "failure",
+       "success",
+       "either",
+       "one run"
+      ]
+     }
+    ],
+    "steps": [
+     "Monitor > Alerts (#/alerts)",
+     "Tick and Acknowledge (POST /api/alerts/acknowledge)",
+     "Notify me on an agent (POST /api/alerts/notify-me); remove (DELETE /api/alerts/mine/{id})"
+    ],
+    "expected": "Alerts acknowledged; personal notices created.",
+    "negative_cases": [
+     "No analytics.view -> hidden"
+    ],
+    "preconditions": "Alerts exist.",
+    "source": "platform/modules/insights/src/main/java (alerts route); docs/functional/11-operations-audit-and-dashboards.md Alerts"
+   },
+   {
+    "area": "Monitor (Operations, Runners, Work queues, Value)",
+    "activity": "Monitor operations, runner capacity, queue insights and value",
+    "roles": [
+     "viewer",
+     "bot_runner",
+     "bot_creator",
+     "admin (analytics.view; queue insights queues.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "page",
+      "values": [
+       "Status",
+       "Operations",
+       "Operations > Runners",
+       "Operations > Work queues",
+       "Runner status",
+       "Business > Value",
+       "Business > Agents"
+      ]
+     },
+     {
+      "name": "period",
+      "values": [
+       "24 hours",
+       "7 days",
+       "30 days",
+       "90 days",
+       "1 year (Value)"
+      ]
+     },
+     {
+      "name": "pool filter",
+      "values": [
+       "all",
+       "pool id",
+       "unknown -> CR.NOT_FOUND"
+      ]
+     },
+     {
+      "name": "export report",
+      "values": [
+       "most_run",
+       "longest",
+       "most_failed",
+       "by_runner",
+       "by_day",
+       "by_source",
+       "run_history",
+       "runners"
+      ]
+     }
+    ],
+    "steps": [
+     "Open Monitor > Operations",
+     "Choose period, filters, pool",
+     "Export CSV (GET /api/analytics/export?report=)"
+    ],
+    "expected": "Figures, heatmap and advice (e.g. add a runner at >=80% use).",
+    "negative_cases": [
+     "Unknown pool -> CR.NOT_FOUND"
+    ],
+    "preconditions": "Run history.",
+    "source": "platform/modules/insights/src/main/java (analytics); docs/functional/11-operations-audit-and-dashboards.md s5"
+   },
+   {
+    "area": "Dashboards",
+    "activity": "Make, change, copy and e-mail dashboards; set savings and goals",
+    "roles": [
+     "admin (insights.design dashboards; insights.admin savings/goal)",
+     "analytics.view to see"
+    ],
+    "dimensions": [
+     {
+      "name": "widget source",
+      "values": [
+       "kpi (sum avg count min max last)",
+       "output",
+       "runs (runs, success_rate, failed, ...)"
+      ]
+     },
+     {
+      "name": "group",
+      "values": [
+       "none",
+       "day",
+       "week",
+       "month",
+       "agent",
+       "value"
+      ]
+     },
+     {
+      "name": "type",
+      "values": [
+       "number",
+       "bars",
+       "line",
+       "table",
+       "pie"
+      ]
+     },
+     {
+      "name": "period",
+      "values": [
+       "1-365 days (default 30)"
+      ]
+     },
+     {
+      "name": "starter",
+      "values": [
+       "Operations at a glance",
+       "Value",
+       "first KPI"
+      ]
+     },
+     {
+      "name": "savings",
+      "values": [
+       "POST /api/repo/roi {minutes_saved, hourly_cost, estimated_runs_month}",
+       "POST /api/analytics/queue-savings",
+       "POST /api/analytics/goal {hours, money}"
+      ]
+     }
+    ],
+    "steps": [
+     "Monitor > Dashboards",
+     "New dashboard from template or blank",
+     "Add widgets via form or JSON",
+     "Copy as own; export widget CSV"
+    ],
+    "expected": "Dashboard saved; savings/goal reflected in Business > Value.",
+    "negative_cases": [
+     "bot_creator without insights.design cannot create"
+    ],
+    "preconditions": "KPI outputs recorded.",
+    "source": "platform/modules/insights/src/main/java (dashboards; insights.design, insights.admin); ControlRoomServer.java (analytics/goal, queue-savings, repo/roi); docs/functional/11-operations-audit-and-dashboards.md s6"
+   },
+   {
+    "area": "Audit Trail",
+    "activity": "Search, export and verify the audit trail",
+    "roles": [
+     "admin (audit.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "result",
+      "values": [
+       "ok",
+       "failed",
+       "denied",
+       "not_found"
+      ]
+     },
+     {
+      "name": "filters",
+      "values": [
+       "q",
+       "actor",
+       "action (exact or prefix e.g. repo.)",
+       "object_type",
+       "object_id",
+       "from/to",
+       "sort newest/oldest"
+      ]
+     },
+     {
+      "name": "page size",
+      "values": [
+       "up to 1000"
+      ]
+     },
+     {
+      "name": "export",
+      "values": [
+       "CSV up to 50000 (audited audit.export)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Audit Trail (#/audit)",
+     "Filter and page (GET /api/audit)",
+     "Export CSV (GET /api/audit/export)",
+     "Verify integrity (GET /api/audit/verify)"
+    ],
+    "expected": "Hash-chain verification reports edited/deleted records.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Admin.",
+    "source": "Audit.java; ControlRoomServer.java (audit); docs/functional/11-operations-audit-and-dashboards.md s7"
+   },
+   {
+    "area": "Event subscriptions",
+    "activity": "Manage event subscriptions, OTLP traces and metrics token",
+    "roles": [
+     "admin (events.manage; metrics.view for /metrics)"
+    ],
+    "dimensions": [
+     {
+      "name": "events",
+      "values": [
+       "run.queued",
+       "run.started",
+       "run.finished",
+       "run.failed",
+       "run.paused",
+       "run.resumed",
+       "run.log",
+       "queue.item_added",
+       "queue.item_started",
+       "queue.item_finished",
+       "queue.item_abandoned",
+       "runner.online",
+       "runner.offline",
+       "alert.raised",
+       "audit.entry"
+      ]
+     },
+     {
+      "name": "format",
+      "values": [
+       "json",
+       "splunk"
+      ]
+     },
+     {
+      "name": "enabled",
+      "values": [
+       "true",
+       "false (PATCH; on resets failures)"
+      ]
+     },
+     {
+      "name": "rotate_secret",
+      "values": [
+       "true",
+       "false"
+      ]
+     },
+     {
+      "name": "OTLP",
+      "values": [
+       "enabled",
+       "url",
+       "headers {name, ref}"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Event subscriptions",
+     "Create (POST /api/event-subscriptions) name, url, events, format, filters, secret",
+     "Test (POST /api/event-subscriptions/{id}/test)",
+     "Configure OTLP (PUT /api/event-subscriptions/otlp) and test",
+     "Make metrics token (POST /api/metrics-token) shown once; delete"
+    ],
+    "expected": "Events delivered as they happen; secret shown once.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN",
+     "http/private addresses refused unless allowed"
+    ],
+    "preconditions": "Admin.",
+    "source": "EventSubscriptions.java; Metrics.java; ControlRoomServer.java (event-subscriptions, metrics-token); docs/functional/11-operations-audit-and-dashboards.md s7 (G38)"
+   },
+   {
+    "area": "Settings > Retention",
+    "activity": "Configure history retention",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "setting",
+      "values": [
+       "run_log_retention_days",
+       "run_retention_days",
+       "ai_call_retention_days",
+       "ai_feedback_retention_days (365)",
+       "work_item_retention_days",
+       "runner_usage_retention_days (90)",
+       "trigger_history_retention_days (90)",
+       "audit_retention_days (>= 90 when set)"
+      ]
+     },
+     {
+      "name": "value",
+      "values": [
+       "0 keep",
+       "N days"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > Retention",
+     "Set days, save"
+    ],
+    "expected": "Hourly removal; audit records archived to audit-archive first.",
+    "negative_cases": [
+     "audit_retention_days below 90 refused"
+    ],
+    "preconditions": "Admin.",
+    "source": "docs/functional/11-operations-audit-and-dashboards.md s8"
+   },
+   {
+    "area": "Settings > Backups",
+    "activity": "Configure scheduled backups and back up now; restore from CLI",
+    "roles": [
+     "admin (settings.manage); server operator for CLI"
+    ],
+    "dimensions": [
+     {
+      "name": "backup_hours",
+      "values": [
+       "0 off",
+       "1-168"
+      ]
+     },
+     {
+      "name": "backup_keep_days",
+      "values": [
+       "1-3650 (default 7)"
+      ]
+     },
+     {
+      "name": "backup_folder",
+      "values": [
+       "data/backups (default)",
+       "custom folder (refused in SaaS)"
+      ]
+     },
+     {
+      "name": "CLI",
+      "values": [
+       "ooa backup now",
+       "ooa backup list",
+       "ooa backup restore FILE (server stopped)",
+       "--replace"
+      ]
+     },
+     {
+      "name": "restore vault key",
+      "values": [
+       "same key",
+       "other vault key -> refused"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Settings > Backups; set schedule",
+     "Back up now (POST /api/backups); view status (GET /api/backups)",
+     "To restore: stop server, run ooa backup restore FILE [--replace]"
+    ],
+    "expected": "One zip with all tables and repository files; vault key never included.",
+    "negative_cases": [
+     "Restore with different vault key refused",
+     "Choosing a server folder in SaaS refused"
+    ],
+    "preconditions": "Admin; master.key backed up separately.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/Backups.java; ControlRoomServer.java (backups); docs/functional/11-operations-audit-and-dashboards.md s10; docs/user-guide/06-administrators-guide.md line 700"
+   },
+   {
+    "area": "Settings / Server",
+    "activity": "Upgrade One CommandCenter database and view cluster nodes",
+    "roles": [
+     "admin (settings.manage for nodes); server operator for CLI"
+    ],
+    "dimensions": [
+     {
+      "name": "schema state",
+      "values": [
+       "current",
+       "older (ooa db migrate)",
+       "newer than release -> CR.DB_NEWER"
+      ]
+     },
+     {
+      "name": "nodes",
+      "values": [
+       "single",
+       "several (leader runs schedules/triggers/queues/backups; takeover ~30 s)"
+      ]
+     }
+    ],
+    "steps": [
+     "Back up (ooa backup now and database backup)",
+     "Run ooa db migrate with new release",
+     "Check Settings > This One CommandCenter / Several nodes (GET /api/cluster)"
+    ],
+    "expected": "Schema upgraded; node list shows leader.",
+    "negative_cases": [
+     "Newer schema -> CR.DB_NEWER"
+    ],
+    "preconditions": "Server access.",
+    "source": "docs/infrastructure/05-databases.md (upgrade, CR.DB_NEWER); ControlRoomServer.java (cluster requires settings.manage); docs/functional/11-operations-audit-and-dashboards.md s11"
+   },
+   {
+    "area": "Agent ToolKits",
+    "activity": "Switch toolkits on/off, view versions and update agents' toolkit range",
+    "roles": [
+     "admin (toolkits.manage); list via API repo.view"
+    ],
+    "dimensions": [
+     {
+      "name": "enabled",
+      "values": [
+       "true",
+       "false",
+       "core (cannot be switched off)"
+      ]
+     },
+     {
+      "name": "action",
+      "values": [
+       "used-by (GET /api/toolkits/{id}/used-by)",
+       "versions (GET /api/toolkits/{id}/versions)",
+       "update-agents {range, paths} (POST)"
+      ]
+     },
+     {
+      "name": "agent state on update",
+      "values": [
+       "free (new version, live unchanged)",
+       "checked out by other (left alone, reported)"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Agent ToolKits",
+     "Switch off/on (PATCH /api/toolkits/{id})",
+     "Open Versions; Update agents with new range"
+    ],
+    "expected": "Switched-off toolkit blocks check-in and runs (CR.TOOLKIT_DISABLED).",
+    "negative_cases": [
+     "Switching off core refused",
+     "Runs using disabled toolkit -> CR.TOOLKIT_DISABLED"
+    ],
+    "preconditions": "Admin.",
+    "source": "ControlRoomServer.java (toolkits); docs/functional/02-toolkits-and-actions.md s10"
+   },
+   {
+    "area": "Agent ToolKits",
+    "activity": "Manage custom signed toolkits and trusted publishers",
+    "roles": [
+     "admin (toolkits.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "action",
+      "values": [
+       "add publisher {publisher, public_key}",
+       "remove publisher",
+       "upload toolkit jar (POST /api/toolkits/custom)",
+       "delete version (DELETE /api/toolkits/custom/{id})"
+      ]
+     },
+     {
+      "name": "upload validity",
+      "values": [
+       "signed by trusted publisher",
+       "unsigned",
+       "untrusted publisher/other key",
+       "uses product toolkit id or another publisher's id",
+       "reused version number with different contents"
+      ]
+     },
+     {
+      "name": "delete version",
+      "values": [
+       "other versions exist",
+       "only version and agents use it (refused)"
+      ]
+     },
+     {
+      "name": "CLI",
+      "values": [
+       "ooa toolkit keygen",
+       "ooa toolkit sign",
+       "ooa toolkit inspect"
+      ]
+     }
+    ],
+    "steps": [
+     "Add trusted publisher public key",
+     "Upload signed jar",
+     "Agents select version by range; delete old versions"
+    ],
+    "expected": "Version loads side by side; checksum and signature re-checked on runner (RUN.TOOLKIT_LOAD on failure).",
+    "negative_cases": [
+     "Upload refused for listed reasons",
+     "Removing publisher with versions left refused"
+    ],
+    "preconditions": "Toolkit built with SDK.",
+    "source": "repository/CustomToolkits.java; ControlRoomServer.java (toolkits/custom, toolkits/publishers); docs/functional/02-toolkits-and-actions.md s11"
+   },
+   {
+    "area": "Model Connections",
+    "activity": "Create, edit, test and delete an AI model connection with budgets and limits",
+    "roles": [
+     "admin (connections.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "provider",
+      "values": [
+       "openai",
+       "azure_openai",
+       "anthropic",
+       "aws_bedrock",
+       "aws_bedrock_sagemaker",
+       "google_vertex",
+       "huggingface",
+       "openai_compatible"
+      ]
+     },
+     {
+      "name": "type",
+      "values": [
+       "standard",
+       "fine_tuned"
+      ]
+     },
+     {
+      "name": "tokens a month",
+      "values": [
+       "0 (no limit)",
+       "up to 10^12"
+      ]
+     },
+     {
+      "name": "calls a minute",
+      "values": [
+       "0-100000"
+      ]
+     },
+     {
+      "name": "calls a run",
+      "values": [
+       "0-1000000"
+      ]
+     },
+     {
+      "name": "content check",
+      "values": [
+       "none",
+       "moderation (OpenAI, Azure OpenAI, OpenAI-compatible)"
+      ]
+     },
+     {
+      "name": "roles",
+      "values": [
+       "empty (all)",
+       "named existing roles",
+       "unknown role (refused)"
+      ]
+     },
+     {
+      "name": "fallback",
+      "values": [
+       "empty",
+       "other connection",
+       "itself/missing/loop/chain >3/narrower roles (refused)"
+      ]
+     },
+     {
+      "name": "key",
+      "values": [
+       "vault reference folder/credential/attribute"
+      ]
+     },
+     {
+      "name": "other",
+      "values": [
+       "data_region",
+       "region",
+       "retires_on",
+       "PII analyzer https://",
+       "prices per 1000 tokens"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Model Connections",
+     "New connection: name, provider, model, endpoint, key ref, limits, roles, fallback",
+     "Test connection (POST /api/connections/test)",
+     "Save (PUT /api/connections/{name}); delete (DELETE)"
+    ],
+    "expected": "Connection listed with tokens used this month vs budget; over budget -> AI.BUDGET_REACHED; audited connection.test/save/delete.",
+    "negative_cases": [
+     "Delete a connection named as fallback -> CR.CONFLICT",
+     "Tester not vault consumer -> refused",
+     "Non-admin -> CR.FORBIDDEN"
+    ],
+    "preconditions": "Key stored in vault.",
+    "source": "ControlRoomServer.java (connections); Platform.java saveModelConnection/testModelConnection; docs/functional/09-ai-features.md s1, s2, s4"
+   },
+   {
+    "area": "Model Connections (AI gateway)",
+    "activity": "Manage AI gateway model aliases and default",
+    "roles": [
+     "admin (connections.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "alias name",
+      "values": [
+       "^[a-z0-9][a-z0-9._-]{0,59}$ (e.g. document-extract, document-classify)",
+       "invalid"
+      ]
+     },
+     {
+      "name": "connection",
+      "values": [
+       "existing connection"
+      ]
+     },
+     {
+      "name": "fallbacks",
+      "values": [
+       "ordered list of other connections"
+      ]
+     }
+    ],
+    "steps": [
+     "GET /api/ai/v1/aliases (with this month's usage)",
+     "PUT /api/ai/v1/aliases/{alias} {connection, fallbacks}",
+     "PUT /api/ai/v1/default",
+     "DELETE /api/ai/v1/aliases/{alias}"
+    ],
+    "expected": "Gateway callers (e.g. DocFlow) routed to connection then fallbacks; ai.alias.save audited.",
+    "negative_cases": [
+     "Non-admin -> CR.FORBIDDEN",
+     "Budget used up -> next connection in alias"
+    ],
+    "preconditions": "Model connections exist.",
+    "source": "platform/control-room/src/main/java/com/oneofficeautomation/controlroom/AiGateway.java; ControlRoomServer.java (ai/v1/aliases, ai/v1/default)"
+   },
+   {
+    "area": "AI governance",
+    "activity": "Review AI calls, costs and masking",
+    "roles": [
+     "admin (audit.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "group by",
+      "values": [
+       "model",
+       "agent",
+       "person"
+      ]
+     },
+     {
+      "name": "period",
+      "values": [
+       "chosen period"
+      ]
+     },
+     {
+      "name": "currency",
+      "values": [
+       "per currency, never added"
+      ]
+     }
+    ],
+    "steps": [
+     "Monitor > AI governance (GET /api/governance)",
+     "Choose period; inspect latest calls and fingerprints"
+    ],
+    "expected": "Totals of calls, tokens, cost per currency, masking and tool use; prompts never stored.",
+    "negative_cases": [
+     "Non-admin -> hidden"
+    ],
+    "preconditions": "AI calls recorded.",
+    "source": "ControlRoomServer.java (governance -> platform.aiGovernance); docs/functional/09-ai-features.md s6"
+   },
+   {
+    "area": "Policies (AI guardrails)",
+    "activity": "Create an AI guardrails policy for folders",
+    "roles": [
+     "admin (settings.manage)"
+    ],
+    "dimensions": [
+     {
+      "name": "content check",
+      "values": [
+       "off",
+       "log",
+       "block"
+      ]
+     },
+     {
+      "name": "injection",
+      "values": [
+       "off (default)",
+       "log",
+       "block"
+      ]
+     },
+     {
+      "name": "tool_rules action",
+      "values": [
+       "allow",
+       "log",
+       "ask",
+       "block"
+      ]
+     },
+     {
+      "name": "tool rule tool",
+      "values": [
+       "agent id",
+       "path or folder/",
+       "mcp:NAME",
+       "mcp:*",
+       "a2a:NAME",
+       "a2a:*",
+       "knowledge",
+       "form",
+       "*"
+      ]
+     },
+     {
+      "name": "mask_kinds",
+      "values": [
+       "names and places",
+       "e-mail and phone",
+       "card numbers and IBANs",
+       "government ids",
+       "IP addresses"
+      ]
+     },
+     {
+      "name": "data_regions",
+      "values": [
+       "empty (all)",
+       "list"
+      ]
+     },
+     {
+      "name": "approvers",
+      "values": [
+       "user:NAME",
+       "role:NAME"
+      ]
+     }
+    ],
+    "steps": [
+     "Manage > Policies > New AI guardrails policy",
+     "Assign folders, models allowed, masking, checks, tool rules",
+     "Save; view What it stopped (GET /api/policies/{id}/stopped?days=)"
+    ],
+    "expected": "Applies to every AI step in those folders; audited policy.create/update with was/now.",
+    "negative_cases": [
+     "More than 200 tool rules refused",
+     "Model not allowed -> AI.MODEL_NOT_ALLOWED at run"
+    ],
+    "preconditions": "Governance module.",
+    "source": "platform/modules/governance/src/main/java (ctx.route policies); docs/functional/09-ai-features.md s3, s3.1"
+   },
+   {
+    "area": "Document Automation (AI > Document Automation)",
+    "activity": "Connect DocFlow and manage engines and allowed folders",
+    "roles": [
+     "admin (settings.manage for Settings; docs.engines for engines/folders; connections.manage to choose model connection)"
+    ],
+    "dimensions": [
+     {
+      "name": "DocFlow address",
+      "values": [
+       "empty = http://127.0.0.1:8085",
+       "other server"
+      ]
+     },
+     {
+      "name": "service token",
+      "values": [
+       "vault reference docflow/service/token",
+       "wrong -> 'refused the token'"
+      ]
+     },
+     {
+      "name": "Start with One CommandCenter",
+      "values": [
+       "on (default)",
+       "off / OOA_DOCFLOW_AUTOSTART=false"
+      ]
+     },
+     {
+      "name": "recognise engine",
+      "values": [
+       "Words on the page (default)",
+       "AI model",
+       "Azure Content Understanding",
+       "Google Document AI",
+       "Amazon Bedrock Data Automation"
+      ]
+     },
+     {
+      "name": "engine key source",
+      "values": [
+       "Typed here",
+       "Model connection: name"
+      ]
+     },
+     {
+      "name": "folder access",
+      "values": [
+       "can read and move files",
+       "read only",
+       "not found",
+       "no access"
+      ]
+     }
+    ],
+    "steps": [
+     "Settings > Document Automation: set address and token ref",
+     "Open AI > Document Automation; check status",
+     "Engines > Overview > Who does each job; Configure each engine",
+     "Settings > Document Automation > Folders processes may use"
+    ],
+    "expected": "DocFlow reachable; engines configured; processes restricted to allowed folders.",
+    "negative_cases": [
+     "Not reachable / refused token message",
+     "Folder outside list refused on process save"
+    ],
+    "preconditions": "DocFlow installed.",
+    "source": "platform/modules/document-automation/src/main/java/com/oneofficeautomation/modules/docauto/DocumentAutomationModule.java (docs.view/review/manage/engines); DocFlowProxy permission mapping (test); docs/DOCUMENT_AUTOMATION.md s1, s2, s3.2, s8c"
+   },
+   {
+    "area": "Document Automation",
+    "activity": "Manage processes, intake, review and delivery",
+    "roles": [
+     "bot_creator",
+     "admin (docs.manage); reviewers bot_runner/bot_creator/admin (docs.review); viewer (docs.view)"
+    ],
+    "dimensions": [
+     {
+      "name": "intake",
+      "values": [
+       "Upload",
+       "Watched folder",
+       "Mail accounts rule",
+       "Email inbox (Sign in with Microsoft / own app / IMAP)",
+       "From an agent (Send document to process)",
+       "AI assistant documents_send"
+      ]
+     },
+     {
+      "name": "delivery",
+      "values": [
+       "Start a bot (default runner or pool)"
+      ]
+     },
+     {
+      "name": "process folder permission",
+      "values": [
+       "view",
+       "run",
+       "edit",
+       "no folder (open to permission holders)"
+      ]
+     },
+     {
+      "name": "field format check",
+      "values": [
+       "digits only",
+       "amount 2 decimals",
+       "dates",
+       "e-mail",
+       "phone",
+       "IBAN",
+       "GSTIN",
+       "PAN",
+       "EIN",
+       "VAT number",
+       "invoice number",
+       "Own pattern"
+      ]
+     },
+     {
+      "name": "review action",
+      "values": [
+       "approve",
+       "reject"
+      ]
+     }
+    ],
+    "steps": [
+     "AI > Document Automation > Processes",
+     "Set intake, document types, delivery",
+     "Reviewers open Review document task from Task inbox, approve or reject",
+     "Quarantine: release or delete documents (docs.manage)"
+    ],
+    "expected": "Documents processed; review tasks created for docs.review holders; deliveries start agents.",
+    "negative_cases": [
+     "viewer adding documents refused (docs.manage)",
+     "Microsoft sign-in no longer works -> Intake shows error"
+    ],
+    "preconditions": "DocFlow connected.",
+    "source": "docs/DOCUMENT_AUTOMATION.md s2-s5; platform/modules/document-automation (DocFlowProxy df/flows, df/quarantine, df/testsets permissions)"
+   },
+   {
+    "area": "Browser connector",
+    "activity": "Install, check, roll out and remove the browser connector",
+    "roles": [
+     "Windows user on the computer (no One CommandCenter permission)"
+    ],
+    "dimensions": [
+     {
+      "name": "command",
+      "values": [
+       "ooa browser-connector install [--home DIR]",
+       "ooa browser-connector status",
+       "ooa browser-connector uninstall"
+      ]
+     },
+     {
+      "name": "browser",
+      "values": [
+       "Edge",
+       "Chrome",
+       "Firefox"
+      ]
+     },
+     {
+      "name": "rollout",
+      "values": [
+       "Load unpacked",
+       "Edge/Chrome policy force-install id fnceeakhokkekgdehkobdpdehpfnemah",
+       "Firefox signed add-on browser-connector@oneofficeautomation.com"
+      ]
+     },
+     {
+      "name": "state",
+      "values": [
+       "Connected (green)",
+       "Not connected (red)",
+       "Not available"
+      ]
+     },
+     {
+      "name": "install context",
+      "values": [
+       "Start-menu PowerShell/Command Prompt",
+       "inside MSIX app terminal (fails silently)"
+      ]
+     }
+    ],
+    "steps": [
+     "Run bin\\ooa.bat browser-connector install as the user",
+     "Load extension or push by policy",
+     "Restart browser; check toolbar icon and ooa browser-connector status"
+    ],
+    "expected": "Host listens on 127.0.0.1 with token; agents can automate the user's own tabs.",
+    "negative_cases": [
+     "Install from MSIX terminal -> browsers cannot find connector",
+     "Service runner has no desktop/browser",
+     "Firefox temporary add-on lost after restart"
+    ],
+    "preconditions": "ONEOFFICEAUTOMATION installed on the computer.",
+    "source": "docs/user-guide/08-browser-connector-guide.md s3, s6, s9-s11; platform/browser-extension"
+   },
+   {
+    "area": "Runner (CLI)",
+    "activity": "Diagnose and move a runner",
+    "roles": [
+     "machine operator"
+    ],
+    "dimensions": [
+     {
+      "name": "command",
+      "values": [
+       "ooa agent diagnose",
+       "ooa agent move --url URL [--ca FILE]",
+       "ooa agent network",
+       "ooa check (server)"
+      ]
+     },
+     {
+      "name": "diagnose result",
+      "values": [
+       "PASS",
+       "WARN",
+       "FAIL"
+      ]
+     },
+     {
+      "name": "checks",
+      "values": [
+       "Runner settings",
+       "Name lookup",
+       "Proxy",
+       "Network",
+       "Certificate",
+       "One CommandCenter",
+       "Clock",
+       "Runner sign-in",
+       "Screen",
+       "Free disk space",
+       "Toolkits"
+      ]
+     }
+    ],
+    "steps": [
+     "Run bin\\ooa.bat agent diagnose on the runner",
+     "Fix reported problems",
+     "After server move run ooa agent move --url ... and restart"
+    ],
+    "expected": "Ends with 'No problems found.' or number of problems; moved runner keeps its registration.",
+    "negative_cases": [
+     "Clock more than a minute apart -> FAIL",
+     "Runner deleted/disabled -> Runner sign-in FAIL"
+    ],
+    "preconditions": "Runner installed.",
+    "source": "docs/user-guide/07-runner-guide.md s12, s13"
+   }
+  ]
+ }
+]
