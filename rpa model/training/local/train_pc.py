@@ -120,9 +120,19 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            # replay of the base SFT mix; rft's gentle lr (earlier rounds lost short-request points), 4 chunks of 500
            # steps, validation adds held-out job and split rows (OOA_VAL_JOBS), best chunk kept. Its model is marked
            # as one that can split a request (sft_setup.SPLIT_RECIPES; meta ooa_local.split_task)
-           "3jobs": {"steps": 2000, "chunks": 4, "lr": 0.04, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192}}
+           "3jobs": {"steps": 2000, "chunks": 4, "lr": 0.04, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 4jobs (round 3 stage 3b, notes/ROUND_4_PLAN.md C3): wired job rows, state rows, the new split grammar and
+           # the model's own fix rows (make_round3_data.py --stage 4jobs, sft_setup.refine4_shares): about 2 epochs of
+           # the ~75k-row mix (about 140M tokens) at the round-2 lr, from the start model the kit passes (--start: the
+           # 3jobs model when it held up, else 2e2), 6 chunks, validation adds the held-out wired job and no-sequence-
+           # word split rows (OOA_VAL_4JOBS), best chunk kept
+           "4jobs": {"steps": 4300, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # 4jobsprobe (plan C2): the same mix, about 20% of it once (one run with plan-lite data, one without)
+           "4jobsprobe": {"steps": 430, "chunks": 2, "lr": 0.08, "warmup_chunks": 1, "keep_best": False,
+                          "eval_rows": 192}}
 # the data step that makes a recipe's own files (train_pc --check names it when they are missing)
-RECIPE_DATA = {"3jobs": "make_round3_data.py"}
+RECIPE_DATA = {"3jobs": "make_round3_data.py", "4jobs": "make_round3_data.py --stage 4jobs",
+               "4jobsprobe": "make_round3_data.py --stage 4jobs"}
 
 
 def mark_split_task(meta, recipe):
@@ -135,6 +145,8 @@ def mark_split_task(meta, recipe):
         loc["recipe"] = recipe
     if recipe in T.SPLIT_RECIPES:
         loc["split_task"] = True
+    if recipe in T.STEP_RECIPES:              # 4jobs: the state rows taught the step path (Router._step_run)
+        loc["step_task"] = True
     return meta
 
 
@@ -799,6 +811,8 @@ def main(argv=None):
             env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)
         if state.get("recipe") in T.SPLIT_RECIPES:
             env["OOA_VAL_JOBS"] = "1"                  # + the held-out job and split rows (sft_setup.VAL_JOBS_FILES)
+        if state.get("recipe") in T.REFINE4_RECIPES:
+            env["OOA_VAL_4JOBS"] = "1"                 # + the held-out wired job / split rows (sft_setup.VAL_4JOBS_FILES)
         # keep-best: validation before the first and after the last step of every chunk (also on a CPU)
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
                             load_opt, state["base_lrs"], steps_k if keep_best else (100 if gpu else -1),

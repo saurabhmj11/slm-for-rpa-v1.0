@@ -23,7 +23,32 @@ Routing rule (checked in this order):
   rl_pending_r0  the RL row matched, R0 not run (or unknown): run rl_probe.py first
   undecided      between the thresholds (T1 98-99%, or T2 trained exact 20-50%): read the numbers by hand
   incomplete     T1 or T2 missing: the rule cannot be read
-Writes --out (round3_gate.json): lever, decision, why, numbers, signals, missing, inputs."""
+Writes --out (round3_gate.json): lever, decision, why, numbers, signals, missing, inputs.
+
+Stage gates (notes/ROUND_4_PLAN.md D, the round-4 plan run as round 3 stages 3a-3d):
+
+    python training/local/round3_gate.py stage NAME --new FILE [FILE ...] [--ref FILE ...] [--set K=V ...]
+                                         [--ref-set K=V ...] [--out FILE]
+
+  start  which model 3b starts from: --new the 3jobs model's numbers, --ref 2e2's. The 3jobs model when it is at
+         least as good on the 289 set and on composed-split, else 2e2 (--new-path / --ref-path are echoed as "start_path")
+  probe  --ref the start model, --new the probe run without plan-lite, --lite the probe run with plan-lite: wired-job
+         exact must rise by at least 8 points (else kill G1); plan-lite is kept only if the 289 set drops by 2 or less
+  3b     go: composed (best of split and step path, per 150) >= 30, 289 >= 80, loops <= 7; kill: composed <= 23 or
+         289 <= 77 (revert to the control); between: one more epoch (--extra-epoch-done: undecided, the control stays)
+  step   the step path: kill state rows when it is 3 or more below split mode, or stops early on over 10%
+  3c     keep: composed +5 over 3b (--ref), loops <= 3b + 2, actions/needed <= 1.15, 289 at most 2 below 3b; a loop rise
+         over 50% kills. Also says whether 3d (DPO) is worth running: loops or overrun persist
+  3d     kill (revert to 3c, --ref): held-out pair accuracy < 65% (dpo_pc's dpo_report.json), composed gain < 5, loops
+         rising, or short solved down by more than 2 of 64
+  null   the noise rule alone: within +-3 of the reference on the 289 set and on composed is a null result (3b and 3c
+         report it too); --ref missing: the plan's base (83 of 289, composed 20 with split)
+
+Numbers files (merged in order, --set last): a flat JSON of the keys below (or under "scores"), a score_split.py
+summary.json (configs whole / split / step / oracle -> composed_*, requests -> composed_n) or dpo_pc's report.
+  s289, composed_split, composed_step, composed_oracle, composed_whole, composed_n, loops, actions_per_needed,
+  short_solved, step_early_stop_rate, wired_job_exact_pct, heldout_pair_accuracy
+Writes --out (default local_run/round3_gate_<stage>.json): stage, lever, decision, why, new, ref, null_result."""
 import argparse
 import json
 import sys
@@ -166,7 +191,353 @@ def decide(t1, t2, rl, drop=T1_DROP):
     return "undecided", why or ["no rule matched"]
 
 
+# ---------------------------------------------------------------------------------------------- stage gates (plan D)
+PER = 150                      # composed numbers are compared per 150 requests
+BASE_289 = 83                  # the plan's base when there is no reference (2e2)
+BASE_COMPOSED = 20             # composed right with split, of 150
+NULL_BAND = 3                  # within this of the reference on 289 and composed: a null result
+PROBE_G1_RISE = 8.0            # wired-job exact must rise by this many points
+PROBE_LITE_DROP = 2            # plan-lite kept only if the 289 set drops by at most this
+GO_COMPOSED, GO_289, GO_LOOPS = 30, 80, 7
+KILL_COMPOSED, KILL_289 = 23, 77
+STEP_BELOW = 3                 # the step path this far below split mode: kill state rows
+STEP_EARLY = 0.10              # ... or stopping early on more than this share of requests
+KEEP_GAIN, KEEP_LOOPS_UP, KEEP_APN, KEEP_289_DROP, KEEP_LOOP_RISE = 5, 2, 1.15, 2, 0.5
+DPO_LOOPS, DPO_APN = 3, 1.10   # 3d is worth running when loops or overrun persist after 3c
+DPO_MIN_ACC, DPO_GAIN, DPO_SHORT_DROP = 0.65, 5, 2
+STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null")
+
+KEYS = ("s289", "composed_split", "composed_step", "composed_oracle", "composed_whole", "composed_n", "loops",
+        "actions_per_needed", "short_solved", "step_early_stop_rate", "wired_job_exact_pct", "heldout_pair_accuracy")
+ALIASES = {"289": "s289", "right_289": "s289", "score_289": "s289", "composed": "composed_split",
+           "split_right": "composed_split", "step_right": "composed_step", "oracle_right": "composed_oracle",
+           "composed_requests": "composed_n", "apn": "actions_per_needed", "actions_needed": "actions_per_needed",
+           "wired_exact_pct": "wired_job_exact_pct", "pair_accuracy": "heldout_pair_accuracy"}
+
+STAGE_DECISIONS = {
+    ("start", "3jobs"): "Start 3b from the 3jobs model (at least as good as 2e2 on 289 and composed-split).",
+    ("start", "2e2"): "Start 3b from 2e2 (the 3jobs model is worse on 289 or composed-split, or was not scored).",
+    ("probe", "go"): "Probe passed: keep G1 (wired job rows).",
+    ("probe", "kill_g1"): "Kill G1: wired-job exact did not rise enough in the probe.",
+    ("3b", "go"): "3b go: continue with 3c (strict rejection sampling).",
+    ("3b", "kill"): "3b kill: revert to the control (3a / the start model).",
+    ("3b", "one_more_epoch"): "3b between the bars: train one more epoch, then run this gate again with "
+                              "--extra-epoch-done.",
+    ("3b", "undecided"): "3b still between the bars after the extra epoch: no go; the control stays. Read the numbers "
+                         "by hand.",
+    ("step", "keep"): "Keep the state rows (the step path holds up).",
+    ("step", "kill"): "Kill the state rows: the step path is below split mode or stops early too often.",
+    ("3c", "keep"): "3c keep: the strict-RFT model replaces 3b.",
+    ("3c", "kill"): "3c kill: revert to 3b.",
+    ("3d", "keep"): "3d keep: the DPO model replaces 3c.",
+    ("3d", "kill"): "3d kill: revert to 3c.",
+    ("null", "null"): "Null result: do not run another SFT variant on the same data line.",
+    ("null", "signal"): "Outside the noise band: a real difference (re-run a promising checkpoint with 2 seeds).",
+}
+
+
+def _num(v):
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def scores_of(d):
+    """The gate's numbers from one JSON object (flat keys, "scores", a score_split summary or a dpo_pc report)."""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for src in (d, d.get("scores") if isinstance(d.get("scores"), dict) else {}):
+        for k, v in src.items():
+            key = ALIASES.get(k, k)
+            if key in KEYS and _num(v) is not None:
+                out[key] = _num(v)
+    conf = d.get("configs")
+    if isinstance(conf, dict):                                    # score_split.py summary.json
+        for name in ("whole", "split", "step", "oracle"):
+            c = conf.get(name)
+            if isinstance(c, dict) and _num(c.get("right")) is not None:
+                out[f"composed_{name}"] = _num(c["right"])
+        st = conf.get("step") if isinstance(conf.get("step"), dict) else {}
+        if _num(st.get("early_stop_rate")) is not None:
+            out["step_early_stop_rate"] = _num(st["early_stop_rate"])
+        elif _num(st.get("stopped_early")) is not None and _num(d.get("requests")):
+            out["step_early_stop_rate"] = _num(st["stopped_early"]) / _num(d["requests"])
+        if _num(d.get("requests")):
+            out["composed_n"] = _num(d["requests"])
+    ho = d.get("heldout")
+    if isinstance(ho, dict) and _num(ho.get("pair_accuracy")) is not None:   # dpo_pc report
+        out["heldout_pair_accuracy"] = _num(ho["pair_accuracy"])
+    return out
+
+
+def merge_scores(files=(), sets=()):
+    """Numbers from files (in order), then K=V overrides; (numbers, files that could not be read)."""
+    out, bad = {}, []
+    for f in files or ():
+        d = read_json(f)
+        if d is None:
+            bad.append(str(f))
+            continue
+        out.update(scores_of(d))
+    for kv in sets or ():
+        k, _, v = str(kv).partition("=")
+        key = ALIASES.get(k.strip(), k.strip())
+        if key not in KEYS or _num(v) is None:
+            raise SystemExit(f"--set {kv!r}: want KEY=NUMBER with KEY one of {', '.join(KEYS)}")
+        out[key] = _num(v)
+    return out, bad
+
+
+def per150(s, key):
+    """A composed count scaled to 150 requests (as is when composed_n is unknown)."""
+    v = s.get(key)
+    if v is None:
+        return None
+    n = s.get("composed_n")
+    return v * PER / n if n else v
+
+
+def composed_best(s):
+    """Best of split mode and the step path, per 150 (None when neither is there)."""
+    vals = [x for x in (per150(s, "composed_split"), per150(s, "composed_step")) if x is not None]
+    return max(vals) if vals else None
+
+
+def null_result(new, ref=None, band=NULL_BAND):
+    """(null, why): within +-band of the reference (else the plan's base) on 289 and on composed."""
+    ref = ref or {}
+    r289 = ref.get("s289", BASE_289)
+    rc = composed_best(ref) if composed_best(ref) is not None else BASE_COMPOSED
+    n289, nc = new.get("s289"), composed_best(new)
+    if n289 is None or nc is None:
+        return None, ["289 or composed missing: the noise rule cannot be read"]
+    d289, dc = n289 - r289, nc - rc
+    null = abs(d289) <= band and abs(dc) <= band
+    return null, [f"289 {n289:g} vs {r289:g} ({d289:+g}), composed {nc:g} vs {rc:g} ({dc:+g}) per {PER}: "
+                  + (f"both within +-{band}: null result" if null else f"outside +-{band}")]
+
+
+def _missing(s, keys):
+    return [k for k in keys if s.get(k) is None]
+
+
+def gate_start(cand, base):
+    """3b's start: the 3jobs model (cand) when it is at least as good as 2e2 (base) on 289 and composed-split."""
+    miss = _missing(cand, ("s289", "composed_split"))
+    if miss:
+        return "2e2", [f"3jobs numbers missing ({', '.join(miss)}): start from 2e2"]
+    bmiss = _missing(base, ("s289", "composed_split"))
+    if bmiss:
+        return "2e2", [f"2e2 numbers missing ({', '.join(bmiss)}): cannot show 3jobs is as good; start from 2e2"]
+    c_s, b_s = per150(cand, "composed_split"), per150(base, "composed_split")
+    why = [f"289: 3jobs {cand['s289']:g} vs 2e2 {base['s289']:g}; composed-split per {PER}: 3jobs {c_s:g} vs "
+           f"2e2 {b_s:g}"]
+    if cand["s289"] >= base["s289"] and c_s >= b_s:
+        return "3jobs", why
+    return "2e2", why
+
+
+def gate_probe(ref, plain, lite=None):
+    """(lever, why, extra): G1 kept when wired-job exact rose by PROBE_G1_RISE points; plan-lite kept when the 289 set
+    of the plan-lite run is at most PROBE_LITE_DROP below the run without it."""
+    why, extra = [], {}
+    runs = [r for r in (plain, lite) if r and r.get("wired_job_exact_pct") is not None]
+    if ref.get("wired_job_exact_pct") is None or not runs:
+        return "incomplete", ["wired_job_exact_pct missing for the start model or the probe runs"], extra
+    best = max(r["wired_job_exact_pct"] for r in runs)
+    rise = best - ref["wired_job_exact_pct"]
+    lever = "go" if rise >= PROBE_G1_RISE else "kill_g1"
+    why.append(f"wired-job exact {ref['wired_job_exact_pct']:g}% -> {best:g}% ({rise:+.1f} points; needs "
+               f"+{PROBE_G1_RISE:g})")
+    if lite and lite.get("s289") is not None and plain and plain.get("s289") is not None:
+        drop = plain["s289"] - lite["s289"]
+        extra["plan_lite"] = drop <= PROBE_LITE_DROP
+        why.append(f"plan-lite 289 {lite['s289']:g} vs {plain['s289']:g} without ({-drop:+g}): "
+                   + ("keep plan-lite" if extra["plan_lite"] else "keep plan descriptions"))
+    else:
+        extra["plan_lite"] = False
+        why.append("plan-lite run or its 289 score missing: keep plan descriptions")
+    return lever, why, extra
+
+
+def gate_3b(new, extra_epoch_done=False):
+    """go / kill / one_more_epoch (undecided after the extra epoch)."""
+    miss = _missing(new, ("s289", "loops"))
+    comp = composed_best(new)
+    if miss or comp is None:
+        return "incomplete", [f"missing: {', '.join(miss + ([] if comp is not None else ['composed']))}"]
+    s, loops = new["s289"], new["loops"]
+    nums = f"composed {comp:g} per {PER} (best of split and step path), 289 {s:g}, loops {loops:g}"
+    if comp <= KILL_COMPOSED or s <= KILL_289:
+        return "kill", [nums + f": composed <= {KILL_COMPOSED} or 289 <= {KILL_289}"]
+    if comp >= GO_COMPOSED and s >= GO_289 and loops <= GO_LOOPS:
+        return "go", [nums + f": composed >= {GO_COMPOSED}, 289 >= {GO_289}, loops <= {GO_LOOPS}"]
+    why = [nums + ": between the go and kill bars"]
+    return ("undecided" if extra_epoch_done else "one_more_epoch"), why
+
+
+def gate_step(new):
+    """keep / kill the state rows by the step path against split mode."""
+    st, sp = per150(new, "composed_step"), per150(new, "composed_split")
+    if st is None or sp is None:
+        return "incomplete", ["composed_step or composed_split missing"]
+    why, kill = [f"step path {st:g} vs split {sp:g} per {PER}"], False
+    if sp - st >= STEP_BELOW:
+        why.append(f"step path {sp - st:g} below split (kill at {STEP_BELOW})")
+        kill = True
+    early = new.get("step_early_stop_rate")
+    if early is not None:
+        why.append(f"stops early on {early:.1%} (kill over {STEP_EARLY:.0%})")
+        kill = kill or early > STEP_EARLY
+    else:
+        why.append("early-stop rate not given")
+    return ("kill" if kill else "keep"), why
+
+
+def gate_3c(new, ref):
+    """(lever, why, extra): 3c keep against 3b (ref); extra["run_3d"]: loops or overrun persist."""
+    need = ("s289", "loops", "actions_per_needed")
+    miss = _missing(new, need) + [f"3b {k}" for k in _missing(ref, ("s289", "loops"))]
+    cn, cr = composed_best(new), composed_best(ref)
+    if miss or cn is None or cr is None:
+        return "incomplete", [f"missing: {', '.join(miss + (['composed'] if cn is None or cr is None else []))}"], {}
+    why, fails = [], []
+    gain = cn - cr
+    why.append(f"composed {cr:g} -> {cn:g} per {PER} ({gain:+g}; needs +{KEEP_GAIN})")
+    if gain < KEEP_GAIN:
+        fails.append("composed gain")
+    why.append(f"loops {ref['loops']:g} -> {new['loops']:g} (at most +{KEEP_LOOPS_UP})")
+    if new["loops"] > ref["loops"] + KEEP_LOOPS_UP:
+        fails.append("loops")
+    if ref["loops"] > 0 and (new["loops"] - ref["loops"]) / ref["loops"] > KEEP_LOOP_RISE:
+        why.append(f"loops rose {100 * (new['loops'] - ref['loops']) / ref['loops']:.0f}% (> {KEEP_LOOP_RISE:.0%}): "
+                   "automatic kill")
+        fails.append("loop rise")
+    why.append(f"actions/needed {new['actions_per_needed']:g} (at most {KEEP_APN})")
+    if new["actions_per_needed"] > KEEP_APN:
+        fails.append("actions/needed")
+    why.append(f"289 {ref['s289']:g} -> {new['s289']:g} (at most {KEEP_289_DROP} down)")
+    if ref["s289"] - new["s289"] > KEEP_289_DROP:
+        fails.append("289")
+    extra = {"run_3d": bool(new["loops"] > DPO_LOOPS or new["actions_per_needed"] > DPO_APN)}
+    why.append(f"3d (DPO): {'worth running' if extra['run_3d'] else 'not needed'} (loops > {DPO_LOOPS} or "
+               f"actions/needed > {DPO_APN})")
+    if fails:
+        why.append("failed: " + ", ".join(fails))
+    return ("kill" if fails else "keep"), why, extra
+
+
+def gate_3d(new, ref):
+    """3d kill against 3c (ref): held-out pair accuracy, composed gain, loops, short solved."""
+    miss = _missing(new, ("heldout_pair_accuracy", "loops", "short_solved"))
+    miss += [f"3c {k}" for k in _missing(ref, ("loops", "short_solved"))]
+    cn, cr = composed_best(new), composed_best(ref)
+    if miss or cn is None or cr is None:
+        return "incomplete", [f"missing: {', '.join(miss + (['composed'] if cn is None or cr is None else []))}"]
+    why, fails = [], []
+    acc = new["heldout_pair_accuracy"]
+    acc = acc / 100 if acc > 1 else acc
+    why.append(f"held-out pair accuracy {acc:.1%} (kill below {DPO_MIN_ACC:.0%})")
+    if acc < DPO_MIN_ACC:
+        fails.append("pair accuracy")
+    why.append(f"composed {cr:g} -> {cn:g} per {PER} ({cn - cr:+g}; kill below +{DPO_GAIN})")
+    if cn - cr < DPO_GAIN:
+        fails.append("composed gain")
+    why.append(f"loops {ref['loops']:g} -> {new['loops']:g}")
+    if new["loops"] > ref["loops"]:
+        fails.append("loops rising")
+    why.append(f"short solved {ref['short_solved']:g} -> {new['short_solved']:g} (kill below -{DPO_SHORT_DROP})")
+    if ref["short_solved"] - new["short_solved"] > DPO_SHORT_DROP:
+        fails.append("short solved")
+    if fails:
+        why.append("failed: " + ", ".join(fails))
+    return ("kill" if fails else "keep"), why
+
+
+def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False):
+    """(lever, why, extra) of one stage gate."""
+    ref = ref or {}
+    if stage == "start":
+        lever, why = gate_start(new, ref)
+        return lever, why, {}
+    if stage == "probe":
+        return gate_probe(ref, new, lite)
+    if stage == "3b":
+        lever, why = gate_3b(new, extra_epoch_done)
+    elif stage == "step":
+        lever, why = gate_step(new)
+        return lever, why, {}
+    elif stage == "3c":
+        lever, why, extra = gate_3c(new, ref)
+        null, nwhy = null_result(new, ref)
+        return lever, why + nwhy, dict(extra, null_result=null)
+    elif stage == "3d":
+        lever, why = gate_3d(new, ref)
+        return lever, why, {}
+    elif stage == "null":
+        null, why = null_result(new, ref)
+        return ("incomplete" if null is None else "null" if null else "signal"), why, {"null_result": null}
+    else:
+        raise ValueError(f"unknown stage {stage!r}")
+    null, nwhy = null_result(new, ref)          # 3b
+    return lever, why + nwhy, {"null_result": null}
+
+
+def stage_main(argv):
+    ap = argparse.ArgumentParser(prog="round3_gate.py stage", description="the plan D stage gates")
+    ap.add_argument("stage", choices=STAGES)
+    ap.add_argument("--rpa", default=str(RPA_DEFAULT))
+    ap.add_argument("--new", nargs="*", default=[], help="numbers of the model judged (JSON files, merged in order)")
+    ap.add_argument("--ref", nargs="*", default=[], help="numbers of the reference model (start: 2e2's)")
+    ap.add_argument("--lite", nargs="*", default=[], help="probe: the plan-lite run's numbers")
+    ap.add_argument("--set", nargs="*", default=[], help="KEY=NUMBER for the judged model (after the files)")
+    ap.add_argument("--ref-set", nargs="*", default=[])
+    ap.add_argument("--lite-set", nargs="*", default=[])
+    ap.add_argument("--new-path", default="", help="start: the 3jobs model folder (echoed as start_path)")
+    ap.add_argument("--ref-path", default="", help="start: the 2e2 model folder")
+    ap.add_argument("--extra-epoch-done", action="store_true", help="3b: the extra epoch was trained already")
+    ap.add_argument("--out", default="")
+    a = ap.parse_args(argv)
+    new, bad_n = merge_scores(a.new, a.set)
+    ref, bad_r = merge_scores(a.ref, a.ref_set)
+    lite, bad_l = merge_scores(a.lite, a.lite_set)
+    lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done)
+    rep = {"stage": a.stage, "lever": lever,
+           "decision": STAGE_DECISIONS.get((a.stage, lever), "Numbers missing: the gate cannot be read."),
+           "why": why, "new": new, "ref": ref, "unreadable": bad_n + bad_r + bad_l,
+           "inputs": {"new": a.new, "ref": a.ref, "lite": a.lite}, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if a.lite or a.lite_set:
+        rep["lite"] = lite
+    rep.update(extra)
+    if a.stage == "start":
+        rep["start_path"] = (a.new_path if lever == "3jobs" else a.ref_path) or None
+    out = Path(a.out) if a.out else Path(a.rpa) / "local_run" / f"round3_gate_{a.stage}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    print(f"== round 3 stage gate {a.stage} (notes/ROUND_4_PLAN.md D)")
+    if rep["unreadable"]:
+        print("  unreadable:", ", ".join(rep["unreadable"]))
+    print(f"\nDECISION [{lever}]: {rep['decision']}")
+    for w in why:
+        print("  -", w)
+    print(f"-> {out}")
+    return 1 if lever == "incomplete" else 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "stage":
+        return stage_main(argv[1:])
+    return routing_main(argv)
+
+
+def routing_main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(RPA_DEFAULT))
     ap.add_argument("--t1", default="")

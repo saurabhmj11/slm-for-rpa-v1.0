@@ -460,6 +460,8 @@ END_FIX = ('print0(f"OOA: micro-batches without a target not run: {_ooa_empty[0]
 
 
 VAL_JOBS_FILES = ("val_jobs.jsonl", "val_split.jsonl")     # make_round3_data.py: read only by recipe 3jobs runs
+# make_round3_data.py --stage 4jobs: held-out wired job rows and split rows with no sequence word (4jobs runs)
+VAL_4JOBS_FILES = ("val_wired_jobs.jsonl", "val_split_noseq.jsonl")
 
 
 def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
@@ -494,6 +496,10 @@ def tasks_block(sft_dir, views, smoltalk_rows=0, seed=1):
               # (make_round3_data.py), so the best chunk is one that learned them; other recipes validate as before
               + "".join(f" + ([OOADialogues({sft_dir + '/' + v!r})] if _os.environ.get('OOA_VAL_JOBS') == '1'"
                         f" and _os.path.exists({sft_dir + '/' + v!r}) else [])" for v in VAL_JOBS_FILES)
+              # 4jobs (OOA_VAL_4JOBS=1): + held-out wired job rows (unseen family pairs) and split rows with no
+              # sequence word
+              + "".join(f" + ([OOADialogues({sft_dir + '/' + v!r})] if _os.environ.get('OOA_VAL_4JOBS') == '1'"
+                        f" and _os.path.exists({sft_dir + '/' + v!r}) else [])" for v in VAL_4JOBS_FILES)
               + ")"]
     return "\n".join(lines)
 
@@ -787,9 +793,177 @@ REFINE3_SHARES = dict({"jobs_train.jsonl": 0.25, "split_train.jsonl": 0.08}, **R
 # so it cannot pull the mix back to the big old round files
 REFINE3_REPLAY = 0.055
 RECIPE_NEEDS["3jobs"] = ("jobs_train.jsonl", "split_train.jsonl")
+# 4jobs (round 3 stage 3b, train_pc --recipe 4jobs, make_round3_data.py --stage 4jobs; notes/ROUND_4_PLAN.md A): the
+# job-by-job and step-by-step paths with wired gold. The plan's shares are ROW shares of a ~75k-row round (2 epochs):
+# G1 wired job rows 28%, G3 state rows 15%, G2 split rows 10% (the new grammar's rows 70% of it, 3jobs' split rows 30%),
+# G4 fix rows from the model's own failures 8%, the base SFT's short singles 32% (REFINE3_BASE without synth_train,
+# which is left out of the round altogether), 3jobs' job rows 4%, and a 3% token replay of every other file.
+# plan_for_local turns the row shares into token shares with the files' own tokens per row (row_token_shares).
+REFINE4_G = {"G1": 0.28, "G2": 0.10}            # the two shares the oracle-split run may move (MIX4_FILE)
+REFINE4_FIXED = {"state_train.jsonl": 0.15, "own_fix_train.jsonl": 0.08, "jobs_train.jsonl": 0.04}
+REFINE4_G2_GRAMMAR = 0.7                        # share of G2 that is the new grammar's rows (the rest: split_train)
+REFINE4_DROP = ("synth_train.jsonl",)           # never read by a 4jobs round (not even in the replay)
+_BASE4 = {n: s for n, s in REFINE3_BASE.items() if n not in REFINE4_DROP}
+REFINE4_BASE = {n: round(s * 0.32 / sum(_BASE4.values()), 6) for n, s in _BASE4.items()}
+REFINE4_REPLAY = 0.03
+MIX4_FILE = "mix_4jobs.json"     # sft_render/<this>: {"G1", "G2"} from make_round3_data (the oracle-split advice)
+RECIPE_NEEDS["4jobs"] = ("wired_jobs_train.jsonl", "state_train.jsonl", "grammar_split_train.jsonl",
+                         "own_fix_train.jsonl", "jobs_train.jsonl", "split_train.jsonl")
+RECIPE_NEEDS["4jobsprobe"] = RECIPE_NEEDS["4jobs"]
+REFINE4_RECIPES = ("4jobs", "4jobsprobe")       # the probe: the same mix, a short run (train_pc.RECIPES)
 # recipes whose model learned the split task: train_pc marks such a model (meta ooa_local.split_task), and eval_pc
 # writes settings.split into the render_report.json of the pack it scores / installs (Router.supports_split)
-SPLIT_RECIPES = ("3jobs",)
+SPLIT_RECIPES = ("3jobs",) + REFINE4_RECIPES
+# recipes whose model learned the step path (state rows, Router._step_run): meta ooa_local.step_task
+STEP_RECIPES = REFINE4_RECIPES
+
+
+def refine4_shares(g1=None, g2=None):
+    """The 4jobs row shares (shares + REFINE4_REPLAY = 1). g1 / g2: the oracle-split advice (24% / 18%); the base and
+    the other parts then give up the difference in proportion, so the sum stays 1."""
+    g1 = REFINE4_G["G1"] if g1 is None else float(g1)
+    g2 = REFINE4_G["G2"] if g2 is None else float(g2)
+    rest = dict(REFINE4_FIXED, **REFINE4_BASE)
+    room = 1.0 - REFINE4_REPLAY - g1 - g2
+    have = sum(rest.values())
+    scale = 1.0 if abs(room - have) < 1e-4 else (room / have if have else 0.0)   # the plan's shares: as written
+    out = {"wired_jobs_train.jsonl": g1, "grammar_split_train.jsonl": round(g2 * REFINE4_G2_GRAMMAR, 6),
+           "split_train.jsonl": round(g2 * (1 - REFINE4_G2_GRAMMAR), 6)}
+    out.update({n: round(s * scale, 6) for n, s in rest.items()})
+    return out
+
+
+def read_mix4(sft_dir):
+    """{"G1", "G2"} written by make_round3_data --stage 4jobs (MIX4_FILE), or {} (the plan's shares)."""
+    try:
+        with open(os.path.join(sft_dir, MIX4_FILE), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: float(d[k]) for k in ("G1", "G2") if isinstance(d.get(k), (int, float)) and 0 < d[k] < 1}
+
+
+def row_token_shares(stats, row_shares, total=1.0):
+    """Row shares -> token shares (summing to total) for the files that are in stats: share x tokens per row."""
+    w = {n: s * stats[n][1] for n, s in row_shares.items() if n in stats and s > 0}
+    sw = sum(w.values())
+    return {n: round(total * v / sw, 6) for n, v in w.items()} if sw else {}
+
+
+def plan_refine4(stats, budget_tokens, mix=None):
+    """(views, stats used) for a 4jobs round: REFINE4_DROP files left out, the row shares (refine4_shares with the
+    oracle mix) as token shares, REFINE4_REPLAY for the rest, at most REFINE2B_MAX_VIEWS views per row."""
+    mix = mix or {}
+    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    shares = row_token_shares(stats, refine4_shares(mix.get("G1"), mix.get("G2")), 1.0 - REFINE4_REPLAY)
+    return plan_topup(stats, budget_tokens, shares, REFINE4_REPLAY, max_views=REFINE2B_MAX_VIEWS), stats
+
+
+# plan-lite answers (plan A "Format A/B"): the plan lines become action ids only, on one line,
+# "1. excel/open > 2. loop files: file/copy"; the Flow is unchanged (parse_answer reads a plan line without "(id)"
+# as text, so nothing downstream changes). make_round3_data --plan-lite writes the 4jobs files this way and all but
+# PLAN_LITE_KEEP of the base rows (the rest keep the old plan, so the old format is not forgotten).
+PLAN_LITE_KEEP = 0.35
+_LITE_WORDS = {"elseIf": "else if", "else": "else", "catch": "on error", "finally": "finally", "cases": "case",
+               "default": "default"}
+
+
+def _lite_bodies(step):
+    for k in ("children", "elseIf", "else", "catch", "finally", "cases", "default"):
+        v = step.get(k)
+        if k in ("elseIf", "catch", "cases"):
+            for b in v if isinstance(v, list) else []:
+                if isinstance(b, dict) and isinstance(b.get("children"), list):
+                    yield k, b["children"]
+        elif isinstance(v, list):
+            yield k, v
+
+
+def _lite_var(v):
+    if not isinstance(v, str):
+        return ""
+    t = v.strip().strip("$").strip("{}").strip("$")
+    return t if t.replace("_", "a").isalnum() else ""
+
+
+def plan_lite_step(step):
+    """One step in ids only: 'file/copy', 'loop files: file/copy', 'if: email/send; else: file/move'."""
+    a = str(step.get("action") or "?")
+    args = step.get("args") if isinstance(step.get("args"), dict) else {}
+    if a == "core/loop":
+        over = _lite_var(args.get("over"))
+        head = "loop" + (" " + over if over else "")
+    elif a.startswith("core/"):
+        head = a.split("/", 1)[1]
+    else:
+        head = a[4:] if a.startswith("ooa.") else a
+    parts = []
+    for name, body in _lite_bodies(step):
+        inner = []
+        for s in body:
+            if isinstance(s, dict):
+                t = plan_lite_step(s)
+                inner.append("(" + t + ")" if any(True for _ in _lite_bodies(s)) else t)
+        parts.append(("" if name == "children" else _LITE_WORDS[name] + ": ") + ", ".join(inner))
+    return head + (": " + "; ".join(parts) if parts else "")
+
+
+def plan_lite_line(steps):
+    """The plan-lite line of a flow's top-level steps: '1. excel/open > 2. loop files: file/copy'."""
+    steps = [s for s in steps if isinstance(s, dict)] if isinstance(steps, list) else []
+    return " > ".join(f"{i}. {plan_lite_step(s)}" for i, s in enumerate(steps, 1))
+
+
+def plan_lite_answer(text):
+    """An answer 'Plan:\\n<lines>\\nFlow:\\n<json>' (a 'Clear request:' line may come first) with its plan lines
+    replaced by the plan-lite line; any other answer (a question, the split task, the stop) as it is."""
+    if not isinstance(text, str):
+        return text
+    if text.startswith("Plan:\n"):
+        p = 0
+    else:
+        p = text.find("\nPlan:\n") + 1
+        if p <= 0:
+            return text
+    f = text.find("\nFlow:\n", p)
+    if f < 0:
+        return text
+    try:
+        flow = json.loads(text[f + 7:])
+    except ValueError:
+        return text
+    steps = flow.get("steps") if isinstance(flow, dict) else None
+    if not isinstance(steps, list) or not steps:
+        return text
+    return text[:p] + "Plan:\n" + plan_lite_line(steps) + text[f:]
+
+
+def plan_lite_kept(line, keep=PLAN_LITE_KEEP):
+    """True for the rows that keep the old plan: a fixed keep share, by a hash of the row (the same rows every run)."""
+    import hashlib
+    h = int(hashlib.sha1(line.strip().encode("utf-8")).hexdigest()[:8], 16)
+    return h % 10000 < keep * 10000
+
+
+def plan_lite_row(line, keep=0.0):
+    """A rendered row (a jsonl line) with every assistant answer in plan-lite, unless plan_lite_kept(line, keep). A
+    line that cannot be read, or has nothing to change, comes back as it was."""
+    if keep > 0 and plan_lite_kept(line, keep):
+        return line
+    try:
+        row = json.loads(line)
+        msgs = row["messages"]
+    except (ValueError, KeyError, TypeError):
+        return line
+    changed = False
+    for m in msgs if isinstance(msgs, list) else []:
+        if isinstance(m, dict) and m.get("role") == "assistant":
+            new = plan_lite_answer(m.get("content"))
+            if new != m.get("content"):
+                m["content"], changed = new, True
+    if not changed:
+        return line
+    return json.dumps(row, ensure_ascii=False) + ("\n" if line.endswith("\n") else "")
 
 
 def recipe_missing(stats, recipe):
@@ -850,6 +1024,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE2E2RFT_SHARES, REFINE2E2RFT_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe == "3jobs":
         views = plan_topup(stats, b, REFINE3_SHARES, REFINE3_REPLAY, max_views=REFINE2B_MAX_VIEWS)
+    elif mode == "refine" and recipe in REFINE4_RECIPES:
+        views, stats = plan_refine4(stats, b, read_mix4(sft_dir))
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

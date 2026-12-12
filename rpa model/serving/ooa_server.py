@@ -106,6 +106,11 @@ class Policy:
                                          # the 11 Dec split test: composed 1 -> 20 of 150 right (20 gained, 1 lost),
                                          # needed actions 56% -> 70%, median time 16 -> 17 s
 
+    step_run: bool = False               # opt-in: a long request is answered one block at a time with the done
+                                         # blocks in the prompt until the model says it is done (Router._step_run,
+                                         # round 3 "continue" rows); tried before the split path, which stays the
+                                         # default and takes over when it fails. OOA_STEP=1 / 0 overrides it
+
     @classmethod
     def load(cls, path=None):
         d = json.load(open(path)) if path else {}
@@ -130,6 +135,17 @@ def steady():
     them a busy CPU cuts attempts earlier and the same model gives other answers; without them an answer depends
     only on the model, the prompt and the seeds, so two runs of one model agree."""
     return os.environ.get("OOA_STEADY", "0") == "1"
+
+
+def step_on(policy):
+    """Whether long requests go to the step path first: OOA_STEP=1 / 0 when set, else Policy.step_run (off)."""
+    env = os.environ.get("OOA_STEP", "")
+    return env == "1" if env in ("0", "1") else bool(getattr(policy, "step_run", False))
+
+
+def wants_steps(request):
+    """Whether the step path takes a request: the rule splitter cuts it, or it is long (wants_model_split)."""
+    return len(RS.split_request(request)) >= 2 or wants_model_split(request)
 
 
 def split_on(policy):
@@ -446,10 +462,11 @@ class Router:
             return said
         return "context" if self.examples is not None else "plain"
 
-    def prompt(self, request, existing=None, previous=None, problems=None, required=(), similar=True):
+    def prompt(self, request, existing=None, previous=None, problems=None, required=(), similar=True, state=None):
         """The user turn for the local model: the request + retrieval context (+ previous flow and problems).
         similar=False: no similar examples (the step builder's freer samples: a short step request copies a similar
-        example's whole outline too readily)."""
+        example's whole outline too readily). state: the step path's state lines (request_split.state_block), put
+        after the request; they come out of the context budget, as in training (make_state_rows.py)."""
         version = self.context_version()
         examples = (F.similar_examples(request, self.examples, F.MAX_EXAMPLES, version)
                     if self.examples is not None and similar else [])
@@ -463,9 +480,11 @@ class Router:
             order = list(dict.fromkeys(list(required) + [e["id"] for e in actions]))
             required = list(required) + AG.hints(order, self.graph, self.cat)
         actions = [self.cat[a] for a in required if a in self.cat and a not in have] + actions
-        return F.build_user(request, actions, examples, variables, previous, problems,
-                            required=list(dict.fromkeys(list(required) + keep)), context_limit=self.context_limit(),
+        limit = self.context_limit() if state is None else RS.state_budget(self.context_limit(), state)
+        user = F.build_user(request, actions, examples, variables, previous, problems,
+                            required=list(dict.fromkeys(list(required) + keep)), context_limit=limit,
                             context_version=version)
+        return user if state is None else RS.state_user(user, state)
 
     def context_version(self):
         """The context builder the local model was trained on (ooa_format.CONTEXT_VERSIONS): what the backend says
@@ -1381,6 +1400,13 @@ class Router:
         chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
                                    has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
         calls, notes, end = [], [], None
+        if not self._in_split and step_on(self.policy) and wants_steps(request) \
+                and not F.ask_first(request, has_variables=bool(existing)):
+            end = self.split_budget(chosen, deadline, t0)
+            until = t0 + SPLIT_SHARE * (end - t0) if end is not None else None
+            res = self._step_run(request, assistant, existing, mode, until=until, log=notes, moded=(chosen, why))
+            if res is not None:
+                return res
         if not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
             end = self.split_budget(chosen, deadline, t0)
             res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes, (chosen, why))
@@ -1506,6 +1532,74 @@ class Router:
                      existing, plan=plan, parts=True)
         res["split"] = jobs
         res["split_tries"] = list(res.get("split_tries") or []) + [mark]    # not a generation: never in "attempts"
+        return res
+
+    def _step_run(self, request, assistant, existing, mode, until=None, log=None, moded=None):
+        """The step path (Policy.step_run / OOA_STEP): the WHOLE request answered one block at a time. Each step's
+        prompt is the normal one with the state after the request (request_split.state_block: the blocks written so
+        far, one line each, and the variables they made; the variables also go in as the open agent's variables, as
+        _split_run gives them), and the model writes the next block's Plan + Flow or request_split.STOP_ANSWER. A
+        block is checked as a job is (verify with the earlier variables given; one more attempt when it fails).
+        Guards: at most request_split.STEP_MAX blocks; a block the same as one already written ends the loop (it is
+        not added). The blocks are joined in order and checked as one flow. None (the split path, then the whole
+        answer, take over) when the first answer is the stop, a block fails twice, the time runs out (until: as
+        _split_run) or the joined flow fails the checker; the generations then go to log (split_tries)."""
+        t0 = time.time()
+        given = [dict(v) for v in existing or [] if isinstance(v, dict)]
+        have, done, flows, plan, tried, seen = list(given), [], [], [], [], set()
+        ended, names = "max steps", [v.get("name") for v in given]
+
+        def fail(why):
+            if log is not None:
+                log.extend(tried)
+                log.append({"source": "step", "ok": False, "blocks": len(flows), "why": why})
+            return None
+        for n in range(1, RS.STEP_MAX + 1):
+            if until is not None and until - time.time() < MIN_JOB_SECONDS:
+                return fail("out of time")
+            prompt = self.prompt(request, existing=have, state=RS.state_block(done, have, names))
+            flow = stop = None
+            for attempt in range(2):
+                t = time.time()
+                text, _ = out = self.generate(prompt, attempt)
+                stop = RS.is_stop(text)
+                ans = F.parse_answer(text) if not stop else {"kind": "stop", "plan": []}
+                flow, info = (self.verify(ans["flow_text"], have, ans["plan"], request) if ans["kind"] == "flow"
+                              else (None, [] if stop else ["the answer is not a flow"]))
+                tried.append(gen_stats({"source": "step", "step": n, "attempt": attempt, "ok": bool(stop or flow),
+                                        "stop": stop, "problems": list(info or [])[:3] if flow is None else [],
+                                        "seconds": round(time.time() - t, 2)}, out))
+                if stop or flow is not None:
+                    break
+            if stop:
+                ended = "stop"
+                break
+            if flow is None:
+                return fail(f"block {n} failed")
+            key = RS.block_key(flow.get("steps"))
+            if key in seen:
+                ended = "repeat"
+                break
+            seen.add(key)
+            flows.append(flow)
+            done.append(flow.get("steps") or [])
+            plan += list(ans.get("plan") or [])
+            known = {v.get("name") for v in have}
+            have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name") not in known]
+        if not flows:
+            return fail("stopped before any block")
+        flow, info = self.verify(F.compact(F.merge_flows(flows, request)), existing, None, request)
+        if flow is None:
+            return fail((info or ["the joined flow failed the checker"])[0][:200])
+        r = self
+        if moded:
+            chosen, why = moded
+            r = copy.copy(self)
+            r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
+            r._mode = {"mode": chosen, "asked": mode, "why": f"{why}; answered as {len(flows)} blocks"}
+        res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(flows)} blocks, step by step"], t0,
+                     assistant, existing, plan=plan, parts=True)
+        res["step"] = {"blocks": len(flows), "ended": ended}
         return res
 
     def _run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None):
@@ -2134,8 +2228,12 @@ if __name__ == "__main__":
     ap.add_argument("--mode", default="auto", choices=list(MODE_NAMES) + ["none"],
                     help="mode of a request that names none (model ooa-assistant): auto (default) picks fast, smart or "
                          "ultra per request; none: the policy's own settings, without the agent team")
+    ap.add_argument("--step", action="store_true",
+                    help="answer long requests step by step first (Policy.step_run; split stays the fallback)")
     a = ap.parse_args()
     pol = Policy.load(a.policy)
+    if a.step:
+        pol = replace(pol, step_run=True)
     local = None
     if a.local == "nanochat":
         from backends import NanochatBackend

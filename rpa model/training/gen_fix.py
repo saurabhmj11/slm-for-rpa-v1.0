@@ -12,6 +12,13 @@ Corruptions (one per record, sometimes two of the checker-visible ones together)
   drop_last        the last real step is missing (zip ... and never emails)
   drop_loop        the per-item steps are not inside their loop
   drop_session     the open / create step or the save step around Excel / Word edits is missing
+G4 kinds (round 3 stage 3b, off unless --g4 / --kinds asks): the long-request mistakes the checker cannot see, so
+their problems are reward_v4's code diff against the gold first, then whatever the server reports:
+  dup_block        2-4 steps written again right after themselves      "steps 4-5 repeat steps 2-3"
+  drop_job         a whole later job (a gold part) is missing           "job 2 (...) is missing"
+  unwire           a read of an earlier step's / job's variable becomes a new input   "... never reads $files"
+A record's "parts" / "glue_edges" / "gold" (wire_flows / make_jobs_data job and process rows) tell drop_job where the
+jobs are; its "variables" (the earlier jobs' variables of a job row) go into the fix row too.
 The problems are exactly what serving/ooa_server.py reports for that answer: the previous flow is the raw answer; the
 server repairs it (repair.repair), runs ooa_reward.problems, and adds "The plan names <action> but no step of the flow
 uses it." for every action of the answer's plan (ooa_format.plan_from_flow of the correct flow) that the repaired flow
@@ -25,6 +32,7 @@ ratio > 0.8) are dropped.
 
 Writes NEUTRAL records: {"kind": "fix", "request", "previous", "problems", "flow", "source": "fix:<corruption>:<file>"}.
 Usage: python gen_fix.py CATALOG.jsonl SCHEMA.json OUT.jsonl SRC.jsonl [SRC.jsonl ...] [--n 6000] [--seed 5]
+                         [--g4 | --kinds dup_block,drop_job,unwire]
 """
 import copy
 import difflib
@@ -215,9 +223,131 @@ def c_drop_session(f, cat, rng):
     return True
 
 
+# G4 corruptions (round 3, stage 3b): the mistakes the model makes on long requests. The server's checker usually
+# sees nothing wrong with them, so their problems are the code diff against the gold (reward_v4's plain words:
+# "steps 6-9 repeat steps 2-5", "job 2 (...) is missing", "... never reads $files"). They take the gold record
+# (parts / glue_edges / variables) as well; off unless asked (--g4 or --kinds).
+
+def _real_acts(step):
+    return [s["action"] for s in R.walk([step]) if isinstance(s.get("action"), str) and not s["action"].startswith("core/")]
+
+
+def _new_ids(steps, used):
+    """Fresh ids for a copied block (in place), never one already in the flow."""
+    for s in R.walk(steps):
+        if isinstance(s.get("id"), str):
+            base, k = s["id"], 2
+            while f"{base}_{k}" in used:
+                k += 1
+            s["id"] = f"{base}_{k}"
+            used.add(s["id"])
+
+
+def c_dup_block(f, cat, rng, gold=None):
+    """A run of 2-4 steps written again right after itself (the loop a small model falls into on long flows)."""
+    lists = [f["steps"]] + [b for s in R.walk(f.get("steps")) for b in R.bodies(s)]
+    cand = []
+    for lst in lists:
+        for i in range(len(lst)):
+            for n in (2, 3, 4):
+                block = lst[i:i + n]
+                if len(block) == n and sum(len(_real_acts(s)) for s in block) >= 2 \
+                        and not any(s.get("action") in CLOSERS for s in block):
+                    cand.append((lst, i, n))
+    if not cand:
+        return None
+    lst, i, n = rng.choice(cand)
+    block = copy.deepcopy(lst[i:i + n])
+    _new_ids(block, {s.get("id") for s in R.walk(f.get("steps"))})
+    lst[i + n:i + n] = block
+    return True
+
+
+def gold_parts(gold):
+    """The gold's parts (real actions per job), from the record or its "gold"; None when it has fewer than 2."""
+    if not isinstance(gold, dict):
+        return None
+    parts = gold.get("parts") or (gold.get("gold") or {}).get("parts")
+    if not isinstance(parts, list) or len(parts) < 2 or not all(isinstance(p, list) for p in parts):
+        return None
+    return parts
+
+
+def top_owners(steps, parts):
+    """The part (index) of each top-level step: the gold's real actions in walk order, cut into parts; a step with no
+    real action goes with the step before it (the first part when none). None when the flow does not follow parts."""
+    flat = [(k, a) for k, p in enumerate(parts) for a in p if isinstance(a, str) and not a.startswith("core/")]
+    owners, ptr, cur = [], 0, 0
+    for s in steps:
+        acts = _real_acts(s)
+        if acts:
+            if ptr >= len(flat) or flat[ptr][1] != acts[0]:
+                return None
+            cur = flat[ptr][0]
+            ptr += len(acts)
+        owners.append(cur)
+    return owners if ptr == len(flat) else None
+
+
+def c_drop_job(f, cat, rng, gold=None):
+    """One whole job (a part of the gold, never the first) is missing: its top-level steps are gone."""
+    parts = gold_parts(gold)
+    if not parts:
+        return None
+    owners = top_owners(f.get("steps") or [], parts)
+    if owners is None:
+        return None
+    ks = [k for k in range(1, len(parts)) if k in owners and sum(1 for o in owners if o != k)]
+    if not ks:
+        return None
+    big = [k for k in ks if len(parts[k]) >= 2]
+    k = (big or ks)[-1] if rng.random() < 0.5 else rng.choice(big or ks)      # the last job most often
+    f["steps"] = [s for s, o in zip(f["steps"], owners) if o != k]
+    return True
+
+
+UNWIRE_SKIP = ("core/log", "core/comment", "core/set", "core/delay")
+
+
+def c_unwire(f, cat, rng, gold=None):
+    """A read of what an earlier step (or an earlier job: a given variable) made is replaced by a new input of the
+    flow's own, so the join is lost: the flow asks the user for it instead of reading it."""
+    made = {nm for s in R.walk(f.get("steps")) for nm in (s.get("out") or {}).values() if isinstance(nm, str)}
+    given = {v.get("name") if isinstance(v, dict) else v for v in (gold or {}).get("variables") or []}
+    glue_to = {(e.get("to") or {}).get("id") if isinstance(e.get("to"), dict) else e.get("to")
+               for e in (gold or {}).get("glue_edges") or ((gold or {}).get("gold") or {}).get("glue_edges") or []
+               if isinstance(e, dict)}
+    loop_items = {s["args"]["as"] for s in R.walk(f.get("steps")) if s.get("action") == "core/loop"
+                  and isinstance((s.get("args") or {}).get("as"), str)}
+    cand = [(s, k, r) for s in R.walk(f.get("steps")) if s.get("action") not in UNWIRE_SKIP
+            for k, v in (s.get("args") or {}).items() if isinstance(v, str) and k != "as"
+            for r in sorted(R.refs(v)) if (r in made or r in given) and r not in loop_items]
+    if not cand:
+        return None
+    pref = [c for c in cand if c[0].get("id") in glue_to or c[2] in given]
+    s, k, r = rng.choice(pref or cand)
+    declared = {v.get("name") for v in f.get("variables") or [] if isinstance(v, dict)}
+    opts = [x for x in IN_WRONG.get(k, []) + [k, "input_" + r, r + "_path", "my_" + r]
+            if x not in declared and x not in made and x not in given and x != r and re.match(r"^[A-Za-z_]\w*$", x)]
+    if not opts:
+        return None
+    new = opts[0] if rng.random() < 0.5 else rng.choice(opts)
+    v = s["args"][k]
+    s["args"][k] = re.sub(r"\$\{\s*" + re.escape(r) + r"\b", "${" + new, re.sub(r"\$" + re.escape(r) + r"\b", "$" + new, v))
+    if s["args"][k] == v:
+        return None
+    typ = next((x.get("type") for x in f.get("variables") or [] if isinstance(x, dict) and x.get("name") == r), None)
+    f.setdefault("variables", []).append({"name": new, "type": typ or "String", "direction": "input", "required": True})
+    return True
+
+
 CORRUPT = {"drop_required": (c_drop_required, 14), "wrong_input": (c_wrong_input, 14), "wrong_output": (c_wrong_output, 8),
            "undeclared_var": (c_undeclared, 0), "invented_action": (c_invented, 10), "swap_action": (c_swap, 10),
            "drop_last": (c_drop_last, 16), "drop_loop": (c_drop_loop, 16), "drop_session": (c_drop_session, 12)}
+# G4 kinds, their weights when drawn together with the others (--g4), and the problem words that must come out of
+# the diff for the row to be kept (a corruption reward_v4 cannot name teaches nothing)
+G4 = {"dup_block": (c_dup_block, 12), "drop_job": (c_drop_job, 12), "unwire": (c_unwire, 12)}
+G4_WORDS = {"dup_block": "repeat steps", "drop_job": " is missing", "unwire": "never reads"}
 # undeclared_var only goes with another corruption: repair declares a misnamed variable, so alone the server sees nothing
 VISIBLE = ["drop_required", "wrong_input", "wrong_output", "undeclared_var", "invented_action"]
 
@@ -244,9 +374,57 @@ def corrupt(flow, kinds, cat, rng):
     return f, probs
 
 
+def v4_gold(rec, flow):
+    """A reward_v4 gold for a source record: its flow, request, given variables, parts and glue edges."""
+    g = rec.get("gold") if isinstance(rec.get("gold"), dict) else {}
+    return {"kind": "flow", "flow": flow, "request": rec.get("request") or "", "variables": rec.get("variables") or [],
+            "parts": rec.get("parts") or g.get("parts"), "glue_edges": rec.get("glue_edges") or g.get("glue_edges")}
+
+
+def diff_problems(previous, gold, cat):
+    """reward_v4's plain-word problems of the flow `previous` against the gold dict (the code diff), and its label."""
+    import reward_v4 as V
+    text = F.render_flow_answer(previous, cat, F.ANSWER_FULL)
+    r = V.reward(gold, text)
+    return list(r.get("problems") or []), r.get("label", "ok")
+
+
+def fix_problems(previous, gold, cat, server=True):
+    """The problems a G4 fix row shows: the diff's words first, then what the server itself reports (when the
+    checker is configured)."""
+    probs, label = diff_problems(previous, gold, cat)
+    if server and R._SV is not None:
+        try:
+            probs += [p for p in server_problems(previous, gold["flow"], cat) if p not in probs]
+        except Exception:
+            pass
+    return probs, label
+
+
+def corrupt_g4(rec, flow, kind, cat, rng, server=True):
+    """(corrupted flow, problems, label) for one G4 kind on a source record, or (None, None, None) when the kind does
+    not apply or the diff does not name it."""
+    gold = v4_gold(rec, flow)
+    f = copy.deepcopy(flow)
+    if G4[kind][0](f, cat, rng, gold) is None or not f.get("steps") or f == flow:
+        return None, None, None
+    probs, label = fix_problems(f, gold, cat, server)
+    if not any(G4_WORDS[kind] in p for p in probs):
+        return None, None, None
+    return f, probs, label
+
+
 def main():
     args = sys.argv[1:]
     n, seed = 6000, 5
+    kinds_arg = None
+    if "--g4" in args:                               # the G4 kinds drawn along with the others
+        args.remove("--g4"); kinds_arg = list(CORRUPT) + list(G4)
+    if "--kinds" in args:                            # only these kinds (comma separated)
+        k = args.index("--kinds"); kinds_arg = args[k + 1].split(","); del args[k:k + 2]
+        bad = [x for x in kinds_arg if x not in CORRUPT and x not in G4]
+        if bad:
+            raise SystemExit(f"unknown corruption kind(s): {bad}")
     if "--n" in args:
         k = args.index("--n"); n = int(args[k + 1]); del args[k:k + 2]
     if "--seed" in args:
@@ -262,8 +440,10 @@ def main():
             if not l.strip():
                 continue
             row = json.loads(l)
+            meta = {}
             if row.get("kind") == "flow":                  # a neutral record (gen_targeted.py / gen_long.py output)
                 user, ans = row.get("request"), json.dumps(row.get("flow"))
+                meta = {k: row[k] for k in ("request", "variables", "parts", "glue_edges", "gold") if row.get(k)}
             else:
                 m = row.get("messages") or []
                 user = next((x["content"] for x in m if x["role"] == "user"), None)
@@ -281,20 +461,25 @@ def main():
             if good is None:
                 why["source flow fails the checker"] += 1
                 continue
-            pool.append((user.strip(), good, name))
+            pool.append((user.strip(), good, name, meta))
     rng.shuffle(pool)
-    names, weights = zip(*[(k, w) for k, (_, w) in CORRUPT.items()])
+    table = dict(CORRUPT, **G4)
+    names, weights = zip(*[(k, table[k][1]) for k in (kinds_arg or CORRUPT)])
+    double = kinds_arg is None or set(VISIBLE) <= set(kinds_arg)
     rows, made, seen, used = [], Counter(), set(), Counter()
     tries = 0
     while len(rows) < n and tries < n * 30:
         tries += 1
-        kinds = sorted(rng.sample(VISIBLE, 2)) if rng.random() < 0.12 else [rng.choices(names, weights)[0]]
+        kinds = sorted(rng.sample(VISIBLE, 2)) if double and rng.random() < 0.12 else [rng.choices(names, weights)[0]]
         for _ in range(40):                        # find a flow this corruption applies to (loops and sessions are rarer)
             k = rng.randrange(len(pool))
             if used[k] >= 2:                       # at most two corrupted copies of one source flow
                 continue
-            req, flow, src = pool[k]
-            prev, probs = corrupt(flow, kinds, cat, rng)
+            req, flow, src, meta = pool[k]
+            if kinds[0] in G4:
+                prev, probs, _ = corrupt_g4(dict(meta, request=req), flow, kinds[0], cat, rng)
+            else:
+                prev, probs = corrupt(flow, kinds, cat, rng)
             if prev is not None:
                 break
         else:
@@ -307,8 +492,11 @@ def main():
         used[k] += 1
         label = "+".join(kinds)
         made[label] += 1
-        rows.append({"kind": "fix", "request": req, "previous": prev, "problems": probs, "flow": flow,
-                     "source": f"fix:{label}:{src}"})
+        row = {"kind": "fix", "request": req, "previous": prev, "problems": probs, "flow": flow,
+               "source": f"fix:{label}:{src}"}
+        if meta.get("variables"):                 # a job row: the earlier jobs' variables, as the server passes them
+            row["variables"] = meta["variables"]
+        rows.append(row)
     write_jsonl(out, rows)
     print(f"{len(rows)} records from {len(pool)} valid source flows | source checker pass {checker.ok}/{checker.n}"
           f" | kinds {dict(made.most_common())} | skipped {dict(why)}")

@@ -1050,7 +1050,7 @@ def _infer_set_type(value):
     return "Any"
 
 
-def expand_flow(obj, catalog=None, request=None, plan=None, known=()):
+def expand_flow(obj, catalog=None, request=None, plan=None, known=(), edits=None):
     """A compact flow (compact_flow, or what a model wrote in that form) -> a full flow the platform accepts:
       - kind TaskBot (unless given), id / name / description from the request (or kept when given);
       - step ids: every step without a valid, unique id gets the next free sN (document order);
@@ -1062,7 +1062,10 @@ def expand_flow(obj, catalog=None, request=None, plan=None, known=()):
         checker's own rules) is declared an input, typed Credential for secret-like names (password, token, api_key,
         secret ...) or from the catalog input it fills, else String. Names in `known` (variables the caller already
         has, e.g. Studio's open agent) and variables the flow already declares are not declared again.
-    Out targets written "$x$" become "x". The input is not changed; a new flow is returned."""
+    Out targets written "$x$" become "x". The input is not changed; a new flow is returned.
+    edits: a list that gets one dict per change made to what the model wrote (reward_v4 counts repairs from it):
+    {"edit": "step_id", "id"}, {"edit": "out_target", "from", "to"}, {"edit": "declare", "name", "type", "direction",
+    "why": "read" (only read: an input) | "made" (a step makes it) | "output" (listed in outputs only)}."""
     if not isinstance(obj, dict):
         return obj
     cat = _as_dict(catalog)
@@ -1104,6 +1107,8 @@ def expand_flow(obj, catalog=None, request=None, plan=None, known=()):
         s["id"] = f"s{n}"
         used.add(s["id"])
         seen.add(s["id"])
+        if edits is not None:
+            edits.append({"edit": "step_id", "id": s["id"]})
     # rebuild key order: id first, as written by the platform
     def order(s):
         if not isinstance(s, dict):
@@ -1147,6 +1152,8 @@ def expand_flow(obj, catalog=None, request=None, plan=None, known=()):
                 b = _bare(v)
                 if b and b != v:
                     s["out"][k] = b
+                    if edits is not None:
+                        edits.append({"edit": "out_target", "from": v, "to": b})
                 make(b, outs_t.get(k))
         ins_t = {i.get("name"): _CAT_TYPES.get(i.get("type"), "String") for i in e.get("inputs") or []}
         for k, v in args.items():
@@ -1183,6 +1190,11 @@ def expand_flow(obj, catalog=None, request=None, plan=None, known=()):
         if nm not in made and nm not in skip and nm not in read:
             new.append({"name": nm, "type": "Any", "direction": "output"})
     full["variables"] = variables + new
+    if edits is not None:
+        for v in new:
+            why = "read" if v["direction"] == "input" else "made" if v["name"] in made else "output"
+            edits.append({"edit": "declare", "name": v["name"], "type": v["type"], "direction": v["direction"],
+                          "why": why})
 
     def reorder(steps_):
         out = []
@@ -1219,15 +1231,16 @@ def flow_object(text):
     return obj if isinstance(obj, dict) else None
 
 
-def answer_flow_text(ans, catalog=None, request=None, known=()):
+def answer_flow_text(ans, catalog=None, request=None, known=(), edits=None):
     """The full flow JSON text of a parsed answer (parse_answer): a compact flow is expanded (expand_flow, with the
-    answer's plan for step descriptions), a full one is returned as the model wrote it; None when there is no flow."""
+    answer's plan for step descriptions), a full one is returned as the model wrote it; None when there is no flow.
+    edits: a list that gets expand_flow's edit log (nothing for a full flow)."""
     if not isinstance(ans, dict) or ans.get("kind") != "flow" or ans.get("flow_text") is None:
         return None
     obj = flow_object(ans["flow_text"])
     if obj is None or not is_compact(obj):
         return ans["flow_text"]
-    return compact(expand_flow(obj, catalog, request, ans.get("plan"), known))
+    return compact(expand_flow(obj, catalog, request, ans.get("plan"), known, edits))
 
 
 _PLAN_LINE = re.compile(r"^(?P<indent>\s*)(?:\d+[.)]\s*)?(?P<text>.*?)\s*(?:\((?P<action>[\w.\-]+/[\w.\-]+)\)|"
@@ -1747,7 +1760,7 @@ def jobs_faithful(request, jobs, cover=0.9):
 
 
 # ---------------------------------------------------------------------------------------------- assistant turn
-def parse_answer(text, expand=False, catalog=None, request=None, known=()):
+def parse_answer(text, expand=False, catalog=None, request=None, known=(), edits=None):
     """{"kind": "flow"|"question"|"reply", "plan": [lines], "flow_text": str|None, "question": str|None, "text": str}.
     An answer that is only flow JSON (the format before plans) is kind "flow" with an empty plan.
     expand: a compact flow (is_compact) is rebuilt into a full one (expand_flow with catalog, request, known and the
@@ -1757,7 +1770,9 @@ def parse_answer(text, expand=False, catalog=None, request=None, known=()):
     A thinking answer ("Understand: ... Facts: ... Missing: ... Steps: ... Check: ...", then "Flow:" or "Question:")
     gives "think": True, its fields (parse_think: "understand", "facts", "missing", "steps", "check"), "clear" = the
     Understand sentence and "plan" = its Steps as plan lines (steps_to_plan). Missing details and no flow: a question
-    (the model's own, else ask_question of the missing slots)."""
+    (the model's own, else ask_question of the missing slots).
+    edits: a list (optional) that gets every edit the expander made (expand_flow's log); the result then also holds it
+    as "edits". Without it the result is exactly as before."""
     t = str(text or "").split("<|assistant_end|>")[0].strip()
     think = None
     if is_think(t):
@@ -1791,9 +1806,11 @@ def parse_answer(text, expand=False, catalog=None, request=None, known=()):
         if not t and (think["understand"] or think["steps"]):
             res["kind"] = "flow"          # cut off inside the block: a flow answer without a flow yet
     if expand and res["kind"] == "flow" and res["flow_text"] is not None:
-        full = answer_flow_text(res, catalog, request, known)
+        full = answer_flow_text(res, catalog, request, known, edits)
         if full is not None and full != res["flow_text"]:
             res.update(compact_text=res["flow_text"], flow_text=full, expanded=True)
+    if edits is not None:
+        res["edits"] = edits
     return res
 
 

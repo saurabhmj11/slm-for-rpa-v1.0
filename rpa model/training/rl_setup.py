@@ -32,6 +32,13 @@ notebook's MODE "rl" (training/local/rl_pc.py); tested on a CPU by test_rl_setup
    Round 3: --tier2-from (depth-3 rows from that step), per-tier evaluation (join, solved, actions written vs needed,
    second-half miss share), keep-best by held-out join with a short-set floor (--best-floor; chatrl_best/<tag>,
    rl_best.json; never by bpb) and the reward-hacking watch (--watch-every) in rl_log.jsonl.
+4. reward_v4 (opt-in, notes/ROUND_4_PLAN.md B and E6): a pool built with reward_version="v4" stamps "v4" on every
+   gold and keeps the gold flow, given variables and glue edges in it (gold_of(v4=True)); reward() then hands the
+   answer to training/reward_v4.py (graph alignment, wiring, nesting, strict penalties; its duplicate runs start at
+   DUP_MIN_RUN_V4 = 2 actions). A gold without the stamp keeps the old reward. The patched chat_rl gains
+   --best-by (reward: keep-best by the held-out mean R, the v4 way; join: as round 3; auto: reward for a v4 pool),
+   --kl-coef (a KL penalty to the frozen start model, per sampled token) and --adv-std (advantages divided by the
+   group's reward std). All three are off by default, so an old run is unchanged.
 """
 import json
 import os
@@ -53,7 +60,8 @@ REWARD_DOC = """Reward (0..1) for one sampled answer, from the platform checker 
     0.15 recall     gold actions present in order: longest common subsequence with the gold sequence / gold length
     0.15 join       the LOWEST recall over the request's parts (gold "parts": the real actions of each joined job; a
                     request with one part: the recall of its real actions), so one job written well and the other
-                    dropped earns little
+                    dropped earns little; one alignment with the parts in order, an answer action serves one part
+                    (join_recall; a "v1" row keeps the per-part recall of before)
     0.10 precision  the same subsequence / the answer's length (no padding with extra steps)
     0.05 loops      loop-count precision, capped at 1: 1 when the answer has no more core/loop steps than the gold,
                     else (gold loops + 1) / (answer loops + 1)
@@ -84,17 +92,21 @@ DUP_PENALTY = 0.15             # duplicate segments: up to this much off
 DUP_MIN_RUN = 3                # a repeated run of at least this many actions
 DUP_FULL_SHARE = 0.5           # duplicated actions = this share of the gold's real actions: the full penalty
 DUP_MAX_ACTIONS = 160          # longer answers are measured on their first 160 actions (cost)
+DUP_MIN_RUN_V4 = 2             # reward_v4: a repeated run of 2 actions already counts (ROUND_4_PLAN B penalties)
+REWARD_VERSIONS = ("v1", "v2", "v4")     # v1: before round 3; v2: round 3 weights (W_FLOW); v4: reward_v4.py
 LOOP_ACTION = "core/loop"
 NOT_COUNTED = ("core/log", "core/set", "core/comment", "core/delay")      # compose_flows.SKIP
 QUESTION_MAX_CHARS = 300
 _RULE_PARTS = [k for k in R.W if k != "match"]
 
 _CAT = None          # {id: entry} for parse_answer / plan_coverage (set by configure)
+_CAT_PATH = None     # its file (reward_v4 loads the same one)
+_V4 = None           # reward_v4, once a v4 gold is scored
 
 
 def configure(catalog_path=None, schema_path=None):
     """Load the catalog and the flow schema for the checker (ooa_reward) and the answer reader (ooa_format)."""
-    global _CAT
+    global _CAT, _CAT_PATH, _V4
     catalog_path = catalog_path or os.environ["OOA_CATALOG"]
     schema_path = schema_path or os.environ["OOA_SCHEMA"]
     R.configure(catalog_path, schema_path)
@@ -104,6 +116,7 @@ def configure(catalog_path=None, schema_path=None):
             if line.strip():
                 e = json.loads(line)
                 _CAT[e["id"]] = e
+    _CAT_PATH, _V4 = catalog_path, None
     return _CAT
 
 
@@ -187,10 +200,23 @@ def duplicate_actions(acts, gold_acts, min_run=DUP_MIN_RUN, cap=DUP_MAX_ACTIONS)
     return len(covered)
 
 
-def join_recall(acts, parts):
-    """The lowest recall over the parts (each part: its real actions in order; empty parts are skipped)."""
-    rec = [lcs(acts, p) / len(p) for p in parts or () if p]
-    return min(rec) if rec else None
+def join_recall(acts, parts, one_to_one=True):
+    """The lowest recall over the parts (each part: its real actions in order; empty parts are skipped), from ONE
+    alignment of the answer with the parts written one after the other: an answer action counts for one part only
+    and the parts must come in their order, so writing one of two similar jobs once, or the jobs swapped, earns
+    little. one_to_one=False: each part on its own (an answer action may serve every part, any part order), the join
+    of the pushed round 3 reward, kept for v1 pools."""
+    parts = [list(p) for p in parts or () if p]
+    if not parts:
+        return None
+    if not one_to_one:
+        return min(lcs(acts, p) / len(p) for p in parts)
+    hit = lcs_matched(list(acts), [x for p in parts for x in p])
+    rec, start = [], 0
+    for p in parts:
+        rec.append(sum(1 for j in range(start, start + len(p)) if j in hit) / len(p))
+        start += len(p)
+    return min(rec)
 
 
 def loop_precision(acts, gold_acts):
@@ -245,10 +271,13 @@ def _penalties(ans, flow, tokens, gold_tokens):
 def reward(gold, text, ended=True, tokens=0):
     """Score one sampled answer. gold: {"kind": "flow"|"question", "actions": [gold action sequence], "request": str,
     "tokens": tokens of the gold answer, optional "parts": [[real actions of each joined job]], optional "reward":
-    "v1" for the weights before round 3}. text: the model's answer (decoded, without the end token); ended: it ended on
-    its own; tokens: how many tokens it wrote. Returns {"total", "kind" (of the answer), "valid", "solved", parts}."""
+    "v1" for the weights before round 3, "v4" for reward_v4 (reward_v4_of)}. text: the model's answer (decoded,
+    without the end token); ended: it ended on its own; tokens: how many tokens it wrote. Returns {"total", "kind" (of
+    the answer), "valid", "solved", parts}."""
     if _CAT is None:
         configure()
+    if gold.get("reward") == "v4":
+        return reward_v4_of(gold, text, ended, tokens)
     ans = F.parse_answer(text, expand=True, catalog=_CAT, request=gold.get("request"))
     out = {"kind": ans["kind"], "valid": False, "solved": False, "ended": bool(ended)}
     if gold.get("kind") == "question":
@@ -274,7 +303,8 @@ def reward(gold, text, ended=True, tokens=0):
     p["recall"] = common / len(gold_acts) if gold_acts else 0.0
     p["precision"] = common / len(acts) if acts else 0.0
     parts = gold.get("parts") or ([gold_real] if gold_real else [])
-    j = join_recall(acts, parts)
+    v1 = gold.get("reward") == "v1"                 # a pool made before round 3 keeps its old reward
+    j = join_recall(acts, parts, one_to_one=not v1)
     p["join"] = p["recall"] if j is None else j
     p["loops"] = loop_precision(acts, gold_acts)
     p["plan"] = lcs(plan_acts, gold_acts) / len(gold_acts) if gold_acts else 0.0
@@ -283,7 +313,6 @@ def reward(gold, text, ended=True, tokens=0):
     p["ended"] = 1.0 if ended else 0.0
     p["solved"] = 1.0 if sc.get("solved") else 0.0
     pen_rep, pen_len, rep = _penalties(ans, flow, tokens, gold.get("tokens"))
-    v1 = gold.get("reward") == "v1"                 # a pool made before round 3 keeps its old reward
     dup = duplicate_actions(counted_actions(acts), counted_actions(gold_acts))
     pen_dup = 0.0 if v1 or not dup else DUP_PENALTY * min(
         1.0, dup / max(DUP_MIN_RUN, DUP_FULL_SHARE * len(counted_actions(gold_acts))))
@@ -295,6 +324,51 @@ def reward(gold, text, ended=True, tokens=0):
                duplicates=dup, penalty=round(pen_rep + pen_len + pen_dup, 4),
                actions=len(real_actions(acts)), gold_actions=len(gold_real), miss_first=m1, miss_second=m2,
                depth=len([x for x in parts if x]) or 1, total=round(max(0.0, min(1.0, total)), 4))
+    return out
+
+
+def _reward_v4():
+    """training/reward_v4.py, on the catalog configure() loaded (imported only when a v4 gold is scored)."""
+    global _V4
+    if _V4 is None:
+        import reward_v4 as V
+        V.configure(_CAT_PATH)           # one catalog for both readers
+        assert V.DUP_MIN_RUN == DUP_MIN_RUN_V4, (V.DUP_MIN_RUN, DUP_MIN_RUN_V4)
+        _V4 = V
+    return _V4
+
+
+def _answer_real(text, gold):
+    """The real actions of an answer as the old reward reads it (for the watch fields of a v4 score)."""
+    try:
+        ans = F.parse_answer(text, expand=False, catalog=_CAT, request=gold.get("request"))
+        flow = F.flow_object(ans.get("flow_text")) if ans.get("flow_text") else None
+        return real_actions(R.actions_of(flow)) if isinstance(flow, dict) else []
+    except Exception:
+        return []
+
+
+def reward_v4_of(gold, text, ended=True, tokens=0):
+    """reward_v4 of one answer (gold "reward": "v4"), with the fields the patched chat_rl reads: total, valid (V == 1),
+    solved (V and exact), join (reward_v4's J), actions / gold_actions (real steps), miss_first / miss_second (by the
+    old in-order alignment), duplicates, label and problems (the main failure, in plain words)."""
+    V = _reward_v4()
+    g = {k: v for k, v in gold.items() if k != "reward"}
+    try:
+        r = V.reward(g, text, ended=ended, tokens=tokens)
+    except Exception as ex:                # an answer the reader cannot follow is a wrong answer, never a crash
+        r = {"kind": "flow", "total": 0.0, "label": "no_flow", "problems": ["unreadable: " + str(ex)[:80]]}
+    out = dict(r)
+    out.update(kind=r.get("answer_kind", r.get("kind", "flow")), reward="v4", ended=bool(ended),
+               valid=bool(r.get("valid", r.get("V", False))), solved=bool(r.get("solved", False)),
+               total=round(float(r.get("total", 0.0)), 4))
+    if gold.get("kind", "flow") == "flow" and gold.get("actions"):
+        gold_real = real_actions(gold["actions"])
+        acts = _answer_real(text, gold)
+        m1, m2 = missed_halves(acts, gold_real)
+        out.update(join=float(r.get("j", 0.0)), miss_first=m1, miss_second=m2,
+                   actions=int(r.get("actions", len(acts))), gold_actions=int(r.get("gold_actions", len(gold_real))),
+                   depth=len([x for x in gold.get("parts") or () if x]) or 1)
     return out
 
 
@@ -629,15 +703,22 @@ def reworded_records(records, n, catalog_path, schema_path, seed=SEED, log=print
     return out
 
 
-def gold_of(record, catalog):
+def gold_of(record, catalog, v4=False):
     """(gold dict, gold answer text) for a neutral record, or (None, None). The flow gets repair.session_fix first,
-    like render_dataset, so the gold matches the flows the model was trained on."""
+    like render_dataset, so the gold matches the flows the model was trained on. v4: the gold also keeps what
+    reward_v4 reads (the flow, the given variables, glue edges; a question's words and missing slot) and is stamped
+    "reward": "v4"."""
     if record.get("kind") == "clarify":
         q = " ".join(str(record.get("question") or "").split())
         if not q:
             return None, None
-        return {"kind": "question", "actions": [], "request": record["request"], "tokens": F.approx_tokens(q) + 2,
-                "source": record.get("source", ""), "tier": "short"}, F.QUESTION_HEAD + " " + q
+        gold = {"kind": "question", "actions": [], "request": record["request"], "tokens": F.approx_tokens(q) + 2,
+                "source": record.get("source", ""), "tier": "short"}
+        if v4:
+            gold.update(question=q, reward="v4")
+            if record.get("missing"):
+                gold["missing"] = record["missing"]
+        return gold, F.QUESTION_HEAD + " " + q
     flow = record.get("flow")
     if isinstance(flow, str):
         try:
@@ -663,6 +744,14 @@ def gold_of(record, catalog):
         gold["parts"] = parts
     gold["depth"] = len(parts) if parts else int((record.get("gold") or {}).get("depth") or 1)
     gold["tier"] = tier_of(gold)
+    if v4:
+        g0 = record.get("gold") if isinstance(record.get("gold"), dict) else {}
+        gold.update(flow=flow, reward="v4")
+        if record.get("variables"):
+            gold["variables"] = record["variables"]
+        glue = record.get("glue_edges") or g0.get("glue_edges")
+        if glue:
+            gold["glue_edges"] = glue
     return gold, answer
 
 
@@ -686,7 +775,11 @@ def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_
     Router.prompt); leak: LeakCheck. A row is kept when its prompt plus its gold answer (+30%, + min_new spare) fits
     the window by ooa_format.approx_tokens. Row: {"messages": [user, assistant (gold answer)], "gold": {...}}.
     mix "legacy": the shares before round 3 (pick_shares); "tiers": round 3 (pick_tiers: TIER_SHARES with
-    REWORD_SHARE reworded in each tier). reward_version "v1": the rows are scored with the reward before round 3."""
+    REWORD_SHARE reworded in each tier). reward_version: stamped on every row's gold ("reward"); "v1" scores with the
+    reward before round 3, "v2" with the round 3 weights, "v4" with reward_v4 (the gold keeps its flow); None: "v2"
+    for the tiers mix, "v1" for the legacy mix (a caller that does not opt in keeps the old reward)."""
+    reward_version = reward_version or ("v2" if mix == "tiers" else "v1")
+    assert reward_version in REWARD_VERSIONS, reward_version
     rng = random.Random(seed)
     seen, rows = set(), []
     stats = {"records": len(records), "no_gold": 0, "leak": 0, "duplicate": 0, "too_long": 0}
@@ -704,7 +797,7 @@ def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_
         if not leak.ok(req):
             stats["leak"] += 1
             continue
-        gold, answer = gold_of(r, catalog)
+        gold, answer = gold_of(r, catalog, v4=reward_version == "v4")
         if gold is None:
             stats["no_gold"] += 1
             continue
@@ -713,8 +806,7 @@ def build_pool(records, prompt_fn, catalog, leak, n, n_val=N_VAL, window=F.LONG_
         if need > window:
             stats["too_long"] += 1
             continue
-        if reward_version:
-            gold["reward"] = reward_version
+        gold["reward"] = reward_version
         rows.append({"messages": [{"role": "user", "content": user}, {"role": "assistant", "content": answer}],
                      "gold": gold})
     keep = pick_tiers(rows, n + n_val) if mix == "tiers" else pick_shares(rows, n + n_val)
@@ -805,12 +897,15 @@ def pick_shares(rows, total):
 HELDOUT_SHORT_AREAS = ("short_heldout",)
 
 
-def heldout_rows(rows, prompt_fn, catalog, window=F.LONG_WINDOW, min_new=256, log=print):
+def heldout_rows(rows, prompt_fn, catalog, window=F.LONG_WINDOW, min_new=256, log=print, reward_version="v2"):
     """(val rows, report) for RL's keep-best from held-out eval rows (eval/composed_heldout.jsonl, written by
     training/local/make_heldout.py: prompt, must, area, depth, gold {flow, parts}). A row with a gold flow gets
     gold_of's gold (its parts kept); a row with only "must" is scored on those actions. Tier: "short" for the short
     set (area short_heldout, or depth 1), else depth2 / depth3 by its parts. Rows that do not fit the window are left
-    out. Rows keep their file order."""
+    out. Rows keep their file order. reward_version: stamped on every gold ("v2": the round 3 reward; "v4": reward_v4,
+    the gold keeps its flow; a row with only "must" is scored as a flat flow of those actions)."""
+    assert reward_version in REWARD_VERSIONS, reward_version
+    v4 = reward_version == "v4"
     out, stats = [], {"rows": len(rows), "no_gold": 0, "too_long": 0}
     for r in rows:
         req = " ".join(str(r.get("prompt") or r.get("request") or "").split())
@@ -822,7 +917,9 @@ def heldout_rows(rows, prompt_fn, catalog, window=F.LONG_WINDOW, min_new=256, lo
         gold = None
         if req and isinstance(flow, dict):
             gold, answer = gold_of({"kind": "flow", "request": req, "flow": flow, "source": r.get("source", ""),
-                                    "gold": {"parts": parts} if parts else {"depth": depth}}, catalog)
+                                    "variables": r.get("variables") or g0.get("variables"),
+                                    "glue_edges": r.get("glue_edges") or g0.get("glue_edges"),
+                                    "gold": {"parts": parts} if parts else {"depth": depth}}, catalog, v4=v4)
         elif req and r.get("must"):
             must = [a for a in r["must"] if isinstance(a, str)]
             gold = {"kind": "flow", "actions": must, "request": req, "tokens": 24 * len(must) + 40,
@@ -834,6 +931,7 @@ def heldout_rows(rows, prompt_fn, catalog, window=F.LONG_WINDOW, min_new=256, lo
             continue
         gold["tier"] = "short" if r.get("area") in HELDOUT_SHORT_AREAS or depth <= 1 else \
             ("depth2" if depth == 2 else "depth3")
+        gold["reward"] = reward_version             # ooa_rl_task reads an unstamped pre-tier row as v1
         user = prompt_fn(req)
         if F.approx_tokens(user) + 8 + max(min_new, int(gold["tokens"] * 1.3) + 32) > window:
             stats["too_long"] += 1
@@ -873,7 +971,7 @@ def prepare(out_dir, catalog_path, schema_path, platform, examples_path, n, trai
     mix "legacy": joined requests with sequence words and beginner rewordings in the shares before round 3.
     mix "tiers" (round 3): joined requests (PLAIN_JOIN_SHARE without sequence words), composed processes from
     composed_files (compose_flows train-split records; held-out family pairs dropped), reword.py rewordings, picked in
-    TIER_SHARES (pick_tiers)."""
+    TIER_SHARES (pick_tiers). reward_version: see build_pool (None: "v2" for tiers, "v1" for legacy; "v4": reward_v4)."""
     cat = configure(catalog_path, schema_path)
     n_val = min(N_VAL, max(4, n // 10)) if n_val is None else n_val
     work = os.path.join(out_dir, "rl_records")
@@ -921,8 +1019,16 @@ parser.add_argument("--max-skips", type=int, default=0, help="skips in a row bef
                     "(0: 3 x --examples-per-step), so a step's time stays bounded")
 parser.add_argument("--tier2-from", type=int, default=0, help="round 3: depth-3 / long-process requests (gold tier "
                     "'depth3') are sampled only from this step on (0: from the start)")
-parser.add_argument("--best-floor", type=int, default=2, help="round 3 keep-best: the held-out short set may lose at "
-                    "most this many solved requests against the start model (-1: no keep-best)")
+parser.add_argument("--best-floor", type=int, default=-1, help="round 3 keep-best: the held-out short set may lose at "
+                    "most this many solved requests against the start model (-1, the default: no keep-best, as "
+                    "before round 3; rl_pc.py passes 2 for the round 3 profiles)")
+parser.add_argument("--best-by", type=str, default="auto", choices=["auto", "join", "reward"], help="keep-best score: "
+                    "join (round 3: the held-out join), reward (the held-out mean reward, reward_v4's way: never bpb, "
+                    "never join), auto (reward when the held-out rows are scored with reward_v4, else join)")
+parser.add_argument("--kl-coef", type=float, default=0.0, help="KL penalty to the frozen start (SFT) model per sampled "
+                    "token (k3 estimate; 0: none, as before; ROUND_4_PLAN uses 0.02)")
+parser.add_argument("--adv-std", type=int, default=0, help="1: advantages divided by the group's reward std "
+                    "(0: reward minus the group mean only, as before)")
 parser.add_argument("--watch-every", type=int, default=0, help="round 3: log actions per answer and the second-half "
                     "miss share of the sampled answers every N steps (0: --eval-every)")
 '''
@@ -964,16 +1070,29 @@ else:
 # OOA: sample and train with the attention window the SFT model trained with (its "trained_window", 4096), the
 # window the model is served with. A checkpoint without it (SFT before the window fix) keeps its config's window.
 WINDOW = int(meta.get("trained_window") or _sft_meta.get("trained_window") or model.config.sequence_len)
-if model.config.sequence_len != WINDOW:
-    model.config.sequence_len = WINDOW
-    model.window_sizes = model._compute_window_sizes(model.config)
-    if model.rotary_seq_len < WINDOW * 10:
-        _hd = model.config.n_embd // model.config.n_head
-        model.rotary_seq_len = WINDOW * 10
-        model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, _hd, device=model.cos.device)
-assert model.window_sizes[-1][0] == WINDOW, (model.window_sizes, WINDOW)
+
+
+def _ooa_set_window(m):
+    if m.config.sequence_len != WINDOW:
+        m.config.sequence_len = WINDOW
+        m.window_sizes = m._compute_window_sizes(m.config)
+        if m.rotary_seq_len < WINDOW * 10:
+            _hd = m.config.n_embd // m.config.n_head
+            m.rotary_seq_len = WINDOW * 10
+            m.cos, m.sin = m._precompute_rotary_embeddings(m.rotary_seq_len, _hd, device=m.cos.device)
+    assert m.window_sizes[-1][0] == WINDOW, (m.window_sizes, WINDOW)
+
+
+_ooa_set_window(model)
 print0(f"RL attention window: {WINDOW} (window per layer {[w for w, _ in model.window_sizes]})")
 engine = Engine(model, tokenizer) # for sampling rollouts
+# OOA: --kl-coef: a frozen copy of the start (SFT) model is the KL anchor (forward only, no optimizer state)
+REF_MODEL = None
+if args.kl_coef > 0:
+    REF_MODEL, _, _ = load_model("sft", device, phase="eval", model_tag=_sft_tag, step=_sft_step)
+    _ooa_set_window(REF_MODEL)
+    REF_MODEL.requires_grad_(False)
+    print0(f"KL penalty {args.kl_coef} to the start model {SFT_ID}")
 '''
 TASKS_OLD = ('train_task = GSM8K(subset="main", split="train")\nval_task = GSM8K(subset="main", split="test")\n'
              'num_steps = (len(train_task) // args.examples_per_step) * args.num_epochs\n')
@@ -985,7 +1104,7 @@ BATCH_START = "@torch.no_grad()\ndef get_batch():\n"
 BATCH_END = "# -----------------------------------------------------------------------------\n# Simple evaluation loop"
 BATCH_NEW = '''RL_STATS = {"answers": 0, "ended": 0, "valid": 0, "solved": 0, "skipped_long": 0, "tokens": 0, "groups": 0,
             "no_signal": 0, "actions": 0, "gold_actions": 0, "miss_first": 0, "miss_second": 0, "join": 0.0,
-            "flows": 0, "tier2_held": 0}
+            "flows": 0, "tier2_held": 0, "kl": 0.0}
 WATCH = {k: 0 for k in ("answers", "flows", "actions", "gold_actions", "miss_first", "miss_second", "join", "solved",
                         "steps", "seconds")}
 MASTERED = set()                  # requests every answer solved: not sampled again in this run
@@ -993,6 +1112,8 @@ EVAL_TIERS = ("all", "depth2", "depth3", "short", "other")
 EVAL_FIELDS = ("n", "reward", "valid", "solved", "ended", "join", "actions", "gold_actions", "miss_first", "miss_second")
 BEST_DIR = os.path.join(get_base_dir(), "chatrl_best", _sft_tag)       # round 3: the best checkpoint by held-out join
 BEST_STATE = os.path.join(_rl_dir, "rl_best.json")
+VAL_V4 = any((r.get("gold") or {}).get("reward") == "v4" for r in getattr(val_task, "rows", []))
+BEST_BY = args.best_by if args.best_by != "auto" else ("reward" if VAL_V4 else "join")
 
 
 def ooa_prompt_tokens(conversation):
@@ -1085,6 +1206,8 @@ def get_batch(start=0):
         targets[mask_ids[:, 1:] == 0] = -1
         rewards = torch.tensor(rewards, dtype=torch.float, device=device)
         advantages = rewards - rewards.mean()
+        if args.adv_std and rewards.numel() > 1:   # OOA: --adv-std, in units of the group's reward spread
+            advantages = advantages / (rewards.std() + 1e-4)
         yield generated_token_sequences, inputs, targets, rewards, advantages
 
 
@@ -1136,7 +1259,8 @@ def ooa_eval(max_examples):
 
 def ooa_keep_best(step, ev):
     """Round 3 keep-best (master only): the model just evaluated is kept in chatrl_best/<tag> when its held-out join
-    (mean join over the depth-2 / depth-3 rows; with none, the mean reward) beats every earlier evaluation of this run,
+    (mean join over the depth-2 / depth-3 rows; with none, the mean reward; --best-by reward, and a reward_v4 pool by
+    default: the held-out mean reward) beats every earlier evaluation of this run,
     the start model's included, and the short set solved at most --best-floor fewer than the start model did. The
     start (the first evaluation, step 0) and the best so far are kept in rl_best.json beside the RL checkpoints, so a
     resumed run keeps them. Never by bpb."""
@@ -1146,7 +1270,7 @@ def ooa_keep_best(step, ev):
     if os.path.exists(BEST_STATE):
         with open(BEST_STATE, encoding="utf-8") as _f:
             st = _json.load(_f)
-    score = ev["heldout_join"] if ev.get("heldout_join") is not None else ev["reward"]
+    score = ev["heldout_join"] if BEST_BY == "join" and ev.get("heldout_join") is not None else ev["reward"]
     short = ev["tiers"].get("short") or {}
     now = {"step": step, "score": score, "short_solved": short.get("solved_n"), "short_n": short.get("n", 0),
            "depth2_join": (ev["tiers"].get("depth2") or {}).get("join"), "reward": ev["reward"]}
@@ -1162,9 +1286,10 @@ def ooa_keep_best(step, ev):
         save_checkpoint(BEST_DIR, step, model.state_dict(), None, {
             "step": step, "model_config": model.config.__dict__, "trained_window": WINDOW, "sft": SFT_ID,
             "tokenizer_sha1": _sft_meta.get("tokenizer_sha1"), "user_config": user_config, "eval": ev,
-            "updates": step, "kept_by": "heldout_join", "ooa_local": _OOA_CARRY})
+            "updates": step, "kept_by": "heldout_join" if BEST_BY == "join" else "heldout_reward",
+            "ooa_local": _OOA_CARRY})
         st["best"] = dict(now, saved=True)
-        print0(f"Step {step} | best so far: held-out join {score:.3f} (short solved {now['short_solved']}, floor {floor})"
+        print0(f"Step {step} | best so far: held-out {BEST_BY} {score:.3f} (short solved {now['short_solved']}, floor {floor})"
                f" -> {BEST_DIR}")
     elif not floor_ok:
         print0(f"Step {step} | short set solved {now['short_solved']} is under the floor {floor}: not kept as best")
@@ -1227,7 +1352,8 @@ STEP_PRINT_NEW = '''    _a = max(1, RL_STATS["answers"])
            f"valid {RL_STATS['valid'] / _a:.2f} | solved {RL_STATS['solved'] / _a:.2f} | answer tokens "
            f"{RL_STATS['tokens'] / _a:.0f} | sequence {mean_sequence_length:.0f} | {_time.time() - _t_step:.0f} s"
            f" | requests tried {RL_STATS['groups']} (all answers equal: {RL_STATS['no_signal']}) | mastered {len(MASTERED)}"
-           + (f" | skipped (prompt too long) {RL_STATS['skipped_long']}" if RL_STATS["skipped_long"] else ""))
+           + (f" | skipped (prompt too long) {RL_STATS['skipped_long']}" if RL_STATS["skipped_long"] else "")
+           + (f" | kl {RL_STATS['kl']:.4f}" if REF_MODEL is not None else ""))
     # round 3 reward-hacking watch: fewer actions written with no gain in recall, or misses moving to the second half
     _f_n = max(1, RL_STATS["flows"])
     if RL_STATS["flows"]:
@@ -1315,10 +1441,21 @@ if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 '''
 
+LOSS_OLD = "            loss = -pg_obj\n"
+LOSS_NEW = LOSS_OLD + '''            if REF_MODEL is not None: # OOA: --kl-coef, KL to the start model on the sampled tokens (k3)
+                with torch.no_grad():
+                    _ref_logp = -REF_MODEL(inputs, targets, loss_reduction='none').view_as(inputs)
+                _valid = (targets >= 0).float()
+                _d = ((_ref_logp - logp) * _valid).clamp(-20.0, 20.0)
+                _kl = ((torch.exp(_d) - _d - 1.0) * _valid).sum() / (num_valid * num_passes * examples_per_rank)
+                loss = loss + args.kl_coef * _kl
+                RL_STATS["kl"] += _kl.item()
+'''
+
 ANCHORS = {"import": IMPORT_OLD, "args": ARGS_ANCHOR, "load": LOAD_OLD, "tasks": TASKS_OLD, "batch start": BATCH_START,
            "batch end": BATCH_END, "optimizer": OPT_ANCHOR, "loop": ITER_OLD, "eval start": EVAL_START,
            "eval end": EVAL_END, "pass print": PASS_PRINT, "step print": STEP_PRINT, "save": SAVE_OLD, "backward": BACKWARD_OLD,
-           "optimizer step": STEP_OLD}
+           "optimizer step": STEP_OLD, "loss": LOSS_OLD}
 
 
 def missing_anchors(s):
@@ -1340,6 +1477,7 @@ def patch_chat_rl(s):
     b = s.index(BATCH_END)
     s = s[:a] + BATCH_NEW + s[b:]
     s = s.replace(OPT_ANCHOR, OPT_NEW + SCALER, 1)
+    s = s.replace(LOSS_OLD, LOSS_NEW, 1)
     s = s.replace(BACKWARD_OLD, BACKWARD_NEW, 1)
     s = s.replace(STEP_OLD, STEP_NEW, 1)
     s = s.replace(ITER_OLD, ITER_NEW, 1)
@@ -1354,12 +1492,14 @@ def patch_chat_rl(s):
 
 def rl_args(train_path, val_path, steps, samples=8, examples_per_step=8, device_batch=2, sample_batch=0,
             max_new=1536, every=25, eval_examples=40, temperature=1.0, init_lr_frac=0.02, device_type="",
-            tier2_from=0, best_floor=None, watch_every=0):
+            tier2_from=0, best_floor=None, watch_every=0, best_by=None, kl_coef=0.0, adv_std=False):
     """The patched chat_rl's arguments, as a list (paths may hold spaces). --model-tag=d8: the SFT model is always kept
     in chatsft_checkpoints/d8 and the RL result goes to chatrl_checkpoints/d8, whatever the depth. init_lr_frac: RL moves a trained model, so
     it starts lower than nanochat's 0.05 (a 75M model drifts fast: its JSON breaks before the reward rises).
     Round 3 (added only when set): tier2_from (depth-3 rows from this step), best_floor (keep-best short-set floor;
-    -1 off), watch_every (the reward-hacking watch's window)."""
+    -1 off, also the patched chat_rl's default), watch_every (the reward-hacking watch's window). reward_v4 runs (added
+    only when set): best_by ("reward": keep-best by the held-out mean R), kl_coef (KL to the start model), adv_std
+    (advantages divided by the group std)."""
     out = [f"--train-path={train_path}", f"--val-path={val_path}", f"--num-steps={steps}", f"--num-samples={samples}",
            f"--examples-per-step={examples_per_step}", f"--device-batch-size={device_batch}",
            f"--sample-batch-size={sample_batch}", f"--max-new-tokens={max_new}", f"--temperature={temperature}",
@@ -1368,6 +1508,9 @@ def rl_args(train_path, val_path, steps, samples=8, examples_per_step=8, device_
     out += [f"--tier2-from={tier2_from}"] if tier2_from else []
     out += [f"--best-floor={best_floor}"] if best_floor is not None else []
     out += [f"--watch-every={watch_every}"] if watch_every else []
+    out += [f"--best-by={best_by}"] if best_by else []
+    out += [f"--kl-coef={kl_coef:g}"] if kl_coef else []
+    out += ["--adv-std=1"] if adv_std else []
     return out + ([f"--device-type={device_type}"] if device_type else [])
 
 

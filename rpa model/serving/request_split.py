@@ -12,6 +12,7 @@ refers back to it ("... . Then move it ...", "Phir is file ko ..."), depends on 
 count", "End me total count log kar do"). A request that does not split cleanly comes back whole, [request], and is
 answered as before.
 """
+import json
 import re
 
 MAX_JOBS = 4                    # more jobs than this: the last ones are joined into the fourth
@@ -86,3 +87,162 @@ def split_request(request):
     if len(jobs) < 2 or any(len(j.split()) < MIN_WORDS for j in jobs):
         return [text]
     return jobs
+
+
+# ---------------------------------------------------------------------------------------------- step state
+# The step path (Router._step_run, round 3 G3 "continue" rows, training/make_state_rows.py): the model answers the
+# WHOLE request one block at a time. Each step's user turn is the normal one (request + context) with the state put
+# between the request line and the context: what is done so far (one line per block written) and the variables those
+# blocks made. The answer is the next block's Plan + Flow, or STOP_ANSWER when every part is done. Training and the
+# server build that state with these functions only, so the two prompts are byte for byte the same.
+DONE_HEADER = "### Done so far:"
+LIVE_HEADER = "### Live variables:"
+STOP_ANSWER = "All parts done."
+NOTHING_YET = "nothing yet"
+NO_VARIABLES = "none"
+BLOCK_CHARS = 240               # characters of one done block's line (longer: cut, " ..." at the end)
+STEP_MAX = 6                    # blocks the step path writes at most (the deepest trained process has 4)
+LIVE_MAX = 12                   # live variables listed at most (the ones made first)
+_BODY_KEYS = ("children", "else", "finally", "default")
+_BRANCH_KEYS = ("elseIf", "catch", "cases")
+
+
+def _bare(v):
+    """A variable name without its $ marks ('$files$', '$files' and 'files' -> 'files'), or None."""
+    if not isinstance(v, str):
+        return None
+    m = re.fullmatch(r"\$?([A-Za-z_]\w*)\$?", v.strip())
+    return m.group(1) if m else None
+
+
+def _short(action):
+    a = str(action or "?")
+    return a[4:] if a.startswith("ooa.") else a
+
+
+def _bodies(step):
+    for k in _BODY_KEYS:
+        if isinstance(step.get(k), list):
+            yield step[k]
+    for k in _BRANCH_KEYS:
+        for b in step.get(k) if isinstance(step.get(k), list) else []:
+            if isinstance(b, dict) and isinstance(b.get("children"), list):
+                yield b["children"]
+
+
+def _walk(steps):
+    for s in steps if isinstance(steps, list) else []:
+        if isinstance(s, dict):
+            yield s
+            for b in _bodies(s):
+                yield from _walk(b)
+
+
+def _step_text(s):
+    """One step in a few words: 'email/save_attachments -> $files', 'loop $mails: (...)'."""
+    a = s.get("action")
+    args = s.get("args") if isinstance(s.get("args"), dict) else {}
+    inner = [x for b in _bodies(s) for x in b if isinstance(x, dict)]
+    if a == "core/loop":
+        head = "loop " + ("$" + _bare(args.get("over")) if _bare(args.get("over")) else "")
+    elif a in ("core/if", "core/try", "core/switch", "core/while"):
+        head = a.split("/", 1)[1]
+    else:
+        head = _short(a)
+    outs = [_bare(v) for v in (s.get("out") or {}).values()] if isinstance(s.get("out"), dict) else []
+    if a == "core/set" and _bare(args.get("variable")):
+        outs.append(_bare(args["variable"]))
+    text = head.strip() + (" -> " + ", ".join("$" + o for o in outs if o) if any(outs) else "")
+    if inner:
+        text += ": (" + "; ".join(_step_text(x) for x in inner) + ")"
+    return text
+
+
+def block_line(steps):
+    """A done block (its steps) on one line."""
+    text = "; ".join(_step_text(s) for s in steps if isinstance(s, dict)) or "(empty)"
+    return text if len(text) <= BLOCK_CHARS else text[:BLOCK_CHARS - 4].rstrip() + " ..."
+
+
+def made_names(steps):
+    """Names the steps write (out targets, core/set variables, a catch's message_to); a loop's own item is not
+    visible after its loop, so it is not one."""
+    names = []
+    for s in _walk(steps):
+        got = [_bare(v) for v in (s.get("out") or {}).values()] if isinstance(s.get("out"), dict) else []
+        args = s.get("args") if isinstance(s.get("args"), dict) else {}
+        if s.get("action") == "core/set":
+            got.append(_bare(args.get("variable")))
+        for c in s.get("catch") if isinstance(s.get("catch"), list) else []:
+            if isinstance(c, dict):
+                got.append(_bare(c.get("message_to")))
+        names += [g for g in got if g and g not in names]
+    return names
+
+
+def used_names(steps):
+    """Names the steps read ($name in their args, whole or inside text) or make, loop items left out."""
+    items, names = set(), list(made_names(steps))
+    for s in _walk(steps):
+        args = s.get("args") if isinstance(s.get("args"), dict) else {}
+        if s.get("action") == "core/loop":
+            items |= {_bare(args.get(k)) for k in ("as", "index")}
+        for k, v in args.items():
+            for m in re.finditer(r"\$\{?([A-Za-z_]\w*)", json.dumps(v)):
+                if m.group(1) not in names:
+                    names.append(m.group(1))
+    return [n for n in names if n not in items]
+
+
+def live_variables(done, variables=(), given=()):
+    """[(name, type)] that later blocks can read: first the names the done blocks made, then the other declared
+    variables they use (an input file a block wrote, a folder it filled) and the variables the request came with
+    (given: names); credentials and loop items left out, at most LIVE_MAX. The types are those of variables (the
+    accumulated variable dicts, Router._split_run's); a name made but not declared there is typed Any."""
+    made = [n for steps in done for n in made_names(steps)]
+    used = [n for steps in done for n in used_names(steps)] + [_bare(g) for g in given if _bare(g)]
+    types = {}
+    for v in variables or ():
+        n = _bare(v.get("name")) if isinstance(v, dict) else None
+        if n and n not in types:
+            types[n] = str(v.get("type") or "Any")
+    out = []
+    for n in made + [u for u in used if u in types]:
+        if n and n not in [x for x, _ in out] and types.get(n) != "Credential":
+            out.append((n, types.get(n, "Any")))
+    return out[:LIVE_MAX]
+
+
+def state_block(done, variables=(), given=()):
+    """The state lines: DONE_HEADER and one numbered line per done block (NOTHING_YET when none), then LIVE_HEADER
+    with the live variables as $name(Type) (NO_VARIABLES when none)."""
+    lines = [DONE_HEADER + (" " + NOTHING_YET if not done else "")]
+    lines += [f"{n}. {block_line(steps)}" for n, steps in enumerate(done, 1)]
+    live = live_variables(done, variables, given)
+    lines.append(LIVE_HEADER + " " + (", ".join(f"${n}({t})" for n, t in live) if live else NO_VARIABLES))
+    return "\n".join(lines)
+
+
+def state_budget(context_chars, block):
+    """Context characters left for a state prompt: the state block comes out of the same budget."""
+    return max(0, int(context_chars) - len(block) - 1)
+
+
+def state_user(user, block):
+    """The step prompt: the user turn (request line, then the context) with the state block after the request."""
+    head, sep, rest = str(user).partition("\n")
+    return head + "\n" + block + (sep + rest if sep else "")
+
+
+def is_stop(text):
+    """Whether an answer is the stop answer (STOP_ANSWER, case and closing marks aside)."""
+    t = " ".join(str(text or "").split("<|assistant_end|>")[0].split()).lower().rstrip(".! ")
+    return t == STOP_ANSWER.lower().rstrip(".")
+
+
+def block_key(steps):
+    """Two blocks are the same when their steps do the same (actions and args; ids and descriptions aside)."""
+    def clean(s):
+        return [s.get("action"), s.get("args"), s.get("out"),
+                [[clean(x) for x in b if isinstance(x, dict)] for b in _bodies(s)]]
+    return repr([clean(s) for s in steps if isinstance(s, dict)])

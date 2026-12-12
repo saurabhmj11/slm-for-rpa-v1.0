@@ -61,6 +61,47 @@ def walk(nodes):
                 yield from walk(b)
 
 
+def named_bodies(n):
+    """bodies(n) with the name of each body, in the same order: "children", "else", "finally", "elseIf:k",
+    "catch:k", "cases:k", "default", "entry:k", "transition:k:j" (k, j: the block's position)."""
+    for k in ("children", "else", "finally", "elseIf", "catch", "cases", "default"):
+        v = n.get(k)
+        if k in ("elseIf", "catch", "cases"):
+            for i, b in enumerate(v if isinstance(v, list) else []):
+                if isinstance(b, dict) and isinstance(b.get("children"), list):
+                    yield f"{k}:{i}", b["children"]
+        elif isinstance(v, list):
+            yield k, v
+    for i, st in enumerate(n.get("states") if isinstance(n.get("states"), list) else []):
+        if not isinstance(st, dict):
+            continue
+        if isinstance(st.get("entry"), list):
+            yield f"entry:{i}", st["entry"]
+        for j, t in enumerate(st.get("transitions") if isinstance(st.get("transitions"), list) else []):
+            if isinstance(t, dict) and isinstance(t.get("steps"), list):
+                yield f"transition:{i}:{j}", t["steps"]
+
+
+def walk_tree(nodes):
+    """Every step in walk() order, without flattening the nesting away: a list of
+    {"i": position in walk order, "step", "parent": i of the container step (None at the top), "branch": the body it
+    sits in (named_bodies: "children", "else", "elseIf:0", ...; None at the top), "path": ((parent i, branch), ...)
+    from the top down, "depth": len(path)}."""
+    out = []
+
+    def go(steps, path):
+        for n in steps if isinstance(steps, list) else []:
+            if not isinstance(n, dict):
+                continue
+            i = len(out)
+            out.append({"i": i, "step": n, "parent": path[-1][0] if path else None,
+                        "branch": path[-1][1] if path else None, "path": path, "depth": len(path)})
+            for name, b in named_bodies(n):
+                go(b, path + ((i, name),))
+    go(nodes, ())
+    return out
+
+
 def actions_of(flow):
     return [s.get("action") for s in walk(flow.get("steps"))]
 

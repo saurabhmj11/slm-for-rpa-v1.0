@@ -28,7 +28,26 @@ stopped):
                REFRESH_MAX records each, with the served examples file; the old file is kept in
                sft_render/ctxv1_backup/. render_dataflow.py rendered them ctx-v1 before 11 Dec. --no-refresh skips it.
 Writes train_data/round3/manifest.json and prints the context version the rows were rendered with (render_report.json
-settings.context_version: it must be the one the server builds for the model)."""
+settings.context_version: it must be the one the server builds for the model).
+
+--stage 4jobs (round 3 stage 3b, recipe 4jobs; notes/ROUND_4_PLAN.md A) runs the steps above, then, in
+train_data/round3/4jobs (stamped and resumed the same way):
+  1. records   G1 wired job rows and G2 grammar split rows (make_jobs_data.py --n-wired / --n-grammar-split, which
+               call wire_flows.py / request_grammar.py), G3 state rows (make_state_rows.py, --state-samples: the
+               model's own long answers), G4 fix rows (make_own_fix.py: --samples, the model's own sampled failures,
+               first; code corruptions of the wired and 3jobs job rows make up the rest), each part its row share of
+               --rows4 (sft_setup.refine4_shares; G1 24% / G2 18% when score_split.py --oracle advises it). The held-out
+               sets go to records/eval/: 300 wired job rows of unseen family pairs, 150 wired-composed requests at depth
+               2/3/4, 200 split rows with no sequence word (the rest of the held-out rows: val_wired_jobs.jsonl,
+               val_split_noseq.jsonl, a 4jobs run's validation).
+  2. render    as step 2 (state rows with make_state_rows.py --render), the served examples file, context of the base.
+  3. in place  wired_jobs_train, grammar_split_train, state_train, own_fix_train (+ the two val files) in sft_render;
+               --plan-lite writes their answers plan-lite and all but sft_setup.PLAN_LITE_KEEP of the base rows too
+               (the base files as rendered wait in sft_render/planfull_backup/ and come back on a run without it);
+               sft_render/mix_4jobs.json tells train_pc the G1 / G2 shares.
+
+    python training/local/make_round3_data.py --stage 4jobs [--plan-lite] [--samples FILE] [--state-samples FILE]
+                                              [--rows4 75000] [--oracle-summary FILE]"""
 import argparse
 import hashlib
 import json
@@ -44,6 +63,7 @@ TRAINING = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(TRAINING))
 import make_big_dataflow as MB    # noqa: E402  (log, read/write, count_lines, run_parallel)
+import sft_setup as T             # noqa: E402  (the 4jobs shares, plan-lite)
 
 JOBS_SCRIPT = TRAINING / "make_jobs_data.py"    # the records generator (its own module and tests)
 RENDER_PART = 3000               # records per render shard
@@ -133,14 +153,26 @@ def jobs_data_cmd(records, out, cat, n_jobs, n_split, seed, val_records=None):
     return cmd + (["--val-records", str(val_records)] if val_records else [])
 
 
-def render_jobs(work, sft, base_ex, empty_ix, names):
+def render_cmd(kind, shard, sft, od, base_ex, empty_ix):
+    """The render command of one shard: render_dataflow.py (flow, fix and split records) or, for state records,
+    make_state_rows.py --render (the state block after the request, as Router._step_run builds it)."""
+    if kind == "state":
+        return [str(TRAINING / "make_state_rows.py"), str(shard), str(sft), str(od), "--render", "--name", "part.jsonl",
+                "--base-examples", str(base_ex)]
+    return [str(TRAINING / "render_dataflow.py"), str(shard), str(sft), str(od), "--name", "part.jsonl",
+            "--base-examples", str(base_ex), "--index-records", str(empty_ix)]
+
+
+def render_jobs(work, sft, base_ex, empty_ix, names, files=None):
     """(done marker folder, command, log) for every shard of these record files not rendered yet. The shard count
-    comes from the data only, so a rerun with other --workers cuts the same shards."""
+    comes from the data only, so a rerun with other --workers cuts the same shards. files: FILES, or FILES4 (a 4th
+    item "state" renders with make_state_rows)."""
+    files = files or FILES
     shards = work / "shards"
     shards.mkdir(parents=True, exist_ok=True)
     jobs = []
     for name in names:
-        rec_f = work / "records" / FILES[name][0]
+        rec_f = work / "records" / files[name][0]
         n_sh = max(1, math.ceil(MB.count_lines(rec_f) / RENDER_PART))
         (work / f"shards_{name}.txt").write_text(str(n_sh), encoding="utf-8")
         recs = None
@@ -152,16 +184,17 @@ def render_jobs(work, sft, base_ex, empty_ix, names):
             if not sf.exists():
                 recs = recs if recs is not None else MB.read_jsonl(rec_f)
                 MB.write_jsonl(sf, recs[i::n_sh])
-            jobs.append((od, [str(TRAINING / "render_dataflow.py"), str(sf), str(sft), str(od), "--name", "part.jsonl",
-                              "--base-examples", str(base_ex), "--index-records", str(empty_ix)],
-                         shards / f"render_{name}_{i:03d}.log"))
+            kind = files[name][3] if len(files[name]) > 3 else "flow"
+            jobs.append((od, render_cmd(kind, sf, sft, od, base_ex, empty_ix), shards / f"render_{name}_{i:03d}.log"))
     return jobs
 
 
 def done_wrapped(jobs):
-    """Each render command writes its folder's "done" file only when it ends well (a stop renders that shard again)."""
-    return [([sys.executable, "-c", "import runpy,sys,pathlib;sys.argv=sys.argv[1:];"
-              "runpy.run_path(sys.argv[0],run_name='__main__');"
+    """Each render command writes its folder's "done" file only when it ends well (a stop renders that shard again).
+    A script that ends with sys.exit(0) (make_state_rows.py) ends well too."""
+    return [([sys.executable, "-c", "import runpy,sys,pathlib\nsys.argv=sys.argv[1:]\ntry:\n"
+              " runpy.run_path(sys.argv[0],run_name='__main__')\nexcept SystemExit as e:\n"
+              " if e.code not in (None, 0):\n  raise\n"
               f"pathlib.Path({str(od / 'done')!r}).write_text('ok')"] + cmd, lf) for od, cmd, lf in jobs]
 
 
@@ -198,18 +231,22 @@ def drop_seen(lines, train_lines):
     return kept, len(lines) - len(kept)
 
 
-def put_in_place(work, sft, name):
+def put_in_place(work, sft, name, files=None, train_of=None, transform=None):
     """The shards of one file joined into its sft_render file (a temporary name first); held-out files lose every row
-    seen in their training file (drop_seen) and keep at most VAL_MAX rows, taken evenly. -> rows written."""
+    seen in their training file (drop_seen) and keep at most VAL_MAX rows, taken evenly. transform: a function of
+    one row line (plan-lite). -> rows written."""
+    files, train_of = files or FILES, train_of if train_of is not None else TRAIN_OF
     lines = rendered_lines(work, name)
-    train = TRAIN_OF.get(name)
-    if FILES[name][2] and train and (work / f"shards_{train}.txt").exists():
+    train = train_of.get(name)
+    if files[name][2] and train and (work / f"shards_{train}.txt").exists():
         lines, dropped = drop_seen(lines, rendered_lines(work, train))
-        MB.log(f"   {FILES[name][1]}: {dropped:,} held-out row(s) dropped (their request is also in "
-               f"{FILES[train][1]}), {len(lines):,} left")
-    if FILES[name][2] and len(lines) > VAL_MAX:
+        MB.log(f"   {files[name][1]}: {dropped:,} held-out row(s) dropped (their request is also in "
+               f"{files[train][1]}), {len(lines):,} left")
+    if files[name][2] and len(lines) > VAL_MAX:
         lines = [lines[int(k * len(lines) / VAL_MAX)] for k in range(VAL_MAX)]
-    dst = sft / FILES[name][1]
+    if transform is not None:
+        lines = [transform(l) for l in lines]
+    dst = sft / files[name][1]
     tmp = dst.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as fo:
         fo.writelines(lines)
@@ -337,6 +374,253 @@ def refresh(rpa, sft, work, ctx, common, base_ex, empty_ix, workers, most=REFRES
     return out
 
 
+# ------------------------------------------------------------------------------- stage 4jobs (round 3 stage 3b)
+# notes/ROUND_4_PLAN.md A: G1 wired job rows (wire_flows through make_jobs_data --n-wired), G2 split rows of the new
+# request grammar (request_grammar through make_jobs_data --n-grammar-split), G3 state rows (make_state_rows.py), G4
+# fix rows (make_own_fix.py: the model's own sampled failures when --samples is given, else code corruptions of the
+# gold job rows). The held-out eval sets are written beside the records (records/eval/). Folder train_data/round3/4jobs.
+STAGE4 = "4jobs"
+ROWS4 = 75000                    # the round's rows; each part gets its row share of them (sft_setup.refine4_shares)
+STATE_SHARE4, FIX_SHARE4 = T.REFINE4_FIXED["state_train.jsonl"], T.REFINE4_FIXED["own_fix_train.jsonl"]
+EVAL_WIRED = 300                 # held-out wired job rows (unseen family pairs) in the eval set
+EVAL_COMPOSED = 150              # held-out wired-composed requests at depth 2/3/4
+EVAL_SPLIT = 200                 # split rows with no sequence word
+HELDOUT_WIRED = EVAL_WIRED + VAL_MAX     # made once, cut by process into the eval set and the validation file
+SPLIT_POOL = 2000                # grammar rows the no-sequence-word eval / validation rows are taken from
+# name -> (records file, sft_render file, held out, renderer)
+FILES4 = {"wired": ("wired_jobs_records.jsonl", "wired_jobs_train.jsonl", False, "flow"),
+          "grammar": ("grammar_split_records.jsonl", "grammar_split_train.jsonl", False, "flow"),
+          "state": ("state_records.jsonl", "state_train.jsonl", False, "state"),
+          "fix": ("own_fix_records.jsonl", "own_fix_train.jsonl", False, "flow"),
+          "wired_val": ("wired_val_records.jsonl", T.VAL_4JOBS_FILES[0], True, "flow"),
+          "split_val": ("split_noseq_val_records.jsonl", T.VAL_4JOBS_FILES[1], True, "flow")}
+TRAIN_OF4 = {"wired_val": "wired", "split_val": "grammar"}
+EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_eval.jsonl")
+ORACLE_SUMMARY = Path("local_run") / "eval_split_oracle" / "summary.json"    # score_split.py --oracle writes it
+PLAN_BACKUP = "planfull_backup"  # sft_render/<this>/: base files as rendered, while plan-lite copies are in place
+PLAN_LITE_BASE = tuple(T.REFINE4_BASE) + ("jobs_train.jsonl",)   # base rows: all but PLAN_LITE_KEEP made plan-lite
+
+
+def oracle_mix(path):
+    """{"G1", "G2"} the oracle-split run recommends (score_split.recommended_mix: splitter errors dominate), else {}."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    mix = d.get("recommend_mix") if d.get("splitter_error_dominates") else None
+    if not isinstance(mix, dict):
+        return {}
+    return {k: float(mix[k]) for k in ("G1", "G2") if isinstance(mix.get(k), (int, float)) and 0 < mix[k] < 1}
+
+
+def counts4(rows, mix):
+    """Rows each part is made with: its row share of `rows` (G2: all of its share as new grammar rows)."""
+    g1 = mix.get("G1", T.REFINE4_G["G1"])
+    g2 = mix.get("G2", T.REFINE4_G["G2"])
+    return {"wired": int(round(rows * g1)), "grammar": int(round(rows * g2)),
+            "state": int(round(rows * STATE_SHARE4)), "fix": int(round(rows * FIX_SHARE4))}
+
+
+def by_process(rows, key, first, seed=0):
+    """Rows cut in two by a group key (rows of one process stay together): (up to `first` rows, the rest). Groups go
+    to the first part in a fixed hashed order, so the same rows go the same way every run."""
+    groups = {}
+    for r in rows:
+        groups.setdefault(str(r.get(key) or r.get("request")), []).append(r)
+    order = sorted(groups, key=lambda g: hashlib.sha1(f"{seed}:{g}".encode("utf-8")).hexdigest())
+    a, b = [], []
+    for g in order:
+        (a if len(a) + len(groups[g]) <= first else b).extend(groups[g])
+    return a, b
+
+
+def noseq_split_rows(pool, train_requests):
+    """Grammar split rows with no sequence word whose request is not a training row's (the eval / validation pool)."""
+    import request_grammar as G2
+    seen, out = set(train_requests), []
+    for r in pool:
+        q = r.get("request")
+        if q in seen or G2.has_seq_word(q) or any(G2.has_seq_word(j) for j in r.get("jobs") or []):
+            continue
+        seen.add(q)
+        out.append(r)
+    return out
+
+
+def records4_cmds(src, tmp, cat, schema, seed, n, samples=None, state_samples=None):
+    """The generator commands of stage 4jobs (run side by side): G1 + G2 + the held-out wired sets, G3, the split
+    pool for the no-sequence-word sets."""
+    py = sys.executable
+    a = [py, str(JOBS_SCRIPT), str(src), str(tmp), "--catalog", str(cat), "--seed", str(seed), "--n-jobs", "0",
+         "--n-split", "0", "--n-val-jobs", "0", "--n-val-split", "0", "--n-wired", str(n["wired"]),
+         "--n-grammar-split", str(n["grammar"]), "--n-heldout-wired", str(HELDOUT_WIRED),
+         "--n-heldout-processes", str(EVAL_COMPOSED)]
+    b = [py, str(TRAINING / "make_state_rows.py"), str(src), str(tmp / "state"), "--n", str(n["state"]),
+         "--seed", str(seed), "--catalog", str(cat), "--schema", str(schema)]
+    if state_samples:
+        b += ["--from-samples", str(state_samples)]
+    c = [py, str(TRAINING / "request_grammar.py"), str(tmp / "split_pool.jsonl"), "--n", str(SPLIT_POOL),
+         "--seed", str(seed * 7 + 1)]
+    return [a, b, c]
+
+
+def fix4_cmds(tmp, golds, cat, schema, seed, n, samples=None):
+    """G4: fix rows from the model's own samples (when given) and from code corruptions of the gold job rows."""
+    py = sys.executable
+    out = [[py, str(TRAINING / "make_own_fix.py"), "--golds"] + [str(g) for g in golds] +
+           ["--out", str(tmp / "own_fix_gold.jsonl"), "--n", str(n), "--seed", str(seed), "--catalog", str(cat),
+            "--schema", str(schema)]]
+    if samples:
+        out.append([py, str(TRAINING / "make_own_fix.py"), "--samples", str(samples), "--out",
+                    str(tmp / "own_fix_samples.jsonl"), "--catalog", str(cat), "--schema", str(schema)])
+    return out
+
+
+def finish_records4(tmp, n_fix, golds=()):
+    """The records of stage 4jobs put together in tmp: G4 (the model's own failures first, corruptions up to n_fix),
+    the state records, the held-out sets cut into eval (tmp/eval) and validation records; a held-out job row whose
+    request is also a training job row's (tmp's wired rows, golds: 3jobs' job records) is dropped. -> counts."""
+    own = MB.read_jsonl(tmp / "own_fix_samples.jsonl") if (tmp / "own_fix_samples.jsonl").exists() else []
+    gold = MB.read_jsonl(tmp / "own_fix_gold.jsonl") if (tmp / "own_fix_gold.jsonl").exists() else []
+    fix = own[:n_fix] + gold[:max(0, n_fix - len(own))]
+    MB.write_jsonl(tmp / FILES4["fix"][0], fix)
+    shutil.copy2(tmp / "state" / "state_records.jsonl", tmp / FILES4["state"][0])
+    ev = tmp / "eval"
+    ev.mkdir(exist_ok=True)
+    held = MB.read_jsonl(tmp / "wired_heldout_jobs.jsonl") if (tmp / "wired_heldout_jobs.jsonl").exists() else []
+    # a job text of an unseen pair can still be a training job's text (one family part): never in the eval set
+    seen = {r.get("request") for f in [tmp / FILES4["wired"][0]] + list(golds) if Path(f).exists()
+            for r in MB.read_jsonl(f)}
+    held = [r for r in held if r.get("request") not in seen]
+    e_rows, v_rows = by_process(held, "process_request", EVAL_WIRED)
+    MB.write_jsonl(ev / EVAL4[0], e_rows)
+    MB.write_jsonl(tmp / FILES4["wired_val"][0], v_rows)
+    comp = tmp / "wired_heldout_eval.jsonl"
+    MB.write_jsonl(ev / EVAL4[1], MB.read_jsonl(comp)[:EVAL_COMPOSED] if comp.exists() else [])
+    train_q = [r.get("request") for r in MB.read_jsonl(tmp / FILES4["grammar"][0])]
+    pool = noseq_split_rows(MB.read_jsonl(tmp / "split_pool.jsonl"), train_q)
+    s_eval, s_val = by_process(pool, "request", EVAL_SPLIT)
+    MB.write_jsonl(ev / EVAL4[2], s_eval)
+    MB.write_jsonl(tmp / FILES4["split_val"][0], s_val[:VAL_MAX])
+    return {"fix_own": min(len(own), n_fix), "fix_corrupted": len(fix) - min(len(own), n_fix),
+            "eval": {EVAL4[0]: len(e_rows), EVAL4[1]: min(EVAL_COMPOSED, MB.count_lines(ev / EVAL4[1])),
+                     EVAL4[2]: len(s_eval)}}
+
+
+def base_plan_lite(sft, on, names=PLAN_LITE_BASE, keep=T.PLAN_LITE_KEEP):
+    """Plan-lite for the base rows in place: on, every base file (names) is copied to sft_render/planfull_backup/ and
+    written again with all but `keep` of its rows plan-lite (sft_setup.plan_lite_row); off, the backups go back. A
+    file rendered again since (its hash is not the one written here) is a new original. Stamped in
+    planfull_backup/stamp.json, so a finished file is not done twice. -> {file: rows made plan-lite}."""
+    bk = sft / PLAN_BACKUP
+    st_f = bk / "stamp.json"         # beside the backups (a new round3 folder must not lose which file is which)
+    stamps = json.loads(st_f.read_text(encoding="utf-8")) if st_f.exists() else {}
+    out = {}
+    if not on:
+        for name in list(stamps):
+            if (bk / name).exists() and file_hash(sft / name) == stamps[name].get("out"):
+                tmp = (sft / name).with_suffix(".tmp")
+                shutil.copy2(bk / name, tmp)
+                tmp.replace(sft / name)
+                MB.log(f"   {name}: plan-lite off, the file as rendered is back")
+            (bk / name).unlink(missing_ok=True)
+            stamps.pop(name)
+        if st_f.exists():
+            st_f.write_text(json.dumps(stamps, indent=1), encoding="utf-8")
+        return out
+    bk.mkdir(exist_ok=True)
+    for name in names:
+        f = sft / name
+        if not f.exists():
+            continue
+        cur = file_hash(f)
+        if stamps.get(name, {}).get("out") == cur and stamps[name].get("keep") == keep:
+            out[name] = stamps[name].get("lite", 0)
+            continue
+        if stamps.get(name, {}).get("out") != cur:       # an original (first time, or rendered again since)
+            shutil.copy2(f, bk / name)
+        lite = 0
+        tmp = f.with_suffix(".tmp")
+        with open(bk / name, encoding="utf-8") as fi, open(tmp, "w", encoding="utf-8") as fo:
+            for line in fi:
+                if not line.strip():
+                    continue
+                new = T.plan_lite_row(line if line.endswith("\n") else line + "\n", keep)
+                lite += new.strip() != line.strip()
+                fo.write(new)
+        tmp.replace(f)
+        stamps[name] = {"src": file_hash(bk / name), "out": file_hash(f), "keep": keep, "lite": lite}
+        st_f.write_text(json.dumps(stamps, indent=1), encoding="utf-8")
+        out[name] = lite
+        MB.log(f"   {name}: {lite:,} rows plan-lite (the file as rendered: {PLAN_BACKUP}/{name})")
+    return out
+
+
+def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, workers, ctx):
+    """Stage 4jobs: records (stamped), render (stamped shards), files in place (plan-lite when asked), the base
+    rows' plan-lite in place or back, the mix file for train_pc (sft_setup.MIX4_FILE). -> manifest dict."""
+    t0 = time.time()
+    work4 = work / STAGE4
+    work4.mkdir(parents=True, exist_ok=True)
+    oracle = Path(a.oracle_summary) if a.oracle_summary else rpa / ORACLE_SUMMARY
+    mix = oracle_mix(oracle)
+    n = counts4(a.rows4, mix)
+    for k in n:
+        n[k] = getattr(a, f"n_{k}4", 0) or n[k]
+    MB.log(f"\n[4jobs] {a.rows4:,}-row round: " + ", ".join(f"{k} {v:,}" for k, v in n.items())
+           + (f"; oracle split advice {mix} ({oracle})" if mix else "; the plan's shares (no oracle-split advice)")
+           + f"; plan-lite {'on' if a.plan_lite else 'off'}")
+    golds = work / "records" / FILES["jobs"][0]
+    opts = {"n": n, "seed": a.seed, "source": file_sig(src), "jobs": file_sig(golds), "mix": mix,
+            "samples": file_sig(a.samples) if a.samples else "-",
+            "state_samples": file_sig(a.state_samples) if a.state_samples else "-"}
+    rec_d = work4 / "records"
+    if not records_stamp(work4, opts) or not all((rec_d / v[0]).exists() for v in FILES4.values()):
+        tmp = work4 / "records.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(rec_d, ignore_errors=True)
+        (tmp / "state").mkdir(parents=True)
+        MB.log("\n[4jobs 1/3] making the G1-G4 records and the held-out sets")
+        logs = ("wired_data.log", "state_data.log", "split_pool.log")
+        MB.run_parallel([(c, work4 / lf) for c, lf in zip(records4_cmds(src, tmp, cat, schema, a.seed, n), logs)],
+                        min(3, workers), "records 4jobs")
+        fixes = fix4_cmds(tmp, [tmp / FILES4["wired"][0], golds], cat, schema, a.seed, n["fix"], a.samples)
+        MB.run_parallel([(c, work4 / f"fix_data_{i}.log") for i, c in enumerate(fixes)], min(2, workers), "fix rows")
+        got = finish_records4(tmp, n["fix"], [golds])
+        (tmp / "finish.json").write_text(json.dumps(got, indent=1), encoding="utf-8")
+        gone = [v[0] for v in FILES4.values() if not (tmp / v[0]).exists()]
+        if gone:
+            raise SystemExit(f"stage 4jobs wrote no {', '.join(gone)} (see the logs in {work4})")
+        tmp.replace(rec_d)
+    records = {name: MB.count_lines(rec_d / v[0]) for name, v in FILES4.items()}
+    MB.log("   records: " + ", ".join(f"{k} {v:,}" for k, v in records.items()))
+    empty = [k for k in ("wired", "grammar", "state", "fix") if not records[k]]
+    if empty:
+        raise SystemExit(f"stage 4jobs made no {', '.join(empty)} records: nothing to train on")
+    names = [k for k in FILES4 if records[k] > 0]
+    render_stamp(work4, {k: dict(common, records=file_hash(rec_d / FILES4[k][0])) for k in names})
+    jobs = render_jobs(work4, sft, base_ex, empty_ix, names, FILES4)
+    if jobs:
+        MB.log(f"\n[4jobs 2/3] rendering {len(jobs)} shard(s) (context {ctx})")
+        MB.run_parallel(done_wrapped(jobs), workers, "render 4jobs")
+    MB.log("\n[4jobs 3/3] putting the files in place" + (" (plan-lite)" if a.plan_lite else ""))
+    lite = T.plan_lite_row if a.plan_lite else None
+    rows = {FILES4[k][1]: put_in_place(work4, sft, k, FILES4, TRAIN_OF4, lite) for k in names}
+    base = base_plan_lite(sft, a.plan_lite)
+    g = {"G1": mix.get("G1", T.REFINE4_G["G1"]), "G2": mix.get("G2", T.REFINE4_G["G2"])}
+    (sft / T.MIX4_FILE).write_text(json.dumps(dict(g, oracle=str(oracle) if mix else None, plan_lite=a.plan_lite),
+                                              indent=1), encoding="utf-8")
+    fin = rec_d / "finish.json"
+    man = {"stage": STAGE4, "rows4": a.rows4, "counts": n, "mix": g, "oracle_advice": bool(mix),
+           "plan_lite": a.plan_lite, "plan_lite_base": base, "records": records, "rows": rows,
+           "render": {k: render_counts(work4, k) for k in names},
+           "fix_sources": json.loads(fin.read_text(encoding="utf-8")) if fin.exists() else {},
+           "eval_dir": str(rec_d / "eval"), "context_version": ctx, "minutes": round((time.time() - t0) / 60, 1)}
+    (work4 / "manifest.json").write_text(json.dumps(man, indent=1), encoding="utf-8")
+    MB.log(f"4jobs done: {json.dumps(rows)} | eval sets in {rec_d / 'eval'} | ({man['minutes']} min)")
+    return man
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(MB.RPA_DEFAULT))
@@ -348,6 +632,20 @@ def main(argv=None):
     ap.add_argument("--no-refresh", action="store_true", help="do not render the earlier rounds' files again in the "
                                                               "base render's context layout")
     ap.add_argument("--refresh-max", type=int, default=REFRESH_MAX, help="records rendered again per file at most")
+    ap.add_argument("--stage", choices=("3jobs", STAGE4), default="3jobs",
+                    help="3jobs: the job and split rows (as before); 4jobs: those, then the G1-G4 rows of recipe 4jobs "
+                         "and the held-out eval sets")
+    ap.add_argument("--rows4", type=int, default=ROWS4, help="4jobs: rows of the round (each part gets its row share)")
+    for k in ("wired", "grammar", "state", "fix"):
+        ap.add_argument(f"--n-{k}4", type=int, default=0, help=f"4jobs: {k} rows (0: its share of --rows4)")
+    ap.add_argument("--samples", default=None, help="4jobs G4: the model's own sampled answers (make_own_fix.py "
+                                                    "--samples format); without it the fix rows are code corruptions")
+    ap.add_argument("--state-samples", default=None, help="4jobs G3: the model's long answers for state_processes.jsonl "
+                                                          "rows (make_state_rows.py --from-samples)")
+    ap.add_argument("--plan-lite", action="store_true", help="4jobs: plan lines as ids only (all 4jobs rows, and all but "
+                                                             f"{T.PLAN_LITE_KEEP:.0%} of the base rows)")
+    ap.add_argument("--oracle-summary", default=None, help="4jobs: score_split.py --oracle's summary.json (default "
+                                                           f"{ORACLE_SUMMARY}); its advice moves G1 / G2")
     a = ap.parse_args(argv)
     t0 = time.time()
     rpa = Path(a.rpa)
@@ -419,6 +717,10 @@ def main(argv=None):
            "minutes": round((time.time() - t0) / 60, 1)}
     (work / "manifest.json").write_text(json.dumps(man, indent=1), encoding="utf-8")
     MB.log(f"done: {json.dumps(rows)} | context {ctx} | ({man['minutes']} min)")
+    if a.stage == STAGE4:
+        stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, workers, ctx)
+    elif (sft / PLAN_BACKUP / "stamp.json").exists():           # a 3jobs run reads the base files as rendered
+        base_plan_lite(sft, False)
     return 0
 
 

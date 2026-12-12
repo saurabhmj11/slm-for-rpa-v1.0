@@ -788,6 +788,30 @@ def reword_one(rec, mode, rng, gate, tries=3):
 HING_MAX_CHARS = 200          # longer requests come out as rough word-by-word mixing: those get the casual rewrite
 
 
+def hinglish_text(text, rng, lits=(), max_chars=HING_MAX_CHARS, tries=3):
+    """A free text (no flow record) reworded into Hinglish, or None: the given literals (and every PROTECT_RES /
+    capitalised span) masked and put back verbatim, the meaning guard held, every literal of the original still in
+    it. max_chars: longer texts are not reworded (the default keeps run()'s 200-character rule); None lifts the limit,
+    only for a caller that asks (round 3 G2's long Hinglish split requests, request_grammar.py)."""
+    if max_chars is not None and len(text) > max_chars:
+        return None
+    lits = {x: False for x in lits} if not isinstance(lits, dict) else lits
+    masked, keep = mask(text, lits)
+    for _ in range(tries):
+        out = hinglish(masked, rng, keep)
+        if out is None or meaning_lost(masked, out):
+            continue
+        if PH.sub("", out).count("⟦") or sorted(PH.findall(out), key=int) != [str(i) for i in range(len(keep))]:
+            continue
+        new = re.sub(r"\s+", " ", unmask(out, keep)).strip()
+        if new.lower() == text.lower() or not is_hinglish(new):
+            continue
+        if any(x in text and x not in new for x in lits):
+            continue
+        return new
+    return None
+
+
 def run(records, n, seed, share, gate, log=print, hing_max=HING_MAX_CHARS):
     """Reword up to n records (each source record at most once); about `share` of them Hinglish, the rest casual. A
     record whose Hinglish rewrite fails every check falls back to the casual one."""

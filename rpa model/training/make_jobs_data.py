@@ -30,8 +30,18 @@ prompt (gen_targeted.LeakGuard) are dropped. The val files use processes with at
 pair (never made for training); their negatives and data-link rows come from --val-records when given. The val
 jobs file holds only jobs 2 and later (a job 1 is a training part on its own) and no row that is also in the train file.
 
+Round 3 (stage 3b, recipe "4jobs"), off unless asked (with every count 0 the files are byte for byte as before):
+  --n-wired N            wired_jobs_records.jsonl / wired_process_records.jsonl: G1 wired job rows
+                         (compose_jobs(wire=True), wire_flows.py: a later job reads what an earlier job made)
+  --n-grammar-split N    grammar_split_records.jsonl: G2 split rows of the new request grammar (request_grammar.py)
+  --n-heldout-wired N    wired_heldout_jobs.jsonl: wired job rows of held-out (test) family pairs, eval only
+  --n-heldout-processes N  wired_heldout_eval.jsonl: held-out wired processes at depth 2/3/4 as eval rows
+link_job(gold=True) also gives a data-link row the "parts" / "glue_edges" gold the wired rows carry.
+
     python training/make_jobs_data.py RECORDS OUT_DIR --catalog CAT [--n-jobs 30000] [--n-split 30000] [--seed 3]
                                       [--val-records VAL_RECORDS] [--n-val-jobs 600] [--n-val-split 600]
+                                      [--n-wired 0] [--n-grammar-split 0] [--n-heldout-wired 0]
+                                      [--n-heldout-processes 0]
 """
 import argparse, bisect, copy, json, os, random, sys
 from collections import Counter, defaultdict
@@ -203,8 +213,23 @@ def job_row(request, flow, variables, source, k, of):
             "job": k, "of": of}
 
 
-def compose_jobs(parts, rng, cat, skip, guard, why):
-    """The job rows of one composed process, or None (why counts the reason)."""
+def compose_jobs(parts, rng, cat, skip, guard, why, wire=False, **wire_kw):
+    """The job rows of one composed process, or None (why counts the reason).
+
+    wire=True (round 3 G1, wire_flows.py): the parts are WIRED instead of only joined: one input of each later part is
+    rebound to a product of the part before (a glue step first when the types differ), its request refers back, and
+    the whole process and every job pass the checker and StrictCheck. wire_kw: plan, seq, heldout, include_first,
+    big (wire_flows.wire_process). The rows then carry "parts", "glue_edges" and "process_request"; the process
+    record carries gold {"parts", "glue_edges"}. Off (the default) nothing changes."""
+    if wire:
+        import wire_flows as W
+        include_first = wire_kw.pop("include_first", False)
+        got = W.wire_process(parts, rng, cat, why, guard=guard, skip=skip, **wire_kw)
+        if got is None:
+            return None
+        rec, proc = got
+        rows = W.job_rows(proc, rec, cat, why, include_first)
+        return (rows, rec) if rows else None
     rec = C.compose(parts, rng, cat)
     if rec is None:
         why["compose rejected"] += 1
@@ -273,9 +298,12 @@ def link_cuts(flow):
     return out
 
 
-def link_job(rec, rng, cat, guard, why):
+def link_job(rec, rng, cat, guard, why, gold=False):
     """One data-link job row from a single generator record, or None: the flow cut at a random linked top-level step;
-    the job is the later steps, worded as chunk_request of their plan, with the earlier steps' variables given."""
+    the job is the later steps, worded as chunk_request of their plan, with the earlier steps' variables given.
+    gold=True (round 3): the row also carries "parts" (the job's real actions) and "glue_edges" (each read of a given
+    variable: the earlier step that made it -> the step and arg that read it), as wired rows do; off, the row is as
+    before."""
     flow = rec["flow"]
     top = [s for s in flow.get("steps") or [] if isinstance(s, dict)]
     if len(top) != len(flow.get("steps") or []):
@@ -304,7 +332,28 @@ def link_job(rec, rng, cat, guard, why):
     if guard.leaks(request):
         why["link: close to an eval prompt"] += 1
         return None
-    return job_row(request, job, before, "jobs_link:" + base_family(rec), 2, 2)
+    row = job_row(request, job, before, "jobs_link:" + base_family(rec), 2, 2)
+    if gold:
+        row.update(link_gold(top[:i], job["steps"], given))
+    return row
+
+
+def link_gold(head, tail, given):
+    """parts / glue_edges of a data-link job: the edges from the head's step that made a given variable to each tail
+    step that reads it (the "reads given variable v" edges of reward_v4's wire term)."""
+    made = {}
+    for s in C.flow_refine._walk(head):
+        for k, v in (s.get("out") or {}).items() if isinstance(s.get("out"), dict) else []:
+            if isinstance(v, str):
+                made[v] = {"job": 1, "id": s.get("id"), "action": s.get("action"), "key": k, "var": v}
+    edges = []
+    for s in C.flow_refine._walk(tail):
+        for k, v in (s.get("args") or {}).items() if isinstance(s.get("args"), dict) else []:
+            for name in sorted(set(C.R.refs(v)) & set(given) & set(made)):
+                edges.append({"var": name, "from": made[name],
+                              "to": {"job": 2, "id": s.get("id"), "action": s.get("action"), "key": k}, "glue": False})
+    parts = [[a for a in C.must_of({"steps": tail}) if not a.startswith("core/")]]
+    return {"parts": parts, "glue_edges": edges}
 
 
 def row_key(row):
@@ -520,9 +569,16 @@ def write_jsonl(path, rows):
 
 
 def build(records, cat, out_dir, n_jobs, n_split, seed, val_records=None, n_val_jobs=600, n_val_split=600,
-          skip=(), guard=None, log=print):
+          skip=(), guard=None, log=print, n_wired=0, n_grammar_split=0, n_heldout_wired=0, n_heldout_processes=0):
     """All four files. Each part draws from its own seeded generator, so changing one count leaves the others as
-    they were."""
+    they were.
+
+    Round 3 (3b, "4jobs"), each only when its count is above 0 (all 0: the files and report are byte for byte as
+    before):
+      n_wired              wired_jobs_records.jsonl + wired_process_records.jsonl (G1, wire_flows.make_wired_rows)
+      n_grammar_split      grammar_split_records.jsonl (G2, request_grammar.make_grammar_split_rows)
+      n_heldout_wired      wired_heldout_jobs.jsonl: job rows of held-out (test) family pairs, eval only
+      n_heldout_processes  wired_heldout_eval.jsonl: whole wired processes at depth 2/3/4 as eval rows"""
     guard = guard or NoGuard()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -544,8 +600,46 @@ def build(records, cat, out_dir, n_jobs, n_split, seed, val_records=None, n_val_
         report[name] = st
         log(f"{name}: wrote {len(rows):,} rows  " + json.dumps({k: v for k, v in st.items() if k != "skipped"}))
         log(f"   skipped: {json.dumps(st['skipped'])}")
+    if n_wired or n_heldout_wired or n_heldout_processes or n_grammar_split:
+        report.update(build_round3(records, cat, out, seed, skip, guard, log, n_wired, n_grammar_split,
+                                   n_heldout_wired, n_heldout_processes))
     with open(out / "jobs_report.json", "w", encoding="utf-8") as fo:
         json.dump(report, fo, indent=1)
+    return report
+
+
+def build_round3(records, cat, out, seed, skip, guard, log, n_wired, n_grammar_split, n_heldout_wired,
+                 n_heldout_processes):
+    """The G1 / G2 files (build's round-3 counts), each from its own seed."""
+    import wire_flows as W
+    report = {}
+    ix = W.index_records(records) if (n_wired or n_heldout_wired or n_heldout_processes) else None
+    if n_wired:
+        rows, procs, st = W.make_wired_rows(records, n_wired, seed * 1000 + 11, cat, guard=guard, skip=skip, ix=ix)
+        write_jsonl(out / "wired_jobs_records.jsonl", rows)
+        write_jsonl(out / "wired_process_records.jsonl", procs)
+        report["wired_jobs_records.jsonl"] = st
+        log(f"wired_jobs_records.jsonl: wrote {len(rows):,} rows from {len(procs):,} processes  "
+            + json.dumps({k: v for k, v in st.items() if k not in ("skipped", "links")}))
+    if n_heldout_wired:
+        rows, _, st = W.make_wired_rows(records, n_heldout_wired, seed * 1000 + 12, cat, heldout=True, guard=guard,
+                                        skip=skip, ix=ix)
+        write_jsonl(out / "wired_heldout_jobs.jsonl", rows)
+        report["wired_heldout_jobs.jsonl"] = st
+        log(f"wired_heldout_jobs.jsonl: wrote {len(rows):,} held-out rows")
+    if n_heldout_processes:
+        got, st = W.make_wired_processes(records, n_heldout_processes, seed * 1000 + 13, cat, heldout=True,
+                                         guard=guard, skip=skip, ix=ix)
+        write_jsonl(out / "wired_heldout_eval.jsonl", [W.as_eval_row(r) for r, _ in got])
+        report["wired_heldout_eval.jsonl"] = dict(st, rows=len(got), depths=dict(Counter(len(r["jobs"]) for r, _ in got)))
+        log(f"wired_heldout_eval.jsonl: wrote {len(got):,} eval processes")
+    if n_grammar_split:
+        import request_grammar as G2
+        rows, st = G2.make_grammar_split_rows(n_grammar_split, seed * 1000 + 14, guard=guard)
+        write_jsonl(out / "grammar_split_records.jsonl", rows)
+        report["grammar_split_records.jsonl"] = st
+        log(f"grammar_split_records.jsonl: wrote {len(rows):,} rows  "
+            + json.dumps({k: v for k, v in st.items() if k != "skipped"}))
     return report
 
 
@@ -566,6 +660,12 @@ def main(argv=None):
     ap.add_argument("--skip-requests", nargs="*", default=[str(HERE.parent / "eval" / "compose_requests.jsonl")],
                     help="files of eval or probe processes never made again (skip_key)")
     ap.add_argument("--no-leak-guard", action="store_true", help="skip the eval-prompt leak check (tests only)")
+    ap.add_argument("--n-wired", type=int, default=0, help="round 3 G1: wired job rows (wire_flows.py); 0: none")
+    ap.add_argument("--n-grammar-split", type=int, default=0,
+                    help="round 3 G2: split rows of the new request grammar (request_grammar.py); 0: none")
+    ap.add_argument("--n-heldout-wired", type=int, default=0, help="eval: held-out wired job rows (test pairs)")
+    ap.add_argument("--n-heldout-processes", type=int, default=0,
+                    help="eval: held-out wired processes at depth 2/3/4 (eval rows)")
     a = ap.parse_args(argv)
     C.R.configure(a.catalog, a.schema)
     cat = C.load_cat(a.catalog)
@@ -573,7 +673,8 @@ def main(argv=None):
     val = read_jsonl(a.val_records) if a.val_records else None
     build(records, cat, a.out_dir, a.n_jobs, a.n_split, a.seed, val_records=val, n_val_jobs=a.n_val_jobs,
           n_val_split=a.n_val_split, skip=eval_skip_keys(a.skip_requests),
-          guard=NoGuard() if a.no_leak_guard else leak_guard())
+          guard=NoGuard() if a.no_leak_guard else leak_guard(), n_wired=a.n_wired, n_grammar_split=a.n_grammar_split,
+          n_heldout_wired=a.n_heldout_wired, n_heldout_processes=a.n_heldout_processes)
     return 0
 
 
