@@ -137,10 +137,33 @@ def steady():
     return os.environ.get("OOA_STEADY", "0") == "1"
 
 
-def step_on(policy):
-    """Whether long requests go to the step path first: OOA_STEP=1 / 0 when set, else Policy.step_run (off)."""
+def step_on(policy, router=None):
+    """Whether long requests go to the step path first: OOA_STEP=1 / 0 when set, else Policy.step_run or the
+    installed model's settings.step (render_report.json beside the example index, Router.step_setting: written by
+    round3_suite.py install --step-on when the step gate passed); off when neither says so."""
     env = os.environ.get("OOA_STEP", "")
-    return env == "1" if env in ("0", "1") else bool(getattr(policy, "step_run", False))
+    if env in ("0", "1"):
+        return env == "1"
+    return bool(getattr(policy, "step_run", False)) or bool(getattr(router, "step_setting", False))
+
+
+def step_only():
+    """OOA_STEP_ONLY=1 (scoring only, never the app): a request the step path does not answer is a failure, not
+    handed to the split path or the whole answer, so a score of the step path counts the step path alone."""
+    return os.environ.get("OOA_STEP_ONLY", "0") == "1"
+
+
+def step_log(request, entry):
+    """OOA_STEP_LOG=FILE (scoring only): one JSON line per request the step path saw ({"request", "ok", "ended",
+    "blocks", "why"}), so a score can count early stops (round3_suite.py's step set)."""
+    f = os.environ.get("OOA_STEP_LOG", "")
+    if not f:
+        return
+    try:
+        with open(f, "a", encoding="utf-8") as fo:
+            fo.write(json.dumps(dict(entry, request=request), ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def wants_steps(request):
@@ -446,6 +469,7 @@ class Router:
         self.trained_rewrite = self._trained_rewrite(examples) if self.examples is not None else False
         self.trained_think = self._trained_think(examples) if self.examples is not None else False
         self.trained_split = self._trained_split(examples) if self.examples is not None else False
+        self.step_setting = self._step_setting(examples) if self.examples is not None else False
         self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
         self._trace = None           # per moded request: the graph trace the team graph adds its hops to
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
@@ -574,6 +598,18 @@ class Router:
         st, tot = r.get("settings") if isinstance(r, dict) else None, r.get("totals") if isinstance(r, dict) else None
         n = tot.get("split", 0) if isinstance(tot, dict) else 0
         return bool(isinstance(st, dict) and st.get("split") is True) or (isinstance(n, int) and n > 0)
+
+    @staticmethod
+    def _step_setting(examples):
+        """True only when the installed pack's render_report.json (beside the example index) says settings.step is
+        true (round3_suite.py install --step-on); anything else, a missing or unreadable file included, is off."""
+        f = Path(examples).resolve().parent / "render_report.json"
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        st = r.get("settings") if isinstance(r, dict) else None
+        return bool(isinstance(st, dict) and st.get("step") is True)
 
     def supports_split(self):
         """Whether the local model can split a request into jobs (the split task, Router.model_split): its backend
@@ -1400,13 +1436,28 @@ class Router:
         chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
                                    has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
         calls, notes, end = [], [], None
-        if not self._in_split and step_on(self.policy) and wants_steps(request) \
-                and not F.ask_first(request, has_variables=bool(existing)):
-            end = self.split_budget(chosen, deadline, t0)
-            until = t0 + SPLIT_SHARE * (end - t0) if end is not None else None
-            res = self._step_run(request, assistant, existing, mode, until=until, log=notes, moded=(chosen, why))
+        if not self._in_split and step_on(self.policy, self):
+            taken = wants_steps(request) and not F.ask_first(request, has_variables=bool(existing))
+            res = None
+            if taken:
+                end = self.split_budget(chosen, deadline, t0)
+                until = t0 + SPLIT_SHARE * (end - t0) if end is not None else None
+                res = self._step_run(request, assistant, existing, mode, until=until, log=notes, moded=(chosen, why))
+                last = notes[-1] if notes and isinstance(notes[-1], dict) else {}
+                step_log(request, {"ok": True, **res["step"]} if res is not None else
+                         {"ok": False, "ended": last.get("ended") or "failed", "blocks": last.get("blocks", 0),
+                          "why": last.get("why")})
+            elif step_only():
+                step_log(request, {"ok": False, "ended": "not taken", "blocks": 0,
+                                   "why": "the step path does not take this request"})
             if res is not None:
                 return res
+            if step_only():           # scoring the step path alone: no split path, no whole answer after it
+                why_not = (notes[-1].get("why") if notes and isinstance(notes[-1], dict) else None) or \
+                    "the step path does not take this request"
+                return {"flow": None, "source": "local", "verified": False, "attempts": list(notes),
+                        "errors": [f"step path: {why_not}"], "mode": chosen, "split_tries": list(notes),
+                        "step": {"blocks": 0, "ended": "failed", "why": why_not}}
         if not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
             end = self.split_budget(chosen, deadline, t0)
             res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes, (chosen, why))
@@ -1549,10 +1600,10 @@ class Router:
         have, done, flows, plan, tried, seen = list(given), [], [], [], [], set()
         ended, names = "max steps", [v.get("name") for v in given]
 
-        def fail(why):
+        def fail(why, how="failed"):
             if log is not None:
                 log.extend(tried)
-                log.append({"source": "step", "ok": False, "blocks": len(flows), "why": why})
+                log.append({"source": "step", "ok": False, "blocks": len(flows), "why": why, "ended": how})
             return None
         for n in range(1, RS.STEP_MAX + 1):
             if until is not None and until - time.time() < MIN_JOB_SECONDS:
@@ -1567,7 +1618,7 @@ class Router:
                 flow, info = (self.verify(ans["flow_text"], have, ans["plan"], request) if ans["kind"] == "flow"
                               else (None, [] if stop else ["the answer is not a flow"]))
                 tried.append(gen_stats({"source": "step", "step": n, "attempt": attempt, "ok": bool(stop or flow),
-                                        "stop": stop, "problems": list(info or [])[:3] if flow is None else [],
+                                        "said_done": stop, "problems": list(info or [])[:3] if flow is None else [],
                                         "seconds": round(time.time() - t, 2)}, out))
                 if stop or flow is not None:
                     break
@@ -1587,7 +1638,7 @@ class Router:
             known = {v.get("name") for v in have}
             have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name") not in known]
         if not flows:
-            return fail("stopped before any block")
+            return fail("stopped before any block", "stop")
         flow, info = self.verify(F.compact(F.merge_flows(flows, request)), existing, None, request)
         if flow is None:
             return fail((info or ["the joined flow failed the checker"])[0][:200])

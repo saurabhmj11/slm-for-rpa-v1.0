@@ -652,8 +652,10 @@ def prepare(gold):
 
 # ---------------------------------------------------------------------------------------------- answers
 def is_stop(text):
-    t = " ".join(str(text or "").split("<|assistant_end|>")[0].split()).lower().rstrip(".!")
-    return t == STOP_TEXT.lower().rstrip(".") or t.startswith(STOP_TEXT.lower().rstrip("."))
+    """Whether the WHOLE answer is the stop answer (case, spacing and closing marks aside), exactly as the server's
+    request_split.is_stop reads it: "All parts done. Plan: ..." is not a stop there, so it is none here either."""
+    t = " ".join(str(text or "").split("<|assistant_end|>")[0].split()).lower().rstrip(".! ")
+    return t == STOP_TEXT.lower().rstrip(".")
 
 
 def read_answer(text, request=None, known=()):
