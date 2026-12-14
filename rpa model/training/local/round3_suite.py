@@ -16,9 +16,10 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         only when every set finished; exit 4 when a set is unfinished (run again to continue).
     python training/local/round3_suite.py numbers --scores FILE [FILE ...] --out FILE
         Gate numbers from eval_pc per-request scores (eval_round3's new_model.json / installed_model.json).
-    python training/local/round3_suite.py answers --samples FILE --out FILE [--catalog CAT]
+    python training/local/round3_suite.py answers --samples FILE --out FILE [--catalog CAT | --pack PACK]
         make_rft_data's samples.jsonl as reward_audit.py --answers rows (part b), whole-right judged without
-        reward_v4: the checker passes the flow and its real actions are the gold's, in order.
+        reward_v4: the checker passes the flow and its real actions are the gold's, in order. Judged with the
+        catalog of the pack that wrote the samples (run records it beside them) unless one is given.
     python training/local/round3_suite.py best --gate STAGE=GATE.json=PACK [...] [--out FILE]
         The checkpoint to install: the passing stage (3b go, 3c keep, 3d keep) with the highest held-out mean
         reward_v4 R (wired job rows), the short set at most SHORT_FLOOR below the best short score among them;
@@ -117,23 +118,48 @@ def pack_info(pack):
     return read_json(Path(pack) / "pack.json", {}) or {}
 
 
+def _same_path(a, b):
+    return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
+def real_step(model, step, meta=None):
+    """The step a model folder's model really is (the step it is installed as): train_pc's run state beside it
+    (model = the run's result; install_step = the start model's step + the steps of the kept chunks: its own file is
+    named by the chunk's step, e.g. 500 for a 3jobs model installed as 20000), else the meta's install_step (dpo_pc,
+    packs), else the file's step (installed models and their backups are named by their real step)."""
+    st = read_json(Path(model).parent / "state.json", {}) or {}
+    if isinstance(st, dict) and st.get("result") and _same_path(st["result"], model) and \
+            isinstance(st.get("install_step"), int) and st["install_step"] > 0:
+        return st["install_step"]
+    m = meta if isinstance(meta, dict) else {}
+    if isinstance(m.get("install_step"), int) and not isinstance(m.get("install_step"), bool) and m["install_step"] > 0:
+        return m["install_step"]
+    return step
+
+
 def make_pack(rpa, model, out, data=None, sft_from=None, tokenizer=None):
-    """Copy a model folder into a pack (see the module doc). The same model again: nothing to do. -> pack.json dict."""
+    """Copy a model folder into a pack (see the module doc). The same model again: nothing to do. -> pack.json dict.
+    The pack's model is named by its real step (real_step; meta step and install_step too), so a run started from
+    the pack (train_pc --start, dpo_pc --model) counts on from the step the model really is, and install keeps it."""
     rpa, model, out = Path(rpa), Path(model), Path(out)
     step = newest(model)
     if step is None:
         raise SystemExit(f"no model_<N>.pt + meta_<N>.json in {model}")
     src = model / f"model_{step:06d}.pt"
+    meta = read_json(model / f"meta_{step:06d}.json", {}) or {}
+    real = real_step(model, step, meta)
     info = pack_info(out)
     if info.get("model_id") == file_id(src) and info.get("model") == str(model) and \
-            (pack_paths(out)[1] / src.name).exists():
+            info.get("install_step") == real and (pack_paths(out)[1] / f"model_{real:06d}.pt").exists():
         return info
     shutil.rmtree(out, ignore_errors=True)
     root, d8, cat, ex = pack_paths(out)
     d8.mkdir(parents=True)
-    for f in (src.name, f"meta_{step:06d}.json", "action_tokens.json"):
-        if (model / f).exists():
-            shutil.copy2(model / f, d8 / f)
+    shutil.copy2(src, d8 / f"model_{real:06d}.pt")
+    if (model / "action_tokens.json").exists():
+        shutil.copy2(model / "action_tokens.json", d8 / "action_tokens.json")
+    meta = dict(meta, step=real, install_step=real)
+    write_json(d8 / f"meta_{real:06d}.json", meta)
     tok = Path(tokenizer) if tokenizer else next((p for p in (model.parent.parent / "tokenizer",
                                                               rpa / "nanochat_base" / "tokenizer")
                                                   if (p / "tokenizer.pkl").exists()), None)
@@ -146,13 +172,13 @@ def make_pack(rpa, model, out, data=None, sft_from=None, tokenizer=None):
     for f in ("catalog.jsonl", "examples.jsonl", "render_report.json"):
         if (sft / f).exists():
             shutil.copy2(sft / f, cat.parent / f)
-    meta = read_json(d8 / f"meta_{step:06d}.json", {}) or {}
     loc = meta.get("ooa_local") if isinstance(meta.get("ooa_local"), dict) else {}
     if loc.get("split_task") is True:          # as eval_pc.write_report: the pack says split, as it will installed
         rep = read_json(cat.parent / "render_report.json", {}) or {}
         rep.setdefault("settings", {})["split"] = True
         write_json(cat.parent / "render_report.json", rep)
-    info = {"model": str(model), "model_id": file_id(src), "step": step, "sft": str(sft), "tokenizer": str(tok),
+    info = {"model": str(model), "model_id": file_id(src), "step": real, "file_step": step, "install_step": real,
+            "sft": str(sft), "tokenizer": str(tok),
             "split_task": loc.get("split_task") is True, "step_task": loc.get("step_task") is True,
             "recipe": loc.get("recipe"), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     write_json(out / "pack.json", info)
@@ -177,8 +203,14 @@ def use_pack(rpa, pack):
     return E
 
 
+SAMPLES_PACK = "samples_pack.json"   # beside make_rft_data's samples.jsonl: the pack that wrote them (answers)
+
+
 def run_main(rpa, pack, script, args):
     use_pack(rpa, pack)
+    if Path(script).name == "make_rft_data.py":     # its work folder is fixed: train_data/rft
+        write_json(Path(rpa) / "train_data" / "rft" / SAMPLES_PACK,
+                   {"pack": str(pack), "catalog": str(pack_paths(pack)[2]), "time": time.strftime("%Y-%m-%d %H:%M:%S")})
     sys.argv = [str(script)] + list(args)
     try:
         runpy.run_path(str(script), run_name="__main__")
@@ -191,8 +223,9 @@ def run_main(rpa, pack, script, args):
 def numbers_of(res, ids=None):
     """round3_gate numbers from eval_pc per-request scores {id: {"set", "right", "verified", "actions", "stops",
     "recall", ...}}: s289 (right in all), composed_split / composed_n (the composed set, answered job by job when the
-    run had OOA_SPLIT=1), loops (answers stopped as a loop), actions_per_needed (actions written / needed on the
-    verified composed answers), short_solved (right outside the composed set)."""
+    run had OOA_SPLIT=1), loops (answers stopped as a loop), actions_per_needed (real actions written / real actions
+    needed on the verified composed answers: core/ ids such as core/log, core/loop, core/if, core/set count on
+    neither side), short_solved (right outside the composed set)."""
     ids = list(res) if ids is None else [i for i in ids if i in res]
     rows = [res[i] for i in ids]
     comp = [r for r in rows if r.get("set") == COMPOSED]
@@ -203,18 +236,24 @@ def numbers_of(res, ids=None):
            "loops": sum(1 for r in rows if any(str(s).startswith("loop") for s in r.get("stops") or [])),
            "cut": sum(1 for r in rows if any(s == "max_tokens" for s in r.get("stops") or []))}
     got = need = 0
-    for r in comp:                  # needed: the row's must count (with_needed)
+    for r in comp:                  # needed: the row's real must count (with_needed)
         if r.get("verified") and r.get("needed"):
-            got += len(r.get("actions") or [])
+            got += len(real_actions(r.get("actions")))
             need += int(r["needed"])
     if need:
         out["actions_per_needed"] = round(got / need, 3)
     return out
 
 
+def real_actions(acts):
+    """The real actions of a list of action ids: core/ ids (log, loop, if, set, ...) are glue, not work asked for."""
+    return [x for x in acts or [] if not str(x).startswith("core/")]
+
+
 def with_needed(res, rows):
-    """Add "needed" (the row's must count) to scores that lack it (eval_pc keeps the actions, not the must list)."""
-    must = {rid: len(row.get("must") or []) for rid, _label, row in rows}
+    """Add "needed" (the row's real must count: core/ ids aside, as numbers_of counts the answer) to scores that
+    lack it (eval_pc keeps the actions, not the must list)."""
+    must = {rid: len(real_actions(row.get("must"))) for rid, _label, row in rows}
     for rid, r in res.items():
         if rid in must and "needed" not in r:
             r["needed"] = must[rid]
@@ -343,6 +382,26 @@ def split_numbers(rows):
             "split_noseq_count_ok_pct": round(100.0 * sum(bool(r.get("count_ok")) for r in rows) / n, 2)}
 
 
+def step_numbers(res, comp, log):
+    """The step set's numbers: composed_step (right, answered by the step path), step_loops, step_early_stop_rate
+    (share of the composed requests where the model wrote the stop answer while work was left: the step path
+    ended on the stop, or stopped before any block, and the request is not right) and step_fallbacks (requests the
+    step path did not answer). log: the server's OOA_STEP_LOG lines (the last line of a request counts)."""
+    last = {}
+    for e in log:
+        if isinstance(e, dict) and e.get("request") is not None:
+            last[e["request"]] = e
+    ids = [r[0] for r in comp if r[0] in res]
+    prompt = {r[0]: r[2].get("prompt") for r in comp}
+    right = {i: bool(res[i].get("right")) and bool((last.get(prompt[i]) or {}).get("ok")) for i in ids}
+    early = sum(1 for i in ids if (last.get(prompt[i]) or {}).get("ended") == "stop" and not right[i])
+    return {"composed_step": sum(right.values()),
+            "step_loops": sum(1 for i in ids if any(str(s).startswith("loop") for s in res[i].get("stops") or [])),
+            "step_early_stop_rate": round(early / len(comp), 4) if comp else None,
+            "step_early_stops": early,
+            "step_fallbacks": sum(1 for i in ids if not (last.get(prompt[i]) or {}).get("ok"))}
+
+
 def suite_rows(rpa, eval_dir):
     """The suite's row lists: (289 rows, composed rows, wired-composed rows)."""
     _paths(rpa)
@@ -383,11 +442,13 @@ def score_main(a):
         nums.update(numbers_of(with_needed(res, rows), [r[0] for r in rows]))
         unfinished += [] if ok else ["289"]
     if "step" in sets and info.get("step_task"):
-        print(f"\n== composed by the step path ({len(comp)} requests)", flush=True)
+        print(f"\n== composed by the step path alone ({len(comp)} requests)", flush=True)
+        # OOA_STEP_ONLY: a request the step path does not answer is wrong (no split path, no whole answer after it);
+        # OOA_STEP_LOG: how each one ended (the early stops)
         res, ok = score_set(E, rpa, "suite step", a.pack, comp, out / "step.json", a.minutes, a.retries, a.threads,
-                            dict(steady, OOA_SPLIT="1", OOA_STEP="1"))
-        nums["composed_step"] = sum(bool(res[i].get("right")) for i in res if i in {r[0] for r in comp})
-        nums["step_loops"] = sum(1 for i in res if any(str(s).startswith("loop") for s in res[i].get("stops") or []))
+                            dict(steady, OOA_SPLIT="0", OOA_STEP="1", OOA_STEP_ONLY="1",
+                                 OOA_STEP_LOG=str(out / "step_log.jsonl")))
+        nums.update(step_numbers(res, comp, read_jsonl(out / "step_log.jsonl")))
         unfinished += [] if ok else ["step"]
     elif "step" in sets:
         print("\n== step path: this model was not trained on state rows (not scored)")
@@ -476,11 +537,26 @@ def answers_of(samples, RL):
     return out
 
 
+def answers_catalog(rpa, samples, catalog=None, pack=None):
+    """The catalog the answers are judged with: --catalog, else --pack's, else the catalog of the pack that wrote the
+    samples (SAMPLES_PACK beside them, written by run), else train_data/sft_render's (the answers of a model are
+    read with the catalog it was trained and prompted with, never a newer render's)."""
+    if catalog:
+        return str(catalog)
+    if pack:
+        return str(pack_paths(pack)[2])
+    rec = read_json(Path(samples).parent / SAMPLES_PACK, {}) or {}
+    if isinstance(rec, dict) and rec.get("catalog") and Path(rec["catalog"]).exists():
+        return str(rec["catalog"])
+    return str(Path(rpa) / "train_data" / "sft_render" / "catalog.jsonl")
+
+
 def answers_main(a):
     rpa = Path(a.rpa).resolve()
     _paths(rpa)
     import rl_setup as RL
-    cat = a.catalog or str(rpa / "train_data" / "sft_render" / "catalog.jsonl")
+    cat = answers_catalog(rpa, a.samples, a.catalog, a.pack)
+    print(f"   catalog: {cat}")
     RL.configure(cat, str(rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))
     rows = answers_of(read_jsonl(a.samples), RL)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
@@ -551,10 +627,9 @@ def install_main(a):
         raise SystemExit(f"NOT INSTALLED: the model has broken weights (nan/inf): {bad}")
     info = pack_info(a.pack)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    meta = read_json(d8 / f"meta_{step:06d}.json", {}) or {}
-    loc = meta.get("ooa_local") if isinstance(meta.get("ooa_local"), dict) else {}
-    # installed as the step it really is (the start model's step + this run's), as train_pc's install_step
-    final = int(loc["from_step"]) + step if isinstance(loc.get("from_step"), int) else step
+    # installed as the step it really is: a pack's model is named by it (make_pack, real_step); never the start
+    # model's step + the file's (a chunk's own step, or a DPO run's: that went backwards or counted twice)
+    final = real_step(d8, step, read_json(d8 / f"meta_{step:06d}.json", {}) or {})
     m = E.install(rpa, d8, step, cat.parent, {"mode": "round3", "recipe": info.get("recipe"), "install_step": final,
                                               "tokenizer": str(root / "tokenizer")}, stamp)
     rep_f = rpa / "sft" / "render_report.json"
@@ -601,6 +676,8 @@ def build_parser():
     p.add_argument("--samples", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--catalog", default=None)
+    p.add_argument("--pack", default=None, help="the pack that wrote the samples (its catalog; default: the one "
+                                                "run recorded beside the samples)")
     p = sub.add_parser("best")
     p.add_argument("--gate", nargs="+", required=True, help="STAGE=GATE_JSON=PACK (in stage order)")
     p.add_argument("--out", default="")

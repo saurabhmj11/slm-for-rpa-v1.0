@@ -25,6 +25,7 @@ locally (test_sft_setup.py) and copied into the notebook like the other training
    imported only there: Colab cells 7-8 and the PC scripts check a model before they train, test or install it).
 """
 import json
+import math
 import os
 
 # wanted views per row (before scaling to the budget). Long / business rows are long and few: at most LONG_CAP.
@@ -818,6 +819,66 @@ SPLIT_RECIPES = ("3jobs",) + REFINE4_RECIPES
 STEP_RECIPES = REFINE4_RECIPES
 
 
+# 4rft (round 3 stage 3c retrain, notes/ROUND_4_PLAN.md C step 4): kept answers 40% (make_rft_data.py strict keep ->
+# rft_train.jsonl), own-fix rows 20% (make_own_fix.py on the 3c failures -> own_fix_train.jsonl), 4jobs replay 40%
+# (the 4jobs row shares, own_fix left out, with their oracle mix and their own 3% replay of the other files inside it),
+# ROW shares turned into token shares as 4jobs does; synth_train and every REFINE4_DROP file stay out (not even in the
+# replay). One epoch: the step count is what reads each kept row once (epoch_steps); train_pc marks the model with the
+# split and step tasks (it is trained on the 4jobs job, split and state rows again).
+REFINE4RFT_KEPT = {"rft_train.jsonl": 0.40}
+REFINE4RFT_FIX = {"own_fix_train.jsonl": 0.20}
+REFINE4RFT_REPLAY4 = 0.40                       # the 4jobs mix as replay (its 3% other-file replay included)
+REFINE4RFT_RECIPES = ("4rft",)
+REFINE4RFT_EPOCHS = 1
+EPOCH_MIN_STEPS = 150                           # a run shorter than this is noise (3 chunks of 50 steps)
+EPOCH_MAX_STEPS = 4300                          # never longer than the 4jobs run itself
+RECIPE_NEEDS["4rft"] = ("rft_train.jsonl", "own_fix_train.jsonl") + RECIPE_NEEDS["4jobs"]
+SPLIT_RECIPES = SPLIT_RECIPES + REFINE4RFT_RECIPES  # 4rft replays the 4jobs split / job / state rows:
+STEP_RECIPES = STEP_RECIPES + REFINE4RFT_RECIPES    # its model keeps both marks (train_pc.mark_split_task)
+
+
+def refine4rft_shares(g1=None, g2=None):
+    """The 4rft row shares of the named files (they sum to 1 - refine4rft_replay()): kept 40%, own fix 20%, the 4jobs
+    files' shares (own_fix_train left out) scaled to the rest of the 40% replay."""
+    four = {n: s for n, s in refine4_shares(g1, g2).items() if n not in REFINE4RFT_FIX and n not in REFINE4RFT_KEPT}
+    room = REFINE4RFT_REPLAY4 * (1.0 - REFINE4_REPLAY)
+    have = sum(four.values()) or 1.0
+    out = {n: round(s * room / have, 6) for n, s in four.items()}
+    out.update(REFINE4RFT_KEPT)
+    out.update(REFINE4RFT_FIX)
+    return out
+
+
+def refine4rft_replay():
+    """The 4rft token share of every other file: the 4jobs replay's own 3%, inside its 40%."""
+    return round(REFINE4RFT_REPLAY4 * REFINE4_REPLAY, 6)
+
+
+def plan_refine4rft(stats, budget_tokens, mix=None):
+    """(views, stats used) for a 4rft run: as plan_refine4 with the 4rft shares (REFINE4_DROP files left out)."""
+    mix = mix or {}
+    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    rep = refine4rft_replay()
+    shares = row_token_shares(stats, refine4rft_shares(mix.get("G1"), mix.get("G2")), 1.0 - rep)
+    return plan_topup(stats, budget_tokens, shares, rep, max_views=REFINE2B_MAX_VIEWS), stats
+
+
+def epoch_steps(stats, tokens_per_step, mix=None, epochs=REFINE4RFT_EPOCHS, packing=PACKING,
+                lo=EPOCH_MIN_STEPS, hi=EPOCH_MAX_STEPS):
+    """Steps of a 4rft run: the kept rows (rft_train.jsonl) read `epochs` times at their token share of the mix
+    (chat_sft reads steps x tokens_per_step x packing tokens), between lo and hi. None without kept rows."""
+    mix = mix or {}
+    st = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    kept = next(iter(REFINE4RFT_KEPT))
+    if kept not in st:
+        return None
+    share = row_token_shares(st, refine4rft_shares(mix.get("G1"), mix.get("G2")), 1.0 - refine4rft_replay()).get(kept)
+    if not share:
+        return None
+    tokens = epochs * st[kept][0] * st[kept][1] / share
+    return int(max(lo, min(hi, math.ceil(tokens / (tokens_per_step * packing)))))
+
+
 def refine4_shares(g1=None, g2=None):
     """The 4jobs row shares (shares + REFINE4_REPLAY = 1). g1 / g2: the oracle-split advice (24% / 18%); the base and
     the other parts then give up the difference in proportion, so the sum stays 1."""
@@ -1026,6 +1087,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views = plan_topup(stats, b, REFINE3_SHARES, REFINE3_REPLAY, max_views=REFINE2B_MAX_VIEWS)
     elif mode == "refine" and recipe in REFINE4_RECIPES:
         views, stats = plan_refine4(stats, b, read_mix4(sft_dir))
+    elif mode == "refine" and recipe in REFINE4RFT_RECIPES:
+        views, stats = plan_refine4rft(stats, b, read_mix4(sft_dir))
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

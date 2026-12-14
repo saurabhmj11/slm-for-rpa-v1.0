@@ -344,16 +344,42 @@ def evaluate(model, tok, device, pairs, ref, window):
                                                 / len(rows), 4)}
 
 
+def start_real_step(start_meta, start_step):
+    """The step the start model really is: its meta's install_step (round3_suite packs), else its file's step (a
+    pack or an installed model is named by its real step)."""
+    m = start_meta if isinstance(start_meta, dict) else {}
+    v = m.get("install_step")
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else int(start_step)
+
+
+def out_step(start_meta, start_step, n_steps):
+    """The DPO model's step: the start model's real step + this run's optimizer steps (never this run's steps
+    alone, which would install the model as an older step than the one it started from)."""
+    return start_real_step(start_meta, start_step) + int(n_steps)
+
+
+def out_meta(start_meta, start_step, n_steps, extra):
+    """The DPO model's meta: the start meta with the step, install_step (round3_suite installs it as that) and
+    ooa_local.from_step set to the start model's real step, plus extra."""
+    meta = dict(start_meta or {})
+    step = out_step(start_meta, start_step, n_steps)
+    loc = dict(meta.get("ooa_local")) if isinstance(meta.get("ooa_local"), dict) else {}
+    loc.update(from_step=start_real_step(start_meta, start_step), dpo_steps=int(n_steps))
+    meta.update(step=step, install_step=step, ooa_local=loc, **extra)
+    return meta
+
+
 def save_model(out_d8, step, model, start_d8, start_step, start_meta, extra):
-    """model_<N>.pt + meta_<N>.json (the start meta with the step and extra) + the start folder's registry file."""
+    """model_<N>.pt + meta_<N>.json (out_meta: N = the start model's real step + step, this run's optimizer steps)
+    + the start folder's registry file."""
     import torch
     out_d8 = Path(out_d8)
     out_d8.mkdir(parents=True, exist_ok=True)
     for old in list(out_d8.glob("model_*.pt")) + list(out_d8.glob("meta_*.json")):
         old.unlink()
+    meta = out_meta(start_meta, start_step, step, extra)      # step: this run's optimizer steps
+    step = meta["step"]
     torch.save(model.state_dict(), out_d8 / f"model_{step:06d}.pt")
-    meta = dict(start_meta or {})
-    meta.update(step=step, **extra)
     (out_d8 / f"meta_{step:06d}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     for f in Path(start_d8).glob("*.json"):
         if not f.name.startswith("meta_"):             # the v7 registry (action_tokens.json) and the like

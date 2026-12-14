@@ -26,8 +26,15 @@ rows from the model's own failures): {"user", "request", "answers", "gold" (rewa
                  kinds), labelled by reward_v4 the same way
   row: {"prompt", "chosen", "rejected", "chosen_R", "rejected_R", "label", "problems", "kind", "chosen_from", "i",
   "source"}.
-Retrain (recipe of the kit, 1 epoch): kept rows 40% (rft_train.jsonl), own fix rows 20% (make_own_fix on
-failures.jsonl), 4jobs replay 40% (RETRAIN_SHARES; written into report.json).
+Retrain (train_pc --recipe 4rft, 1 epoch): kept rows 40% (rft_train.jsonl), own fix rows 20% (own_fix_train.jsonl:
+make_own_fix on failures.jsonl through make_round3_data --stage 4jobs --samples), 4jobs replay 40%
+(sft_setup.refine4rft_shares; written into report.json as retrain_shares).
+
+--state-processes FILE (plan G3, DAgger style): the model also writes ONE whole answer to the request of each of
+--state-n processes of make_state_rows' state_processes.jsonl (the long request answered whole, as the app answers a
+request it does not split), within the same --minutes. They go to train_data/rft/state_samples.jsonl (each process
+row + "answer", "ended"), make_state_rows.py --from-samples' format: make_round3_data --state-samples cuts about 30%
+of the state rows' prefixes from them. Resumable and stamped like samples.jsonl.
 
 Prompts: --prompts FILE: job / state records ({"request", "flow" (the target block) or "stop", "variables", "done"
 and "given" for a state row, "parts", "glue_edges"}; make_jobs_data / wire_flows / make_state_rows output). A state
@@ -62,12 +69,20 @@ ANCHOR_SHARE = 0.30                # short-anchor pairs (gold vs one code corrup
 ANCHOR_MAX_REAL = 6                # a short anchor's gold has at most this many real steps (and one part)
 ANCHOR_KINDS = ("dup_block", "drop_last", "drop_loop", "unwire", "drop_required", "wrong_input", "swap_action",
                 "drop_session")
-RETRAIN_SHARES = {"rft_train.jsonl (kept)": 0.40, "own fix rows (make_own_fix --samples failures.jsonl)": 0.20,
-                  "4jobs replay": 0.40}
+RETRAIN_RECIPE = "4rft"           # train_pc --recipe 4rft (sft_setup.refine4rft_shares): the shares below are its own
+RETRAIN_SHARES = None             # {"rft_train.jsonl": .40, "own_fix_train.jsonl": .20, "4jobs replay": .40}: retrain_shares()
 RETRAIN_EPOCHS = 1
+STATE_N = 3000                    # --state-processes: processes the model answers whole (one long answer each)
+STATE_BATCH = 8                   # processes answered together
 SAMPLES_FORMAT = "rft-2"           # samples rows keep the reward_v4 gold, ended and tokens per answer
 V4_FIELDS = ("total", "label", "V", "exact", "actions", "gold_actions", "loops", "gold_loops", "duplicates", "ended",
              "solved", "kind", "answer_kind")
+
+
+def retrain_shares():
+    """The 3c retrain's row shares as recipe 4rft trains them (sft_setup is the one place they are set)."""
+    import sft_setup as T
+    return {**T.REFINE4RFT_KEPT, **T.REFINE4RFT_FIX, "4jobs replay": T.REFINE4RFT_REPLAY4}
 
 
 def read_rows(path):
@@ -669,7 +684,7 @@ def main(argv=None):
         MB.write_jsonl(work / "dpo_pairs.jsonl", pairs)
         rep["dpo"] = dict(rp, file=str(work / "dpo_pairs.jsonl"))
     if a.rule == "strict":
-        rep.update(retrain_shares=RETRAIN_SHARES, retrain_epochs=RETRAIN_EPOCHS)
+        rep.update(retrain_recipe=RETRAIN_RECIPE, retrain_shares=retrain_shares(), retrain_epochs=RETRAIN_EPOCHS)
     rep["minutes"] = round((time.time() - t0) / 60, 1)
     (work / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     MB.log(f"done: {rep.get('prompts', 0)} prompts | right with 1 answer {rep.get('pass_at_1', 0):.1%}, with {a.k} "
