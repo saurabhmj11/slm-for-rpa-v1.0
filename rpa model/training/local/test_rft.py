@@ -108,3 +108,105 @@ def test_keep_best_prefers_no_duplicate_segments():
     assert scored[0][0]["duplicates"] >= 3 and scored[1][0]["duplicates"] == 0
     best, n = M.keep_best(scored, 2)
     assert best is not None and best[1] == "extra", scored
+
+
+def test_retrain_shares_in_the_report_are_recipe_4rfts():
+    rs = M.retrain_shares()
+    s4 = T.refine4rft_shares()
+    assert M.RETRAIN_RECIPE == "4rft" and "4rft" in P.RECIPES
+    assert rs["rft_train.jsonl"] == s4["rft_train.jsonl"] == 0.40
+    assert rs["own_fix_train.jsonl"] == s4["own_fix_train.jsonl"] == 0.20
+    assert abs(rs["4jobs replay"] - (1 - 0.40 - 0.20)) < 1e-9 and M.RETRAIN_EPOCHS == T.REFINE4RFT_EPOCHS == 1
+
+
+class _FakeModel:
+    """generate_batch answers each prompt with the text the test mapped to it."""
+    def __init__(self, answers):
+        self.answers, self.calls = answers, 0
+
+    def generate_batch(self, items):
+        self.calls += 1
+        self.last_batch_stats = [{"stop": "end", "tokens": 10} for _ in items]
+        return [self.answers.get(it["prompt"], "Plan:\n1. nothing") for it in items]
+
+
+def _schema():
+    import os
+    s = os.environ.get("OOA_SCHEMA")
+    return s if s and os.path.exists(s) else None
+
+
+def test_long_answers_for_the_state_rows_reach_make_state_rows(tmp_path=None):
+    """3c (plan G3): make_rft_data --state-processes writes one whole answer per state process
+    (state_samples.jsonl), resumable; make_state_rows --from-samples cuts state rows from them (prefix "sample")."""
+    import os
+    import random
+    import tempfile
+    import types
+    schema = _schema()
+    if schema is None:
+        if "pytest" in sys.modules:
+            import pytest
+            pytest.skip("set OOA_SCHEMA (the platform's flow.v1.json)")
+        print("  (skipped: set OOA_SCHEMA)")
+        return
+    tmp = Path(tmp_path or tempfile.mkdtemp())
+    sys.path.insert(0, str(HERE.parent.parent / "serving"))
+    import make_state_rows as S
+    import gen_dataflow as G
+    import ooa_format as F
+    cat_path = str(HERE.parent.parent / "data" / "catalog" / "catalog.jsonl")
+    S.C.R.configure(cat_path, schema)
+    checker = G.Checker(cat_path, schema)
+    recs = G.generate(G.load_families(), 700, random.Random(4), checker, G.LeakGuard(), G.StrictCheck(checker.cat))
+    cat = S.C.load_cat(cat_path)
+    d0 = tmp / "plain"
+    S.build(recs, cat, d0, 80, 3, log=lambda *_: None)
+    procs = S.M.read_jsonl(d0 / "state_processes.jsonl")
+    assert procs
+
+    def whole(p):
+        flow = dict(p["jobs"][0]["flow"], **S._gold_prefix(p, len(p["jobs"])))
+        return "Plan:\n" + "\n".join(F.plan_from_flow(flow, cat)) + "\nFlow:\n" + F.compact(flow)
+    fake = _FakeModel({p["request"]: whole(p) for p in procs})
+    work = tmp / "rft"
+    work.mkdir()
+    a = types.SimpleNamespace(state_processes=str(d0 / "state_processes.jsonl"), state_n=len(procs), temperature=0.8,
+                              seed=2026, state_minutes=5)
+    n = M.state_samples(a, work, tmp, lambda req: req, lambda: fake, "stamp-1", log=lambda *_: None)
+    rows = M.read_rows(work / "state_samples.jsonl")
+    assert n == len(procs) == len(rows) and all(r["answer"] and r["ended"] for r in rows)
+    assert M.state_samples(a, work, tmp, lambda req: req, lambda: fake, "stamp-1", log=lambda *_: None) == 0  # done
+    calls = fake.calls
+    assert M.state_samples(a, work, tmp, lambda req: req, lambda: fake, "stamp-2", log=lambda *_: None) == len(procs)
+    assert fake.calls > calls                                            # another model: answered again
+    got = S.read_samples(work / "state_samples.jsonl")
+    assert len(got) == len(procs) and all(isinstance(ans, str) for _p, ans in got)
+    d1 = tmp / "with_samples"
+    rows1, _procs, st = S.build(recs, cat, d1, 80, 3, samples_path=str(work / "state_samples.jsonl"),
+                                cat_path=cat_path, log=lambda *_: None)
+    assert st["sample"] > 0, st                                           # state prefixes from the model's answers
+    n_cont = 80 - round(80 * S.STOP_SHARE) - round(80 * S.DISTRACTOR_SHARE)
+    assert st["sample"] <= round(n_cont * S.SAMPLE_SHARE) + round(80 * S.STOP_SHARE), st
+
+
+if __name__ == "__main__":
+    import tempfile
+    fails = 0
+    for name, fn in sorted(globals().items()):
+        if not name.startswith("test_") or not callable(fn):
+            continue
+        try:
+            if "tmp_path" in fn.__code__.co_varnames[:fn.__code__.co_argcount]:
+                fn(Path(tempfile.mkdtemp()))
+            else:
+                fn()
+            print("ok  ", name)
+        except Exception as e:  # noqa: BLE001
+            if type(e).__name__ == "Skipped":
+                print("skip", name, e)
+                continue
+            fails += 1
+            print("FAIL", name, repr(e))
+    print("all passed" if not fails else f"{fails} FAILED")
+    sys.exit(1 if fails else 0)

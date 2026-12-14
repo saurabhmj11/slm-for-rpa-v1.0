@@ -10,7 +10,8 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         eval_pc.current_pack answers with the pack. Nothing is installed or changed in nanochat_base.
     python training/local/round3_suite.py score --pack PACK --out DIR [--eval-dir DIR] [--my-requests FILE]
         The eval suite (plan D) of one pack, steady, each set resumable: the 289 set (long requests job by job),
-        composed by the step path and with the gold split (oracle), the held-out wired job rows (greedy answer,
+        composed by the step path alone (OOA_STEP_ONLY: no fallback; early stops from OOA_STEP_LOG) and with the gold
+        split (oracle), the held-out wired job rows (greedy answer,
         reward_v4), the held-out wired-composed requests, the no-sequence-word split rows and, report only, the
         user's own typed requests (my_requests.jsonl, no gold). Writes DIR/numbers.json (round3_gate.py's keys)
         only when every set finished; exit 4 when a set is unfinished (run again to continue).

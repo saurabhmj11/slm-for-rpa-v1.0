@@ -101,7 +101,7 @@ FILE_MAX_VIEWS = {"rft_train.jsonl": 4.0,
 
 
 def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS,
-                 process_cap=PROCESS_CAP):
+                 process_cap=PROCESS_CAP, min_views=0.01):
     """Views per row for each file so the whole list fills budget_tokens (the tokens the SFT steps will read).
     stats: {name: (rows, mean tokens)}. Files get want[name] views (DEFAULT_WANT when not listed), times one common
     scale; long files never more than long_cap, the catalog never fewer than catalog_min, no file more than
@@ -164,7 +164,8 @@ def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min
             mid = (lo + hi) / 2
             lo, hi = (mid, hi) if tokens(grown(mid)) < budget_tokens else (lo, mid)
         views = grown(hi)
-    return {n: round(max(v, 0.01), 3) for n, v in views.items()}
+    # min_views: the smallest views a file gets (0.01; a short round passes less: 0.01 of a 50k-row file is 500 rows)
+    return {n: round(max(v, min_views), 3 if min_views >= 0.01 else 5) for n, v in views.items()}
 
 
 def mixture_table(stats, views, budget_tokens):
@@ -821,27 +822,30 @@ STEP_RECIPES = REFINE4_RECIPES
 
 # 4rft (round 3 stage 3c retrain, notes/ROUND_4_PLAN.md C step 4): kept answers 40% (make_rft_data.py strict keep ->
 # rft_train.jsonl), own-fix rows 20% (make_own_fix.py on the 3c failures -> own_fix_train.jsonl), 4jobs replay 40%
-# (the 4jobs row shares, own_fix left out, with their oracle mix and their own 3% replay of the other files inside it),
-# ROW shares turned into token shares as 4jobs does; synth_train and every REFINE4_DROP file stay out (not even in the
-# replay). One epoch: the step count is what reads each kept row once (epoch_steps); train_pc marks the model with the
-# split and step tasks (it is trained on the 4jobs job, split and state rows again).
+# (the 4jobs row shares of its named files, own_fix left out, with their oracle mix), ROW shares turned into token
+# shares as 4jobs does. Only those files are read: synth_train and every REFINE4_DROP file stay out, and so does every
+# other file (a one-epoch run is a few million tokens: plan_mixture's smallest view, 0.01, of the 1.5-lakh-row
+# data-flow file alone would be a fifth of it, so 4jobs' 3% other-file replay cannot be kept at its size here).
+# One epoch: the step count is what reads each kept row once (epoch_steps); train_pc marks the model with the split
+# and step tasks (it is trained on the 4jobs job, split and state rows again).
 REFINE4RFT_KEPT = {"rft_train.jsonl": 0.40}
 REFINE4RFT_FIX = {"own_fix_train.jsonl": 0.20}
-REFINE4RFT_REPLAY4 = 0.40                       # the 4jobs mix as replay (its 3% other-file replay included)
+REFINE4RFT_REPLAY4 = 0.40                       # the 4jobs mix's named files as replay
 REFINE4RFT_RECIPES = ("4rft",)
 REFINE4RFT_EPOCHS = 1
 EPOCH_MIN_STEPS = 150                           # a run shorter than this is noise (3 chunks of 50 steps)
 EPOCH_MAX_STEPS = 4300                          # never longer than the 4jobs run itself
+REFINE4RFT_MIN_VIEWS = 0.0005                   # a one-epoch run is short: a big base file's 1% would swamp its share
 RECIPE_NEEDS["4rft"] = ("rft_train.jsonl", "own_fix_train.jsonl") + RECIPE_NEEDS["4jobs"]
 SPLIT_RECIPES = SPLIT_RECIPES + REFINE4RFT_RECIPES  # 4rft replays the 4jobs split / job / state rows:
 STEP_RECIPES = STEP_RECIPES + REFINE4RFT_RECIPES    # its model keeps both marks (train_pc.mark_split_task)
 
 
 def refine4rft_shares(g1=None, g2=None):
-    """The 4rft row shares of the named files (they sum to 1 - refine4rft_replay()): kept 40%, own fix 20%, the 4jobs
-    files' shares (own_fix_train left out) scaled to the rest of the 40% replay."""
+    """The 4rft row shares (they sum to 1): kept 40%, own fix 20%, the 4jobs files' shares (own_fix_train left out)
+    scaled to the 40% replay."""
     four = {n: s for n, s in refine4_shares(g1, g2).items() if n not in REFINE4RFT_FIX and n not in REFINE4RFT_KEPT}
-    room = REFINE4RFT_REPLAY4 * (1.0 - REFINE4_REPLAY)
+    room = REFINE4RFT_REPLAY4
     have = sum(four.values()) or 1.0
     out = {n: round(s * room / have, 6) for n, s in four.items()}
     out.update(REFINE4RFT_KEPT)
@@ -850,17 +854,18 @@ def refine4rft_shares(g1=None, g2=None):
 
 
 def refine4rft_replay():
-    """The 4rft token share of every other file: the 4jobs replay's own 3%, inside its 40%."""
-    return round(REFINE4RFT_REPLAY4 * REFINE4_REPLAY, 6)
+    """The 4rft token share of the files no share names: none (see the recipe's note)."""
+    return 0.0
 
 
 def plan_refine4rft(stats, budget_tokens, mix=None):
-    """(views, stats used) for a 4rft run: as plan_refine4 with the 4rft shares (REFINE4_DROP files left out)."""
+    """(views, stats used) for a 4rft run: the 4rft shares as token shares over the files they name, nothing else
+    (REFINE4_DROP never)."""
     mix = mix or {}
-    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
-    rep = refine4rft_replay()
-    shares = row_token_shares(stats, refine4rft_shares(mix.get("G1"), mix.get("G2")), 1.0 - rep)
-    return plan_topup(stats, budget_tokens, shares, rep, max_views=REFINE2B_MAX_VIEWS), stats
+    named = refine4rft_shares(mix.get("G1"), mix.get("G2"))
+    stats = {n: s for n, s in stats.items() if n in named and n not in REFINE4_DROP}
+    shares = row_token_shares(stats, named, 1.0)
+    return plan_topup(stats, budget_tokens, shares, 0.0, max_views=REFINE2B_MAX_VIEWS, min_views=REFINE4RFT_MIN_VIEWS), stats
 
 
 def epoch_steps(stats, tokens_per_step, mix=None, epochs=REFINE4RFT_EPOCHS, packing=PACKING,
@@ -868,11 +873,12 @@ def epoch_steps(stats, tokens_per_step, mix=None, epochs=REFINE4RFT_EPOCHS, pack
     """Steps of a 4rft run: the kept rows (rft_train.jsonl) read `epochs` times at their token share of the mix
     (chat_sft reads steps x tokens_per_step x packing tokens), between lo and hi. None without kept rows."""
     mix = mix or {}
-    st = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    named = refine4rft_shares(mix.get("G1"), mix.get("G2"))
+    st = {n: s for n, s in stats.items() if n in named and n not in REFINE4_DROP}
     kept = next(iter(REFINE4RFT_KEPT))
     if kept not in st:
         return None
-    share = row_token_shares(st, refine4rft_shares(mix.get("G1"), mix.get("G2")), 1.0 - refine4rft_replay()).get(kept)
+    share = row_token_shares(st, named, 1.0).get(kept)
     if not share:
         return None
     tokens = epochs * st[kept][0] * st[kept][1] / share
@@ -1032,7 +1038,7 @@ def recipe_missing(stats, recipe):
     return [n for n in RECIPE_NEEDS.get(recipe, ()) if n not in stats]
 
 
-def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS):
+def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views=MAX_VIEWS, min_views=0.01):
     """Views per row for a top-up round: the files in shares get that share of budget_tokens, every other file shares
     replay in proportion to WANT x its tokens (the full mix's proportions). Then plan_mixture applies the usual caps
     (long files, max_views) and scales to the budget; no catalog floor (a top-up is too short for it)."""
@@ -1041,7 +1047,7 @@ def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views
     others = [n for n in stats if n not in focus]
     total = sum(focus.values()) + (replay if others else 0.0)
     if total <= 0:
-        return plan_mixture(stats, budget_tokens, catalog_min=0.0, max_views=max_views)
+        return plan_mixture(stats, budget_tokens, catalog_min=0.0, max_views=max_views, min_views=min_views)
     want = {}
     for n, s in focus.items():
         want[n] = s / total * budget_tokens / max(1.0, stats[n][0] * stats[n][1])
@@ -1053,8 +1059,8 @@ def plan_topup(stats, budget_tokens, shares=None, replay=TOPUP_REPLAY, max_views
             want[n] = share * budget_tokens / max(1.0, stats[n][0] * stats[n][1])
     if max_views < MAX_VIEWS:            # a hard cap: the long / process files too (their own caps are higher)
         return plan_mixture(stats, budget_tokens, want, long_cap=min(LONG_CAP, max_views), catalog_min=0.0,
-                            max_views=max_views, process_cap=max_views)
-    return plan_mixture(stats, budget_tokens, want, catalog_min=0.0, max_views=max_views)
+                            max_views=max_views, process_cap=max_views, min_views=min_views)
+    return plan_mixture(stats, budget_tokens, want, catalog_min=0.0, max_views=max_views, min_views=min_views)
 
 
 def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smoltalk_tokens=500, chars_per_token=None,

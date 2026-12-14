@@ -20,6 +20,8 @@ reads dpo_report.json "heldout" "pair_accuracy").
 Saves like rl_pc / train_pc: model_<N>.pt + meta_<N>.json (the start meta, the step, a "dpo" block) and the registry
 file in WORK/out/chatsft_checkpoints/d8, the tokenizer next to it (WORK/out/tokenizer), so eval_pc and the probes read
 it as a pack root. A stopped run continues from WORK/resume (every --every steps). Default WORK: local_run/dpo.
+A finished run writes WORK/finished.json (the start model, the pairs, the settings): run again with the same, it does
+nothing (exit 0); --restart trains again. No GPU: it runs on the CPU in float32 (--device cpu forces it).
 --check: read and split the pairs and print the plan; no torch needed."""
 import argparse
 import hashlib
@@ -453,6 +455,22 @@ def train(a, rpa, d8, step, tok_dir, device, train_pairs, held, batches, ref, wo
     return model, meta, heldout
 
 
+def finished_sig(model, batches, held, a):
+    """What a finished run belongs to: the start model, the pairs in their batches, the held-out pairs, the settings."""
+    return _sha(model, *[pair_key(p) for b in batches for p in b], "|", *sorted(pair_key(p) for p in held),
+                a.beta, a.nll, a.lr, a.batch, a.epochs)[:16]
+
+
+def finished_ok(done_f, sig, work):
+    """True when WORK/finished.json says this very run finished and its result (model + dpo_report.json) is there."""
+    try:
+        d = json.loads(Path(done_f).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    d8 = Path(work) / "out" / "chatsft_checkpoints" / "d8"
+    return d.get("sig") == sig and (Path(work) / "dpo_report.json").exists() and any(d8.glob("model_*.pt"))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(RPA_DEFAULT))
@@ -486,12 +504,18 @@ def main(argv=None):
     if a.check:
         return 0
 
-    import torch
     import action_tf_probe as AP
     (label, d8, step), *_ = AP.expand_model(str(rpa), a.model)
-    tok_dir = AP.find_tokenizer(str(rpa), d8, step, a.tokenizer)
-    device = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
     sig = model_sig(d8, step)
+    done_f, done_sig = work / "finished.json", finished_sig(sig, batches, held, a)
+    if not a.restart and finished_ok(done_f, done_sig, work):
+        print(f"DPO already finished for this start model and these pairs ({work / 'dpo_report.json'}): nothing to "
+              "do (--restart trains again)")
+        return 0
+    done_f.unlink(missing_ok=True)
+    tok_dir = AP.find_tokenizer(str(rpa), d8, step, a.tokenizer)
+    import torch
+    device = a.device or ("cuda" if torch.cuda.is_available() else "cpu")     # no GPU: the CPU (float32)
     print(f"  start model {label} ({d8}), {device}")
     t0 = time.time()
     used = train_pairs + held
@@ -513,6 +537,8 @@ def main(argv=None):
            "result": str(out_d8), "seconds": round(time.time() - t0, 1), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     (work / "dpo_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     shutil.rmtree(work / "resume", ignore_errors=True)
+    done_f.write_text(json.dumps({"sig": done_sig, "start": f"{d8}@{step}", "pairs": str(pairs_f),
+                                  "result": str(out_d8), "time": rep["time"]}), encoding="utf-8")
     print(f"held-out pair accuracy {heldout.get('pair_accuracy')} of {heldout.get('n')} (the 3d gate kills below 65%)")
     print(f"-> {out_d8}\n-> {work / 'dpo_report.json'}")
     return 0

@@ -582,7 +582,8 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
         (tmp / "state").mkdir(parents=True)
         MB.log("\n[4jobs 1/3] making the G1-G4 records and the held-out sets")
         logs = ("wired_data.log", "state_data.log", "split_pool.log")
-        MB.run_parallel([(c, work4 / lf) for c, lf in zip(records4_cmds(src, tmp, cat, schema, a.seed, n), logs)],
+        MB.run_parallel([(c, work4 / lf) for c, lf in zip(records4_cmds(src, tmp, cat, schema, a.seed, n,
+                                                                             a.samples, a.state_samples), logs)],
                         min(3, workers), "records 4jobs")
         fixes = fix4_cmds(tmp, [tmp / FILES4["wired"][0], golds], cat, schema, a.seed, n["fix"], a.samples)
         MB.run_parallel([(c, work4 / f"fix_data_{i}.log") for i, c in enumerate(fixes)], min(2, workers), "fix rows")
@@ -643,7 +644,7 @@ def main(argv=None):
     ap.add_argument("--state-samples", default=None, help="4jobs G3: the model's long answers for state_processes.jsonl "
                                                           "rows (make_state_rows.py --from-samples)")
     ap.add_argument("--plan-lite", action="store_true", help="4jobs: plan lines as ids only (all 4jobs rows, and all but "
-                                                             f"{T.PLAN_LITE_KEEP:.0%} of the base rows)")
+                                                             f"{T.PLAN_LITE_KEEP:.0%}".replace("%", "%%") + " of the base rows)")
     ap.add_argument("--oracle-summary", default=None, help="4jobs: score_split.py --oracle's summary.json (default "
                                                            f"{ORACLE_SUMMARY}); its advice moves G1 / G2")
     a = ap.parse_args(argv)

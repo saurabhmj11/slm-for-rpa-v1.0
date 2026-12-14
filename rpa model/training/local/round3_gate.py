@@ -48,7 +48,16 @@ Numbers files (merged in order, --set last): a flat JSON of the keys below (or u
 summary.json (configs whole / split / step / oracle -> composed_*, requests -> composed_n) or dpo_pc's report.
   s289, composed_split, composed_step, composed_oracle, composed_whole, composed_n, loops, actions_per_needed,
   short_solved, step_early_stop_rate, wired_job_exact_pct, heldout_pair_accuracy
-Writes --out (default local_run/round3_gate_<stage>.json): stage, lever, decision, why, new, ref, null_result."""
+--runs: the --new / --ref files are repeat runs of the same sets (eval_pc --repeat 2: installed_model.json and
+installed_model_#2.json); each number is their mean, the per-run numbers are kept in "runs" (start uses it).
+--split-test FILE (start): the split test's summary.json on the installed model, reported only.
+Writes --out (default local_run/round3_gate_<stage>.json): stage, lever, decision, why, new, ref, null_result.
+
+    python training/local/round3_gate.py before [--backup DIR] [--state local_run/refine3jobs/state.json] [--out FILE]
+
+Where the model installed before round 3 (2e2) is now (find_before): the kit's backup (d8_backup_before_round3) or
+nanochat_base/old_model_<time> (where 3a's install moved it), the one holding the 3jobs run's start step.
+Writes {"model", "sft", "step", "source", "why"}; exit 1 when it is nowhere."""
 import argparse
 import json
 import sys
@@ -294,6 +303,27 @@ def merge_scores(files=(), sets=()):
     return out, bad
 
 
+def mean_scores(files=(), sets=()):
+    """Numbers of repeat runs of the same sets (eval_pc --repeat: eval_round3's installed_model.json and
+    installed_model_#2.json): each file read alone, every key the mean over the files that have it, then K=V
+    overrides. -> (numbers, per-run numbers, files that could not be read)."""
+    runs, bad = [], []
+    for f in files or ():
+        d = read_json(f)
+        if d is None:
+            bad.append(str(f))
+            continue
+        runs.append(scores_of(d))
+    out = {}
+    for k in KEYS:
+        vals = [r[k] for r in runs if r.get(k) is not None]
+        if vals:
+            out[k] = round(sum(vals) / len(vals), 3)
+    extra, _ = merge_scores((), sets)
+    out.update(extra)
+    return out, runs, bad
+
+
 def per150(s, key):
     """A composed count scaled to 150 requests (as is when composed_n is unknown)."""
     v = s.get(key)
@@ -502,10 +532,19 @@ def stage_main(argv):
     ap.add_argument("--new-path", default="", help="start: the 3jobs model folder (echoed as start_path)")
     ap.add_argument("--ref-path", default="", help="start: the 2e2 model folder")
     ap.add_argument("--extra-epoch-done", action="store_true", help="3b: the extra epoch was trained already")
+    ap.add_argument("--runs", action="store_true", help="--new / --ref files are repeat runs of the same sets (eval_pc "
+                                                        "--repeat 2): each key is their mean (start)")
+    ap.add_argument("--split-test", default="", help="start: the split test's summary.json on the installed model "
+                                                     "(reported, not decided on: only one model has it)")
     ap.add_argument("--out", default="")
     a = ap.parse_args(argv)
-    new, bad_n = merge_scores(a.new, a.set)
-    ref, bad_r = merge_scores(a.ref, a.ref_set)
+    runs = {}
+    if a.runs:
+        new, runs["new"], bad_n = mean_scores(a.new, a.set)
+        ref, runs["ref"], bad_r = mean_scores(a.ref, a.ref_set)
+    else:
+        new, bad_n = merge_scores(a.new, a.set)
+        ref, bad_r = merge_scores(a.ref, a.ref_set)
     lite, bad_l = merge_scores(a.lite, a.lite_set)
     lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done)
     rep = {"stage": a.stage, "lever": lever,
@@ -515,6 +554,25 @@ def stage_main(argv):
     if a.lite or a.lite_set:
         rep["lite"] = lite
     rep.update(extra)
+    if runs:
+        rep["runs"] = runs
+        why = why + [f"{len(runs['new'])} run(s) of the judged model, {len(runs['ref'])} of the reference, averaged; "
+                     "per run: " + "; ".join(
+                         f"run {i + 1}: 289 {n.get('s289', '?')} vs {r.get('s289', '?')}, composed-split "
+                         f"{n.get('composed_split', '?')} vs {r.get('composed_split', '?')}"
+                         for i, (n, r) in enumerate(zip(runs["new"], runs["ref"])))]
+        rep["why"] = why
+    if a.split_test:
+        sp = read_json(a.split_test)
+        if isinstance(sp, dict):
+            got = scores_of(sp)
+            rep["split_test"] = dict(got, step=sp.get("step"))
+            why = why + [f"split test on the installed model (step {sp.get('step')}): whole "
+                         f"{got.get('composed_whole', '?')} vs split {got.get('composed_split', '?')} of "
+                         f"{got.get('composed_n', '?')} (reported only)"]
+            rep["why"] = why
+        else:
+            rep["unreadable"].append(str(a.split_test))
     if a.stage == "start":
         rep["start_path"] = (a.new_path if lever == "3jobs" else a.ref_path) or None
     out = Path(a.out) if a.out else Path(a.rpa) / "local_run" / f"round3_gate_{a.stage}.json"
@@ -530,10 +588,90 @@ def stage_main(argv):
     return 1 if lever == "incomplete" else 0
 
 
+# ---------------------------------------------------------------------------------------------- the model before round 3
+def _steps(d):
+    """Steps of model_<N>.pt files with their meta_<N>.json in folder d (sorted)."""
+    d = Path(d)
+    out = []
+    for f in d.glob("model_*.pt") if d.is_dir() else []:
+        n = f.stem[len("model_"):]
+        if n.isdigit() and (d / f"meta_{n}.json").exists():
+            out.append(int(n))
+    return sorted(out)
+
+
+def find_before(rpa, backup=None, state=None):
+    """Where the model installed before round 3 (2e2) is now: {"model", "sft", "step", "source", "why"} or None.
+    The start step of the 3jobs run (local_run/refine3jobs/state.json "start_step") names it. Looked for in order:
+      backup     the kit's copy made before 3a (d8_backup_before_round3, whole when backup_done.txt is in it; its
+                 catalog / examples in backup/sft)
+      old_model  nanochat_base/old_model_<time>, where eval_pc's install moved it when 3a installed the 3jobs model
+                 (eval_round3.txt: "the previous model ... are kept in ..."; catalog / examples beside it), newest first
+      installed  the installed model itself, while 3a installed nothing (its step is still the start step)
+    A backup whose step is not the start step (a backup made after the 3jobs install) is used only when nothing else
+    has that step."""
+    rpa = Path(rpa)
+    st = read_json(state) if state else None
+    st = st if isinstance(st, dict) else {}
+    want = st.get("start_step")
+    want = int(want) if isinstance(want, (int, float)) or (isinstance(want, str) and want.isdigit()) else None
+    why, cands = [], []
+    if backup:
+        b = Path(backup)
+        if (b / "backup_done.txt").exists() and _steps(b):
+            sft = b / "sft"
+            cands.append({"model": str(b), "sft": str(sft) if (sft / "catalog.jsonl").exists() else None,
+                          "step": _steps(b)[-1], "source": "backup"})
+        elif b.exists():
+            why.append(f"{b}: no whole backup (backup_done.txt or a model missing)")
+    olds = sorted((rpa / "nanochat_base").glob("old_model_*"), key=lambda p: p.name, reverse=True)
+    for d in olds:
+        if _steps(d):
+            cands.append({"model": str(d), "sft": str(d) if (d / "catalog.jsonl").exists() else None,
+                          "step": _steps(d)[-1], "source": "old_model"})
+    d8 = rpa / "nanochat_base" / "chatsft_checkpoints" / "d8"
+    if _steps(d8):
+        sft = rpa / "sft"
+        cands.append({"model": str(d8), "sft": str(sft) if (sft / "catalog.jsonl").exists() else None,
+                      "step": _steps(d8)[-1], "source": "installed"})
+    if want is not None:
+        for c in cands:
+            if c["step"] == want:
+                return dict(c, start_step=want, why=why + [f"the 3jobs run started from step {want}: {c['source']} "
+                                                            f"{c['model']} holds it"])
+        why.append(f"no model of step {want} (the 3jobs run's start) in " + ", ".join(c["model"] for c in cands))
+    for c in cands:
+        if c["source"] == "backup":
+            return dict(c, start_step=want, why=why + ["the kit's backup made before round 3 (its step could not be "
+                                                       "checked against the 3jobs run)"])
+    return None
+
+
+def before_main(argv):
+    ap = argparse.ArgumentParser(prog="round3_gate.py before", description="where the model before round 3 (2e2) is "
+                                 "now: the kit's backup or nanochat_base/old_model_<time> (find_before)")
+    ap.add_argument("--rpa", default=str(RPA_DEFAULT))
+    ap.add_argument("--backup", default="", help="the kit's backup folder (d8_backup_before_round3)")
+    ap.add_argument("--state", default="", help="the 3jobs run's state.json (local_run/refine3jobs/state.json)")
+    ap.add_argument("--out", default="")
+    a = ap.parse_args(argv)
+    got = find_before(a.rpa, a.backup or None, a.state or None)
+    rep = got or {"model": None, "why": ["the model before round 3 was not found"]}
+    if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(a.out).write_text(json.dumps(rep, indent=1), encoding="utf-8")
+    print(f"the model before round 3: {rep.get('model')} (step {rep.get('step')}, {rep.get('source')})")
+    for w in rep["why"]:
+        print("  -", w)
+    return 0 if got else 1
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == "stage":
         return stage_main(argv[1:])
+    if argv and argv[0] == "before":
+        return before_main(argv[1:])
     return routing_main(argv)
 
 

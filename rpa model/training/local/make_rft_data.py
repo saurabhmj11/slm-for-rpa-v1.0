@@ -70,7 +70,6 @@ ANCHOR_MAX_REAL = 6                # a short anchor's gold has at most this many
 ANCHOR_KINDS = ("dup_block", "drop_last", "drop_loop", "unwire", "drop_required", "wrong_input", "swap_action",
                 "drop_session")
 RETRAIN_RECIPE = "4rft"           # train_pc --recipe 4rft (sft_setup.refine4rft_shares): the shares below are its own
-RETRAIN_SHARES = None             # {"rft_train.jsonl": .40, "own_fix_train.jsonl": .20, "4jobs replay": .40}: retrain_shares()
 RETRAIN_EPOCHS = 1
 STATE_N = 3000                    # --state-processes: processes the model answers whole (one long answer each)
 STATE_BATCH = 8                   # processes answered together
@@ -552,6 +551,59 @@ def user_of(rec, prompt_fn):
     return prompt_fn(rec["request"])
 
 
+def state_samples(a, work, root, prompt_fn, model, stamp, log=MB.log):
+    """G3 (DAgger): one whole answer of the model to each of up to --state-n processes of state_processes.jsonl
+    (spread evenly over the file), appended to work/state_samples.jsonl as each batch finishes (a stopped run
+    continues; another model or another processes file starts over). -> rows written now."""
+    src = Path(a.state_processes)
+    if not src.exists():
+        log(f"   (no {src}: no long answers for the state rows)")
+        return 0
+    procs = [p for p in read_rows(src) if p.get("request") and isinstance(p.get("jobs"), list)]
+    if a.state_n and len(procs) > a.state_n:
+        procs = [procs[int(i * len(procs) / a.state_n)] for i in range(a.state_n)]
+    out_f = work / "state_samples.jsonl"
+    st_f = work / "state_samples_stamp.json"
+    st = json.dumps([stamp, file_id(src), a.state_n, a.temperature, a.seed])
+    if not st_f.exists() or st_f.read_text(encoding="utf-8") != st:
+        out_f.unlink(missing_ok=True)
+        st_f.write_text(st, encoding="utf-8")
+    done = {r.get("i") for r in read_rows(out_f)}
+    todo = [i for i in range(len(procs)) if i not in done]
+    if not todo:
+        return 0
+    local = model()
+    log(f"[2b/4] the model answers {len(todo)} long requests whole (state rows from its own answers; at most "
+        f"{a.state_minutes:g} min)")
+    end, n = time.time() + a.state_minutes * 60, 0
+    cut = out_f.exists() and not _ends_with_newline(out_f)
+    with open(out_f, "a", encoding="utf-8") as fo:
+        if cut:
+            fo.write("\n")
+        for b in range(0, len(todo), STATE_BATCH):
+            if time.time() > end:
+                log("   time limit reached: the long answers so far are used")
+                break
+            idx = todo[b:b + STATE_BATCH]
+            items = [{"prompt": prompt_fn(procs[i]["request"]), "attempt": 0, "temperature": a.temperature,
+                      "seed": a.seed * 1000 + 131 * i + 7} for i in idx]
+            texts = local.generate_batch(items)
+            stats = getattr(local, "last_batch_stats", None) or [{}] * len(texts)
+            for i, t, stt in zip(idx, texts, stats):
+                fo.write(json.dumps(dict(procs[i], i=i, answer=t, ended=str((stt or {}).get("stop", "end")) == "end"),
+                                    ensure_ascii=False) + "\n")
+                n += 1
+            fo.flush()
+    log(f"   {n} long answers written -> {out_f}")
+    return n
+
+
+def file_id(p):
+    p = Path(p)
+    st = p.stat()
+    return f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(MB.RPA_DEFAULT))
@@ -571,6 +623,11 @@ def main(argv=None):
     ap.add_argument("--pairs", type=int, default=0, help="DPO pairs to write (0: none; the plan's 3d uses 5000)")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--device", default=None, help="cuda / cpu (default: the GPU when there is one)")
+    ap.add_argument("--state-processes", default=None, help="make_state_rows' state_processes.jsonl: one whole answer "
+                                                            "per process for the G3 state rows (state_samples.jsonl)")
+    ap.add_argument("--state-n", type=int, default=STATE_N, help="processes answered whole (--state-processes)")
+    ap.add_argument("--state-minutes", type=float, default=45, help="--state-processes: at most this long (on top of "
+                                                                    "--minutes)")
     a = ap.parse_args(argv)
     easy_share = EASY_SHARE[a.rule] if a.easy_share is None else a.easy_share
     t0 = time.time()
@@ -617,11 +674,20 @@ def main(argv=None):
         samples_f.unlink(missing_ok=True)
         stamp_f.write_text(stamp, encoding="utf-8")
     done = {r["i"] for r in read_rows(samples_f) if "i" in r}
+    held = {}
+
+    def model():
+        """The model, loaded once (a finished sampling step never loads it); the GPU when there is one, else the CPU."""
+        if "m" not in held:
+            import torch
+            from model_backend import NanochatLocal
+            dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
+            held["dev"] = dev
+            held["m"] = NanochatLocal(root, str(rpa / "nanochat"), source="sft", device=dev, catalog=str(cat_path))
+        return held["m"]
     if len(done) < len(recs):
-        import torch
-        from model_backend import NanochatLocal
-        dev = a.device or ("cuda" if torch.cuda.is_available() else "cpu")
-        local = NanochatLocal(root, str(rpa / "nanochat"), source="sft", device=dev, catalog=str(cat_path))
+        local = model()
+        dev = held["dev"]
         MB.log(f"[2/4] the installed model (step {local.info.get('step')}, {dev}) writes {a.k} answers to "
                f"{len(recs) - len(done)} prompts (at most {a.minutes:g} min)")
         end = t0 + a.minutes * 60
@@ -659,6 +725,9 @@ def main(argv=None):
                 if (i + 1) % 25 == 0:
                     MB.log(f"   {i + 1}/{len(recs)} prompts ({(time.time() - t0) / 60:.0f} min)")
 
+    if a.state_processes:
+        state_samples(a, work, root, prompt_fn, model, stamp)
+
     samples = read_rows(samples_f)
     added = sum(rescore(s, a.rule, v4=a.pairs > 0) for s in samples if "texts" in s)
     if added:
@@ -685,6 +754,9 @@ def main(argv=None):
         rep["dpo"] = dict(rp, file=str(work / "dpo_pairs.jsonl"))
     if a.rule == "strict":
         rep.update(retrain_recipe=RETRAIN_RECIPE, retrain_shares=retrain_shares(), retrain_epochs=RETRAIN_EPOCHS)
+    if a.state_processes:
+        sf = work / "state_samples.jsonl"
+        rep["state_samples"] = {"file": str(sf), "rows": len(read_rows(sf)), "processes": str(a.state_processes)}
     rep["minutes"] = round((time.time() - t0) / 60, 1)
     (work / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     MB.log(f"done: {rep.get('prompts', 0)} prompts | right with 1 answer {rep.get('pass_at_1', 0):.1%}, with {a.k} "

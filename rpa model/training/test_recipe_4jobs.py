@@ -238,6 +238,115 @@ def test_state_shards_render_with_make_state_rows():
     assert cmd[0].endswith("render_dataflow.py") and "--index-records" in cmd
 
 
+# ---------------------------------------------------------------------------------------------- recipe 4rft (3c)
+RFT_STATS = dict(STATS, **{"rft_train.jsonl": (2400, 900)})
+
+
+def _row_shares(v, st):
+    seen = {n: v[n] * st[n][0] for n in v}
+    tot = sum(seen.values())
+    return {n: x / tot for n, x in seen.items()}
+
+
+def test_4rft_is_the_plans_c4_mix():
+    s = T.refine4rft_shares()
+    assert abs(sum(s.values()) + T.refine4rft_replay() - 1.0) < 1e-5
+    assert s["rft_train.jsonl"] == 0.40 and s["own_fix_train.jsonl"] == 0.20                  # kept 40, own fix 20
+    four = sum(v for n, v in s.items() if n not in ("rft_train.jsonl", "own_fix_train.jsonl"))
+    assert abs(four - 0.40) < 1e-5 and T.refine4rft_replay() == 0.0                             # 4jobs replay 40
+    base4 = T.refine4_shares()
+    ratio = s["wired_jobs_train.jsonl"] / base4["wired_jobs_train.jsonl"]
+    assert abs(s["state_train.jsonl"] / base4["state_train.jsonl"] - ratio) < 1e-3              # 4jobs' own proportions
+    assert "synth_train.jsonl" not in s and not set(T.REFINE4_DROP) & set(s)
+    s2 = T.refine4rft_shares(0.24, 0.18)                                                        # the oracle advice
+    assert s2["wired_jobs_train.jsonl"] < s["wired_jobs_train.jsonl"] and s2["rft_train.jsonl"] == 0.40
+
+
+def test_4rft_reads_each_kept_row_once_and_never_synth_train():
+    steps = T.epoch_steps(RFT_STATS, P.TOKENS_PER_STEP)
+    assert T.EPOCH_MIN_STEPS <= steps <= T.EPOCH_MAX_STEPS
+    v, st = T.plan_refine4rft(RFT_STATS, T.budget(steps, P.TOKENS_PER_STEP))
+    assert "synth_train.jsonl" not in v and "synth_train.jsonl" not in st                     # not even in the replay
+    assert "dataflow_big_train.jsonl" not in v and set(v) <= set(T.refine4rft_shares())         # only the C4 files
+    assert 1.0 <= v["rft_train.jsonl"] <= T.MARGIN + 0.05, v["rft_train.jsonl"]               # one epoch (+ the margin)
+    sh = _row_shares(v, st)
+    assert 0.38 <= sh["rft_train.jsonl"] <= 0.42 and 0.19 <= sh["own_fix_train.jsonl"] <= 0.21, sh
+    assert 0.38 <= 1 - sh["rft_train.jsonl"] - sh["own_fix_train.jsonl"] <= 0.42                 # the 4jobs replay
+    assert T.epoch_steps({"v5_train.jsonl": (10, 10)}, P.TOKENS_PER_STEP) is None             # no kept rows yet
+    more = dict(RFT_STATS, **{"rft_train.jsonl": (4800, 900)})
+    assert T.epoch_steps(more, P.TOKENS_PER_STEP) > steps                                      # twice the rows: longer
+    assert T.epoch_steps({"rft_train.jsonl": (5, 10), "own_fix_train.jsonl": (5, 10)}, P.TOKENS_PER_STEP) == \
+        T.EPOCH_MIN_STEPS
+
+
+def test_4rft_plan_for_local_needs_its_files_and_train_pc_marks_split_and_step():
+    with tempfile.TemporaryDirectory() as d:
+        for n in ("wired_jobs_train.jsonl", "state_train.jsonl", "v5_train.jsonl", "synth_train.jsonl"):
+            Path(d, n).write_text('{"messages": []}\n' * 20, encoding="utf-8")
+        v, st, _b, lines = T.plan_for_local(d, "refine", 200, 32768, recipe="4rft")
+        assert "synth_train.jsonl" not in v
+        assert {"rft_train.jsonl", "own_fix_train.jsonl"} <= set(T.recipe_missing(st, "4rft"))
+        assert any(l.startswith("! recipe 4rft") for l in lines)
+    r = P.RECIPES["4rft"]
+    assert r["epoch"] and r["keep_best"] and r["lr"] == P.RECIPES["rft"]["lr"]
+    assert "4rft" in T.SPLIT_RECIPES and "4rft" in T.STEP_RECIPES and "4rft" in T.REFINE4RFT_RECIPES
+    m = P.mark_split_task({}, "4rft")["ooa_local"]
+    assert m == {"recipe": "4rft", "split_task": True, "step_task": True}
+    assert P.mark_split_task({}, "rft")["ooa_local"] == {"recipe": "rft"}                     # the old recipe as before
+    import make_rft_data as R
+    rs = R.retrain_shares()
+    assert R.RETRAIN_RECIPE == "4rft" and rs["rft_train.jsonl"] == T.refine4rft_shares()["rft_train.jsonl"]
+    assert rs["own_fix_train.jsonl"] == T.refine4rft_shares()["own_fix_train.jsonl"] and rs["4jobs replay"] == 0.40
+
+
+def test_train_pc_counts_4rft_steps_from_the_data():
+    src = (HERE / "local" / "train_pc.py").read_text(encoding="utf-8")
+    assert 'if rcp.get("epoch") and not a.steps and data.is_dir():' in src
+    assert "T.epoch_steps(T.file_stats(str(data)), a.tokens_per_step, T.read_mix4(str(data)))" in src
+    assert "T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES" in src                 # 4rft validates on the 4jobs held-out rows
+
+
+# ---------------------------------------------------------------------------------------------- 3c state samples
+def test_stage4_passes_the_samples_to_the_generators():
+    cmds = M.records4_cmds("src.jsonl", Path("tmp"), "cat", "schema", 3, {"wired": 1, "grammar": 1, "state": 5},
+                           "fail.jsonl", "state_samples.jsonl")
+    st = cmds[1]
+    assert st[1].endswith("make_state_rows.py") and st[st.index("--from-samples") + 1] == "state_samples.jsonl"
+    assert "--from-samples" not in M.records4_cmds("s", Path("t"), "c", "x", 3, {"wired": 1, "grammar": 1,
+                                                                               "state": 5})[1]
+    import argparse
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        got = []
+
+        class Stop(Exception):
+            pass
+
+        def fake_parallel(jobs, workers, what):
+            got.extend(c for c, _log in jobs)
+            raise Stop()
+        a = argparse.Namespace(oracle_summary=str(d / "none.json"), rows4=1000, seed=3, samples=str(d / "f.jsonl"),
+                               state_samples=str(d / "ss.jsonl"), plan_lite=False,
+                               **{f"n_{k}4": 0 for k in ("wired", "grammar", "state", "fix")})
+        old = M.MB.run_parallel
+        M.MB.run_parallel = fake_parallel
+        try:
+            M.stage4(a, d, d / "sft", d / "work", d / "src.jsonl", d / "cat.jsonl", d / "schema.json", None, None, {},
+                     1, "ctx-v2")
+        except Stop:
+            pass
+        finally:
+            M.MB.run_parallel = old
+        st = next(c for c in got if str(c[1]).endswith("make_state_rows.py"))
+        assert st[st.index("--from-samples") + 1] == str(d / "ss.jsonl")
+
+
+def test_make_round3_data_help_works():
+    r = subprocess.run([sys.executable, str(HERE / "local" / "make_round3_data.py"), "--help"], capture_output=True,
+                       text=True, timeout=120)
+    assert r.returncode == 0 and "35%" in r.stdout, r.stderr[-400:]
+
+
 if __name__ == "__main__":
     n = 0
     for name, fn in sorted(globals().items()):

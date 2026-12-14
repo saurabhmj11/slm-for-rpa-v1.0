@@ -199,6 +199,18 @@ def test_early_stop_when_work_is_left():
     assert r["total"] == 0.0 and r["label"] == "extra_block"
 
 
+def test_stop_is_the_whole_answer_as_the_server_reads_it():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import request_split as RS
+    for t in ("All parts done.", " all parts done ", "ALL PARTS DONE!", "All parts done.<|assistant_end|>junk",
+              "All parts done. Plan:\n1. Read the file", "All parts done and more", "Plan:\n1. All parts done", "",
+              "All parts", "all  parts\ndone"):
+        assert V.is_stop(t) == RS.is_stop(t), t
+    assert not V.is_stop("All parts done. Plan:\n1. Read the file")        # was a stop here, not in the server
+    stop = {"kind": "continue", "request": "x", "stop": True}
+    assert total(stop, "All parts done. Plan:\n1. Read the file") == 0.0
+
+
 def test_needed_given_variable():
     f = copy.deepcopy(JOB_FLOW)
     f["steps"][0]["args"]["over"] = "$todo"                  # a new name instead of the given $files

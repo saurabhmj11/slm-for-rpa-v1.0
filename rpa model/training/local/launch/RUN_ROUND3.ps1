@@ -16,6 +16,9 @@
 #   final  the best checkpoint that passed its gate installed with "split": true ("step" only when the step gate
 #          passed), round3_results.zip packed. A killed stage is never installed.
 # Every eval runs on the checkpoint its stage made (round3_suite.py packs), never on what happens to be installed.
+# A PC where an earlier kit already ran 3a (its 3jobs run finished and scored: local_run\refine3jobs\state.json
+# "finished", round3_results\eval_round3\done.txt, the split test's summary.json) has 3a recognised as done: nothing
+# is trained or scored again; only the oracle-split diagnostic runs (once), then audit.
 # Run:  powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1
 # Stopped (closed window, sleep, power)? Run the same line again: finished stages and steps are skipped.
 param(
@@ -124,10 +127,23 @@ function Run-Py([string]$log, [string[]]$a) {
     & $Py @a 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out $log) -Append | Out-Host
     return $LASTEXITCODE
 }
+function Pack-Id([string]$pack) {
+    # which model a pack holds now: pack.json's model file id and the time it was made (a model made again at the
+    # same place, e.g. a DPO run trained again, is another pack)
+    $i = Read-Json (Join-Path $pack "pack.json")
+    if ($i) { return "$($i.model_id)|$($i.time)" }
+    return ""
+}
 function Suite([string]$s, [string]$pack, [string]$dir, [string[]]$only) {
-    # the eval suite of one pack (round3_suite.py score); numbers.json is written only when every set finished
+    # the eval suite of one pack (round3_suite.py score); numbers.json is written only when every set finished and
+    # is used again only while numbers_pack.json says it belongs to the pack as it is now (and the same sets)
     $nums = Join-Path $dir "numbers.json"
-    if (Test-Path -LiteralPath $nums) { return $nums }
+    $tie = Join-Path $dir "numbers_pack.json"
+    $id = Pack-Id $pack
+    $sets = ($only -join ",")
+    $t = Read-Json $tie
+    if ((Test-Path -LiteralPath $nums) -and $t -and $id -and "$($t.id)" -eq $id -and "$($t.sets)" -eq $sets) { return $nums }
+    if (Test-Path -LiteralPath $nums) { Write-Host "the $s scores belong to another model: scoring again" -ForegroundColor Yellow }
     Cool 60
     $a = @("training\local\round3_suite.py", "score", "--pack", $pack, "--out", $dir, "--minutes", "$SuiteMinutes",
            "--threads", "$([Math]::Max(2, $Workers))")
@@ -137,6 +153,7 @@ function Suite([string]$s, [string]$pack, [string]$dir, [string[]]$only) {
     $rc = Run-Py "suite_$s.txt" $a
     if ($rc -eq 4) { Stop-Run "the $s scoring did not finish (time limit). Run this script again to continue it." }
     if ($rc -ne 0 -or -not (Test-Path -LiteralPath $nums)) { Stop-Run "the $s scoring stopped (exit $rc). Run this script again to continue it." }
+    Write-Json $tie @{ id = $id; pack = $pack; sets = $sets; time = (Get-Date -Format s) }
     return $nums
 }
 function Make-Pack([string]$model, [string]$pack, [string]$sftFrom, [string]$tok) {
@@ -156,6 +173,7 @@ function Train-Stage([string]$s, [string]$name, [string]$recipe, [string]$startR
     $runDir = Join-Path $Rpa "local_run\refine$recipe"
     $a = @("training\local\train_pc.py", "--mode", "refine", "--recipe", $recipe, "--start", $startRoot, "--data",
            "train_data\sft_render") + $extra
+    if (-not $script:HasGpu) { $a += "--allow-cpu" }      # -CpuOnly: train_pc refuses the CPU unless told
     & $Py @a --check | Out-Host
     if ($LASTEXITCODE -ne 0) { Stop-Run "the $s check did not end with READY (see the lines marked ! above)" }
     $started = Join-Path $d "started.json"
@@ -311,7 +329,13 @@ try {      # Ctrl+C or an early stop still removes the clock cap and stops the t
 # which always happens before this kit installs anything. It is also the "model before round 3" (2e2) of the start gate.
 $Backup = Join-Path (Split-Path -Parent $Kit) "d8_backup_before_round3"
 $BackupDone = Join-Path $Backup "backup_done.txt"
-if (-not (Test-Path -LiteralPath $BackupDone)) {
+$St0 = Read-Json (Join-Path $Rpa "local_run\refine3jobs\state.json")
+# 3a already installed its 3jobs model (an earlier kit): the installed model is round 3's own, never "the model before
+# round 3"; that one is in nanochat_base\old_model_<time> (the install moved it there), which the probe finds
+$After3a = $St0 -and $St0.installed -and ($null -ne $St0.start_step) -and ("$(Installed-Step)" -ne "$($St0.start_step)")
+if (-not (Test-Path -LiteralPath $BackupDone) -and $After3a) {
+    Write-Host "the installed model (step $(Installed-Step)) is 3a's 3jobs model: no backup of it as the model before round 3 (that one, step $($St0.start_step), is kept in nanochat_base\old_model_<time>)" -ForegroundColor Yellow
+} elseif (-not (Test-Path -LiteralPath $BackupDone)) {
     robocopy $D8 $Backup /E /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { Stop-Run "backup failed (robocopy $LASTEXITCODE)" }
     $SftNow = Join-Path $Rpa "sft"           # the installed pack's catalog / examples / render settings too
@@ -375,10 +399,30 @@ if ($Restart -and -not $Restarted -and (Test-Path -LiteralPath (Stamp-File "3a")
 }
 $Done3a = Stage-Done "3a"
 $Ok3a = $true
+# 3a run by an earlier kit (no stamp of this kit): its 3jobs run finished and was scored (eval_pc marks state.json
+# "finished" and wrote eval_round3\done.txt), and the split test has its summary for the model installed now. Then
+# nothing is trained or scored again: only the oracle-split diagnostic (new in 3a) runs, once, then 3a is stamped.
+$SplitSum = Join-Path $Rpa "local_run\eval_split_round3\summary.json"
+$SplitSumOut = Join-Path $Out "split_test\summary.json"
+$Legacy3a = $false
+if (-not $Done3a -and -not $SkipTrain -and -not $Restart -and $st -and $st.finished -and ($st.result -or $st.no_result)) {
+    $scored = (Test-Path -LiteralPath (Join-Path $Out "eval_round3\done.txt")) -or
+              (Test-Path -LiteralPath (Join-Path $Out "eval_round3\done_noinstall.txt")) -or [bool]$st.no_result
+    $sp = $null
+    foreach ($f in $SplitSum, $SplitSumOut) { if (-not $sp) { $sp = Read-Json $f } }
+    $splitOk = $SkipSplitTest -or ($sp -and "$($sp.step)" -eq "$(Installed-Step)")
+    if ($scored -and $splitOk) {
+        $Legacy3a = $true
+        $NoResult = [bool]$st.no_result
+        Write-Host "`n3a was run by an earlier kit: the 3jobs run finished ($($st.finished)), was scored and the split test is done (installed model step $(Installed-Step)): not trained or scored again" -ForegroundColor Green
+    }
+}
 if ($Done3a -and -not $SkipTrain) {
     Write-Host "`n3a already done ($($Done3a.time)): the 3jobs run, its scores, the split test and the oracle diagnostic"
 } else {
-if (-not $SkipTrain) {
+if ($Legacy3a) {
+    Write-Host "3a 3/7-5/7: the data, the 3jobs training and its double scoring are the earlier kit's (kept as they are)"
+} elseif (-not $SkipTrain) {
     # 3. the data (folder train_data\round3). Once a training run exists its data stays as it is (a rerun after step 5
     #    must not touch what the run trained on); with no run yet, or -Restart, it is made or checked first (finished
     #    steps are skipped)
@@ -454,8 +498,14 @@ if (-not $SkipTrain) {
     }
 } else { Write-Host "`nskipped the data, training and scoring (-SkipTrain)" }
 
-# 6. the split test on the model installed NOW (its own folder; answers of another installed model are thrown away)
-if (-not $SkipSplitTest) {
+# 6. the split test on the model installed NOW (its own folder; answers of another installed model are thrown away;
+#    a finished test of this very model is not run again)
+$SpNow = Read-Json $SplitSum
+if (-not $SpNow) { $SpNow = Read-Json $SplitSumOut }       # only the copy in round3_results is left
+if (-not $SkipSplitTest -and $SpNow -and "$($SpNow.step)" -eq "$(Installed-Step)") {
+    Write-Host "3a 6/7 the split test on the installed model (step $(Installed-Step)) is done: whole $($SpNow.configs.whole.right), job by job $($SpNow.configs.split.right) of $($SpNow.requests)"
+    if (Test-Path -LiteralPath $SplitSum) { robocopy (Split-Path -Parent $SplitSum) (Join-Path $Out "split_test") *.json *.txt /NFL /NDL /NJH /NJS /NP | Out-Null }
+} elseif (-not $SkipSplitTest) {
     $SplitDir = Join-Path $Rpa "local_run\eval_split_round3"
     $SplitStamp = Join-Path $SplitDir "installed_step.txt"
     $cur = Installed-Step
@@ -498,7 +548,7 @@ if (-not $SkipTrain) {
     }
     robocopy $OrDir (Join-Path $Out "oracle_split") *.json *.txt /NFL /NDL /NJH /NJS /NP | Out-Null
 }
-if (-not $SkipTrain -and $Ok3a) { $Done3a = Mark-Done "3a" @{ no_result = $NoResult; installed_step = (Installed-Step) } }
+if (-not $SkipTrain -and $Ok3a) { $Done3a = Mark-Done "3a" @{ no_result = $NoResult; installed_step = (Installed-Step); earlier_kit = $Legacy3a } }
 }
 if ($SkipTrain) { Pack-Results; Write-Host "`nDONE (-SkipTrain: no later stage)." -ForegroundColor Green; return }
 if (-not $Done3a) { Stop-Pack "3a did not finish (see the yellow lines above). Run this script again to continue it." }
@@ -524,20 +574,47 @@ if ((Stage-Wanted "probe") -and -not (Stage-Done "probe")) {
     # which model 3b starts from: the 3jobs model when it is at least as good as the model before round 3 on the 289
     # set and on composed-split (3a's scores), else that model (the backup)
     Write-Step "probe 1/5 the start model (3jobs or the model before round 3)"
-    $ref = Join-Path $P "pack_before"
-    Make-Pack $Backup $ref (Join-Path $Backup "sft") $Tok
-    $ga = @("--ref-path", $ref)
-    $NewJ = Join-Path $Out "eval_round3\new_model.json"
-    $OldJ = Join-Path $Out "eval_round3\installed_model.json"
-    if (Test-Path -LiteralPath $OldJ) {
-        & $Py training\local\round3_suite.py numbers --scores $OldJ --out (Join-Path $P "numbers_before.json") | Out-Host
-        $ga += @("--ref", (Join-Path $P "numbers_before.json"))
+    # the model before round 3: the kit's backup (d8_backup_before_round3) or nanochat_base\old_model_<time> (where
+    # 3a's install moved it), the one that holds the 3jobs run's start step
+    $bf = Join-Path $P "before.json"
+    & $Py training\local\round3_gate.py before --backup $Backup --state $State --out $bf | Out-Host
+    $before = Read-Json $bf
+    if ($LASTEXITCODE -ne 0 -or -not $before -or -not $before.model) {
+        Stop-Run "the model before round 3 was found neither in $Backup nor in nanochat_base\old_model_* (see above)"
     }
+    $ref = Join-Path $P "pack_before"
+    Make-Pack "$($before.model)" $ref "$(if ($before.sft) { $before.sft } else { '' })" $Tok
+    $ga = @("--runs", "--ref-path", $ref)
+    # 3a's double scoring: run 1 (installed_model.json / new_model.json) and run 2 (the _#2 copies); the gate takes
+    # the mean of the runs for both models
+    $refN = @(); $newN = @()
+    foreach ($r in @(@("", "1"), @("_#2", "2"))) {
+        $OldJ = Join-Path $Out "eval_round3\installed_model$($r[0]).json"
+        $NewJ = Join-Path $Out "eval_round3\new_model$($r[0]).json"
+        if (Test-Path -LiteralPath $OldJ) {
+            & $Py training\local\round3_suite.py numbers --scores $OldJ --out (Join-Path $P "numbers_before_$($r[1]).json") | Out-Host
+            if ($LASTEXITCODE -eq 0) { $refN += (Join-Path $P "numbers_before_$($r[1]).json") }
+        }
+        if (Test-Path -LiteralPath $NewJ) {
+            & $Py training\local\round3_suite.py numbers --scores $NewJ --out (Join-Path $P "numbers_3jobs_$($r[1]).json") | Out-Host
+            if ($LASTEXITCODE -eq 0) { $newN += (Join-Path $P "numbers_3jobs_$($r[1]).json") }
+        }
+    }
+    if ($refN.Count) { $ga += @("--ref") + $refN }
+    # the 3jobs model: its run's best chunk, else the installed model when 3a installed it (same step)
     $st3 = Read-Json $State
-    if ((Test-Path -LiteralPath $NewJ) -and $st3 -and $st3.result -and -not $st3.no_result -and (Test-Path -LiteralPath "$($st3.result)")) {
-        & $Py training\local\round3_suite.py numbers --scores $NewJ --out (Join-Path $P "numbers_3jobs.json") | Out-Host
-        Make-Pack "$($st3.result)" (Join-Path $P "pack_3jobs") "" ""
-        $ga += @("--new", (Join-Path $P "numbers_3jobs.json"), "--new-path", (Join-Path $P "pack_3jobs"))
+    $m3 = $null; $sft3 = ""
+    if ($st3 -and -not $st3.no_result) {
+        if ($st3.result -and (Test-Path -LiteralPath "$($st3.result)")) { $m3 = "$($st3.result)" }
+        elseif ($st3.installed -and "$(Installed-Step)" -eq "$($st3.install_step)") { $m3 = $D8; $sft3 = (Join-Path $Rpa "sft") }
+    }
+    if ($newN.Count -and $m3) {
+        Make-Pack $m3 (Join-Path $P "pack_3jobs") $sft3 ""
+        $ga += @("--new") + $newN + @("--new-path", (Join-Path $P "pack_3jobs"))
+    }
+    foreach ($f in $SplitSum, $SplitSumOut) {
+        $sp = Read-Json $f
+        if ($sp -and $st3 -and "$($sp.step)" -eq "$($st3.install_step)") { $ga += @("--split-test", $f); break }
     }
     $sg = Gate "start" (Join-Path $P "start_gate.json") $ga
     $StartPack = if ($sg.start_path) { "$($sg.start_path)" } else { $ref }
@@ -622,10 +699,13 @@ if ($S3b -and (Stage-Wanted "3c") -and -not (Stage-Done "3c")) {
             Write-Step "3c 1/5 the 3b model writes 8 answers to each of $RftPrompts job and state prompts (at most $RftMinutes min; strict keep, DPO pairs)"
             $began = Get-Date
             Cool 60
+            # + one whole answer to each of 3000 state processes (their long requests): about 30% of the 3c state rows'
+            #   prefixes are cut from them (plan G3, make_state_rows --from-samples)
             $rc = Run-Py "rft_3c.txt" @("training\local\round3_suite.py", "run", "--pack", "$($S3b.pack)", "--",
                                         "training\local\make_rft_data.py", "--prompts", (Join-Path $R4 "wired_jobs_records.jsonl"),
                                         (Join-Path $R4 "state_records.jsonl"), "--n", "$RftPrompts", "--k", "8", "--rule", "strict",
-                                        "--minutes", "$RftMinutes", "--pairs", "5000")
+                                        "--minutes", "$RftMinutes", "--pairs", "5000",
+                                        "--state-processes", (Join-Path $R4 "state\state_processes.jsonl"))
             $rep = Join-Path $Rpa "train_data\rft\report.json"
             $fresh = (Test-Path -LiteralPath $rep) -and ((Get-Item -LiteralPath $rep).LastWriteTime -gt $began)
             if ($rc -ne 0 -and -not $fresh) { Stop-Run "the sampling step stopped (exit $rc). Run this script again to continue it." }
@@ -643,14 +723,16 @@ if ($S3b -and (Stage-Wanted "3c") -and -not (Stage-Done "3c")) {
             $null = Mark-Done "3c" @{ lever = "no_result"; why = "strict keep kept no answer"; audit_b = $auditB }
         } else {
             if (-not (Test-Path -LiteralPath (Join-Path $C "train\trained.json"))) {
-                Write-Step "3c 3/5 own-fix rows from the failed answers (the 4jobs data again with them; CPU)"
+                Write-Step "3c 3/5 own-fix rows from the failed answers, state rows from the model's own long answers (the 4jobs data again with them; CPU)"
                 $lite = @(); if ($Probe.plan_lite) { $lite = @("--plan-lite") }
+                $ss = Join-Path $Rpa "train_data\rft\state_samples.jsonl"
+                if (Test-Path -LiteralPath $ss) { $lite += @("--state-samples", $ss) }
                 $rc = Run-Py "data_4jobs.txt" (@("training\local\make_round3_data.py", "--stage", "4jobs", "--workers", "$Workers",
                                                   "--samples", (Join-Path $Rpa "train_data\rft\failures.jsonl")) + $lite)
                 if ($rc -ne 0) { Stop-Run "the own-fix data step stopped (see above). Run this script again to continue it." }
             }
-            Write-Step "3c 4/5 retraining on the kept answers with replay (recipe rft, about 1 hour)"
-            $t = Train-Stage "3c" "train" "rft" "$($S3b.pack)\nanochat_base" @()
+            Write-Step "3c 4/5 retraining: kept answers 40%, own-fix rows 20%, 4jobs replay 40%, one epoch (recipe 4rft, about 1 hour)"
+            $t = Train-Stage "3c" "train" "4rft" "$($S3b.pack)\nanochat_base" @()
             if ($t.no_result) {
                 $null = Mark-Done "3c" @{ lever = "no_result"; why = "no chunk beat the 3b model on validation"; audit_b = $auditB }
             } else {
@@ -714,7 +796,7 @@ if ($S3d -and (Stage-Wanted "final") -and -not (Stage-Done "final")) {
     if ($pick -and $pick.pack) {
         $stepOn = ($S3b.step -eq "keep") -and [bool](Read-Json (Join-Path "$($pick.pack)" "pack.json")).step_task
         if ($NoInstall) {
-            Write-Host "best: $($pick.pick) (not installed: -NoInstall)" -ForegroundColor Yellow
+            Write-Host "best: $($pick.pick) (not installed: -NoInstall; run again without -NoInstall to install it)" -ForegroundColor Yellow
         } else {
             $a = @("training\local\round3_suite.py", "install", "--pack", "$($pick.pack)")
             if ($stepOn) { $a += "--step-on" }
@@ -723,7 +805,10 @@ if ($S3d -and (Stage-Wanted "final") -and -not (Stage-Done "final")) {
             $installed = "$($pick.pick)"
         }
     } else { Write-Host "no 3b-3d stage passed its gate: the model installed by 3a (or before) stays" -ForegroundColor Yellow }
-    $null = Mark-Done "final" @{ lever = $installed; pick = $(if ($pick) { "$($pick.pick)" } else { "" }) }
+    # -NoInstall: no stamp, so a later run without it installs the pick (score-only never stands for an install)
+    if (-not ($NoInstall -and $pick -and $pick.pack)) {
+        $null = Mark-Done "final" @{ lever = $installed; pick = $(if ($pick) { "$($pick.pick)" } else { "" }) }
+    }
 }
 
 Pack-Results

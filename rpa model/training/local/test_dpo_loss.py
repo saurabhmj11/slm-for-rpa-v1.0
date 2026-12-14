@@ -196,6 +196,45 @@ def test_the_3d_gate_reads_the_report():
     assert G.scores_of(rep)["heldout_pair_accuracy"] == 0.71
 
 
+def test_a_finished_run_is_not_trained_again():
+    """WORK/finished.json (the start model, the pairs, the settings) makes a rerun a no-op (exit 0, no torch); another
+    start model, other pairs or --restart train again (here: they get past the check and need the tokenizer)."""
+    import types
+    with tempfile.TemporaryDirectory() as d:
+        d = Path(d)
+        f = d / "pairs.jsonl"
+        f.write_text("\n".join(json.dumps(pair(i, "anchor" if i % 3 == 0 else "sample")) for i in range(120)),
+                     encoding="utf-8")
+        d8 = d / "start" / "chatsft_checkpoints" / "d8"
+        d8.mkdir(parents=True)
+        (d8 / "model_000100.pt").write_bytes(b"w")
+        (d8 / "meta_000100.json").write_text("{}", encoding="utf-8")
+        work = d / "work"
+        argv = ["--rpa", str(d), "--pairs", str(f), "--model", str(d / "start"), "--work", str(work)]
+        a = types.SimpleNamespace(max_pairs=D.MAX_PAIRS, batch=D.BATCH, seed=2026, epochs=D.EPOCHS, beta=D.BETA,
+                                  nll=D.NLL_WEIGHT, lr=D.LR)
+        tr, held, batches = D.plan(D.read_pairs(f)[0], a)
+        sig = D.finished_sig(D.model_sig(d8, 100), batches, held, a)
+        out = work / "out" / "chatsft_checkpoints" / "d8"
+        out.mkdir(parents=True)
+        (out / "model_000013.pt").write_bytes(b"w")
+        (work / "dpo_report.json").write_text("{}", encoding="utf-8")
+        (work / "finished.json").write_text(json.dumps({"sig": sig}), encoding="utf-8")
+        assert D.finished_ok(work / "finished.json", sig, work)
+        assert D.main(argv) == 0 and (work / "finished.json").exists()           # nothing to do
+        assert D.finished_sig(D.model_sig(d8, 100), batches[1:], held, a) != sig   # other pairs: another run
+        a2 = types.SimpleNamespace(**dict(vars(a), lr=1e-5))
+        assert D.finished_sig(D.model_sig(d8, 100), batches, held, a2) != sig     # other settings: another run
+        (out / "model_000013.pt").unlink()
+        assert not D.finished_ok(work / "finished.json", sig, work)              # the result is gone: train again
+        (out / "model_000013.pt").write_bytes(b"w")
+        try:
+            D.main(argv + ["--restart"])                                           # --restart: past the check
+        except (SystemExit, ImportError):
+            pass
+        assert not (work / "finished.json").exists()
+
+
 # ---------------------------------------------------------------------------------------------- torch parts
 def test_torch_loss_matches_python():
     if not HAVE_TORCH:

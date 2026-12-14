@@ -14,8 +14,13 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
   3a      the 3jobs control, as before: data, training, double scoring against the installed model (installed only
           when it wins both runs by -Margin), the split test, then the oracle-split diagnostic.
           About 8-14 hours (6-10 with -SkipSplitTest).
+          Already ran 3a with the earlier round-3 kit (3jobs trained, scored twice, split test done)? Then 3a is
+          recognised as done: nothing is trained or scored again, only the oracle-split diagnostic runs (up to
+          2 x -SplitMinutes), then the script goes on to audit.
   audit   the reward check (CPU, a few minutes). If it fails the script stops before any more GPU work: send the zip.
-  probe   picks the start model (3jobs if it held up, else the model you had before round 3), makes the 4jobs data
+  probe   picks the start model (3jobs if it is at least as good as the model you had before round 3 on the 289
+          set AND on the composed set answered job by job, both runs of 3a averaged; else the model before round 3,
+          found in d8_backup_before_round3 or nanochat_base\old_model_<date>), makes the 4jobs data
           (about 40 min of CPU the first time), then trains 20% of it once without and once with plan-lite (about
           30 min of training) and scores both. The gate decides whether wired jobs help and whether plan-lite stays.
           Scoring adds about 2-4 hours.
@@ -24,12 +29,15 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
           wired-composed requests, 200 split rows with no sequence word, and your own requests (see below). The gate
           says go, kill, or one more epoch (then about 1.2 hours more and the suite again).
   3c      only after a 3b "go": the 3b model writes 8 answers to 6,000 job and state prompts, the reward check part
-          (b) runs on those answers, the strictly right answers are kept, the failed ones become fix rows, and the
-          model is retrained (about 3-4 hours), then the eval suite and the 3c gate.
+          (b) runs on those answers, the strictly right answers are kept, the failed ones become fix rows; the model
+          also answers 3,000 long requests whole, and about 30% of the state rows are cut from those answers. Then
+          it is retrained for one epoch: kept answers 40%, fix rows 20%, 4jobs replay 40% (recipe 4rft; about 3-4
+          hours in all), then the eval suite and the 3c gate.
   3d      only if loops or overlong answers persist after 3c and reward check (b) passed: DPO (about 1.5 hours),
           the eval suite and the 3d gate.
   final   the best model that passed its gate is installed with "split": true ("step" only when the step-path gate
           passed). A stage the gate killed is never installed. If none passed, the model from 3a (or before) stays.
+          With -NoInstall the pick is only shown and final is not stamped: run again without -NoInstall to install.
           Then round3_results.zip is packed.
 In all: about 1.5-2.5 days if every stage runs. You can stop any time and continue later.
 
@@ -66,8 +74,16 @@ Another PC, or a PC without a GPU
   3. Then:
        powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1 -CpuOnly      (no GPU)
        powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1               (NVIDIA GPU)
-  Without a GPU: data about 1-2 hours, training about 1-3 DAYS (4 chunks; a stop keeps the finished chunks), scoring
-  about 6-10 hours. Keep the PC plugged in and set Windows to never sleep. Add -SkipSplitTest to save up to 4 hours.
+  Without a GPU every stage runs on the CPU (training with --allow-cpu, DPO, sampling and scoring in float32); keep
+  the PC plugged in and set Windows to never sleep. Rough times on an 8-core CPU:
+    3a      data 1-2 hours, training 1-3 DAYS (4 chunks; a stop keeps the finished chunks), scoring 6-10 hours
+            (add -SkipSplitTest to save up to 4 hours)
+    probe   4jobs data about 1 hour, two short trainings about 8-12 hours each, scoring about 6-10 hours
+    3b      training about 4-6 DAYS, the eval suite about 10-15 hours (-SuiteMinutes caps a set; it continues later)
+    3c      sampling stops after -RftMinutes (use -RftPrompts 1000; the CPU writes far fewer answers per hour), plus
+            45 minutes of long answers, retraining about 1-2 days, the suite again
+    3d      DPO about 1-2 days
+  On a CPU-only PC, -Until probe (or 3b) and running the rest on a GPU PC later is usually the better plan.
 
 Options
   -Until 3a         stop after this stage (3a, audit, probe, 3b, 3c, 3d, final); run again without it to go on
