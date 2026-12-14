@@ -1,3 +1,13 @@
+> **Built into round 3 (12 Dec).** The owner put this whole plan into round 3: one kit, one run on the PC
+> (`training/local/launch/RUN_ROUND3.ps1`, `READ_ME_ROUND3.txt`, `build_kit.py --round round3`). Where this plan says
+> "round 4", the code says round 3. Stages: **3a** = the existing 3jobs SFT control (+ its double scoring, the split
+> test and the oracle-split diagnostic, C0); **audit** = reward_audit part (a) (C1, blocking); **probe** = the start
+> gate and C2 (recipe `4jobsprobe`, with and without plan-lite); **3b** = SFT 4a, recipe `4jobs` (C3); **3c** = strict
+> rejection sampling 4b (C4, reward_audit part (b) on its samples, blocking for 3d); **3d** = DPO 4c (C5, only if loops
+> or overrun persist); **final** = install the best passing checkpoint. GRPO (4d, C6) is not in the kit. The gates of D
+> are `training/local/round3_gate.py stage ...` (not a round4_gate.py); the suite of D runs on each stage's own
+> checkpoint through `training/local/round3_suite.py`. The recipe keeps the name "4jobs".
+
 ROUND 4 FINAL PLAN: train the job-by-job path and the step-by-step path, and score flows as graphs
 (Base: pragmatic-laptop, with ideas added from process-curriculum and dense-structural. Paths are relative to "/home/user/slm-for-rpa-v1.0/rpa model/". All data is made by code or is the model's own output checked by code. No outside model or AI-made text is used.)
 

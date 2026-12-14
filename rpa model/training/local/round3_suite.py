@@ -1,0 +1,633 @@
+"""The round 3 kit's checkpoint tools (RUN_ROUND3.ps1; notes/ROUND_4_PLAN.md C and D, built into round 3): every
+stage's eval runs on the checkpoint that stage made, never on whatever happens to be installed.
+
+    python training/local/round3_suite.py pack --model DIR --out PACK [--data SFT] [--sft-from DIR]
+        A model folder (model_<N>.pt + meta_<N>.json) as a pack: PACK/nanochat_base/chatsft_checkpoints/d8 (+ the
+        tokenizer) and PACK/sft (catalog, examples, render_report.json with "split" when the model learned the split
+        task). train_pc.py --start PACK/nanochat_base trains from it; the commands below score it.
+    python training/local/round3_suite.py run --pack PACK -- SCRIPT [ARGS ...]
+        Runs a script that works on "the installed model" (score_split.py, make_rft_data.py) on the pack instead:
+        eval_pc.current_pack answers with the pack. Nothing is installed or changed in nanochat_base.
+    python training/local/round3_suite.py score --pack PACK --out DIR [--eval-dir DIR] [--my-requests FILE]
+        The eval suite (plan D) of one pack, steady, each set resumable: the 289 set (long requests job by job),
+        composed by the step path and with the gold split (oracle), the held-out wired job rows (greedy answer,
+        reward_v4), the held-out wired-composed requests, the no-sequence-word split rows and, report only, the
+        user's own typed requests (my_requests.jsonl, no gold). Writes DIR/numbers.json (round3_gate.py's keys)
+        only when every set finished; exit 4 when a set is unfinished (run again to continue).
+    python training/local/round3_suite.py numbers --scores FILE [FILE ...] --out FILE
+        Gate numbers from eval_pc per-request scores (eval_round3's new_model.json / installed_model.json).
+    python training/local/round3_suite.py answers --samples FILE --out FILE [--catalog CAT]
+        make_rft_data's samples.jsonl as reward_audit.py --answers rows (part b), whole-right judged without
+        reward_v4: the checker passes the flow and its real actions are the gold's, in order.
+    python training/local/round3_suite.py best --gate STAGE=GATE.json=PACK [...] [--out FILE]
+        The checkpoint to install: the passing stage (3b go, 3c keep, 3d keep) with the highest held-out mean
+        reward_v4 R (wired job rows), the short set at most SHORT_FLOOR below the best short score among them;
+        none when no stage passed. Exit 0 with a pick, 3 without.
+    python training/local/round3_suite.py install --pack PACK [--step-on]
+        Installs the pack (eval_pc.install: the old model is kept) with "split": true when it learned the split
+        task, and "step" in render_report.json only with --step-on (the step gate passed).
+
+No AI model writes anything here: scores come from the checker, reward_v4 and the eval sets made by code."""
+import argparse
+import json
+import os
+import runpy
+import shutil
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+TRAINING = HERE.parent
+RPA_DEFAULT = TRAINING.parent
+for _p in (str(TRAINING), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+COMPOSED = "composed"            # eval_pc's label of the composed set
+PASS = {"3b": ("go",), "3c": ("keep",), "3d": ("keep",)}    # gate levers that pass a stage
+SHORT_FLOOR = 2                  # keep-best: short set at most this below the best of the passing stages
+EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_eval.jsonl")   # make_round3_data
+GEN_BATCH = 8                    # held-out rows answered together (greedy)
+
+
+def _paths(rpa):
+    for p in (rpa / "training", rpa / "training" / "local", rpa / "serving", rpa / "assistant", rpa / "eval"):
+        if str(p) not in sys.path:
+            sys.path.append(str(p))
+
+
+def read_json(p, default=None):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def read_jsonl(p):
+    out = []
+    if not Path(p).exists():
+        return out
+    for line in Path(p).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            obj = line                          # my_requests.jsonl may hold plain lines too
+        out.append(obj if isinstance(obj, dict) else {"prompt": str(obj)})
+    return out
+
+
+def write_json(p, d):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def newest(d):
+    best = None
+    for f in Path(d).glob("model_*.pt") if Path(d).exists() else []:
+        s = f.stem[len("model_"):]
+        if s.isdigit() and (Path(d) / f"meta_{s}.json").exists():
+            best = max(best or 0, int(s))
+    return best
+
+
+def file_id(p):
+    p = Path(p)
+    if not p.exists():
+        return "-"
+    st = p.stat()
+    return f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
+
+
+# ---------------------------------------------------------------------------------------------------------- pack
+def pack_paths(pack):
+    """(model root, d8, catalog, examples) of a pack folder."""
+    pack = Path(pack)
+    root = pack / "nanochat_base"
+    return root, root / "chatsft_checkpoints" / "d8", pack / "sft" / "catalog.jsonl", pack / "sft" / "examples.jsonl"
+
+
+def pack_info(pack):
+    return read_json(Path(pack) / "pack.json", {}) or {}
+
+
+def make_pack(rpa, model, out, data=None, sft_from=None, tokenizer=None):
+    """Copy a model folder into a pack (see the module doc). The same model again: nothing to do. -> pack.json dict."""
+    rpa, model, out = Path(rpa), Path(model), Path(out)
+    step = newest(model)
+    if step is None:
+        raise SystemExit(f"no model_<N>.pt + meta_<N>.json in {model}")
+    src = model / f"model_{step:06d}.pt"
+    info = pack_info(out)
+    if info.get("model_id") == file_id(src) and info.get("model") == str(model) and \
+            (pack_paths(out)[1] / src.name).exists():
+        return info
+    shutil.rmtree(out, ignore_errors=True)
+    root, d8, cat, ex = pack_paths(out)
+    d8.mkdir(parents=True)
+    for f in (src.name, f"meta_{step:06d}.json", "action_tokens.json"):
+        if (model / f).exists():
+            shutil.copy2(model / f, d8 / f)
+    tok = Path(tokenizer) if tokenizer else next((p for p in (model.parent.parent / "tokenizer",
+                                                              rpa / "nanochat_base" / "tokenizer")
+                                                  if (p / "tokenizer.pkl").exists()), None)
+    if tok is None:
+        raise SystemExit("no tokenizer for the pack (nanochat_base/tokenizer)")
+    shutil.copytree(tok, root / "tokenizer")
+    sft = Path(sft_from) if sft_from and (Path(sft_from) / "catalog.jsonl").exists() else \
+        Path(data or rpa / "train_data" / "sft_render")
+    cat.parent.mkdir(parents=True, exist_ok=True)
+    for f in ("catalog.jsonl", "examples.jsonl", "render_report.json"):
+        if (sft / f).exists():
+            shutil.copy2(sft / f, cat.parent / f)
+    meta = read_json(d8 / f"meta_{step:06d}.json", {}) or {}
+    loc = meta.get("ooa_local") if isinstance(meta.get("ooa_local"), dict) else {}
+    if loc.get("split_task") is True:          # as eval_pc.write_report: the pack says split, as it will installed
+        rep = read_json(cat.parent / "render_report.json", {}) or {}
+        rep.setdefault("settings", {})["split"] = True
+        write_json(cat.parent / "render_report.json", rep)
+    info = {"model": str(model), "model_id": file_id(src), "step": step, "sft": str(sft), "tokenizer": str(tok),
+            "split_task": loc.get("split_task") is True, "step_task": loc.get("step_task") is True,
+            "recipe": loc.get("recipe"), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    write_json(out / "pack.json", info)
+    return info
+
+
+def pack_key(pack):
+    """What a pack's scores belong to: its model file and its catalog / examples."""
+    root, d8, cat, ex = pack_paths(pack)
+    step = newest(d8)
+    return [file_id(d8 / f"model_{step:06d}.pt") if step is not None else "-", file_id(cat), file_id(ex)]
+
+
+def use_pack(rpa, pack):
+    """Make eval_pc.current_pack (what score_split / make_rft_data call the installed model) answer with the pack."""
+    _paths(rpa)
+    import eval_pc as E
+    root, d8, cat, ex = pack_paths(pack)
+    if newest(d8) is None:
+        raise SystemExit(f"no model in the pack {pack}")
+    E.current_pack = lambda _rpa=None: (root, cat, ex if ex.exists() else None, "context" if ex.exists() else "plain")
+    return E
+
+
+def run_main(rpa, pack, script, args):
+    use_pack(rpa, pack)
+    sys.argv = [str(script)] + list(args)
+    try:
+        runpy.run_path(str(script), run_name="__main__")
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------------- numbers
+def numbers_of(res, ids=None):
+    """round3_gate numbers from eval_pc per-request scores {id: {"set", "right", "verified", "actions", "stops",
+    "recall", ...}}: s289 (right in all), composed_split / composed_n (the composed set, answered job by job when the
+    run had OOA_SPLIT=1), loops (answers stopped as a loop), actions_per_needed (actions written / needed on the
+    verified composed answers), short_solved (right outside the composed set)."""
+    ids = list(res) if ids is None else [i for i in ids if i in res]
+    rows = [res[i] for i in ids]
+    comp = [r for r in rows if r.get("set") == COMPOSED]
+    out = {"s289": sum(bool(r.get("right")) for r in rows), "n": len(rows),
+           "composed_split": sum(bool(r.get("right")) for r in comp), "composed_n": len(comp),
+           "short_solved": sum(bool(r.get("right")) for r in rows if r.get("set") != COMPOSED),
+           "short_n": sum(1 for r in rows if r.get("set") != COMPOSED),
+           "loops": sum(1 for r in rows if any(str(s).startswith("loop") for s in r.get("stops") or [])),
+           "cut": sum(1 for r in rows if any(s == "max_tokens" for s in r.get("stops") or []))}
+    got = need = 0
+    for r in comp:                  # needed: the row's must count (with_needed)
+        if r.get("verified") and r.get("needed"):
+            got += len(r.get("actions") or [])
+            need += int(r["needed"])
+    if need:
+        out["actions_per_needed"] = round(got / need, 3)
+    return out
+
+
+def with_needed(res, rows):
+    """Add "needed" (the row's must count) to scores that lack it (eval_pc keeps the actions, not the must list)."""
+    must = {rid: len(row.get("must") or []) for rid, _label, row in rows}
+    for rid, r in res.items():
+        if rid in must and "needed" not in r:
+            r["needed"] = must[rid]
+    return res
+
+
+def numbers_main(a):
+    rpa = Path(a.rpa).resolve()
+    rows = suite_rows(rpa, None)[0]
+    out = {}
+    for f in a.scores:
+        res = read_json(f, {}) or {}
+        out.update(numbers_of(with_needed(res, rows)))
+    write_json(a.out, out)
+    print(json.dumps(out))
+    return 0
+
+
+# --------------------------------------------------------------------------------------------------------- score
+def _complete(res, ids):
+    return all(i in res for i in ids)
+
+
+def restore_env(old):
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def score_set(E, rpa, name, pack, rows, out_f, minutes, retries, threads, env):
+    """One subprocess scoring of rows (eval_pc score), env switches set only for it. -> (scores, finished)."""
+    root, d8, cat, ex = pack_paths(pack)
+    old = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        res = E.run_scoring(rpa, name, root, cat, ex if ex.exists() else None, "context" if ex.exists() else "plain",
+                            rows, minutes, retries, rpa / "platform", out_f, threads)
+    finally:
+        restore_env(old)
+    return res, _complete(res, [r[0] for r in rows])
+
+
+def gen_rows(rpa, pack, recs, out_f, kind, log=print):
+    """Greedy answers to held-out job rows ("job") or split rows ("split"), appended to out_f as they finish
+    (resumable), each scored by reward_v4. -> list of {"i", "R", "exact", "wire", "V", ...}."""
+    import make_rft_data as RFT
+    import reward_v4 as V
+    import rl_setup as RL
+    root, d8, cat, ex = pack_paths(pack)
+    RL.configure(str(cat), str(rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))
+    RL._reward_v4()
+    done = {r["i"]: r for r in read_jsonl(out_f) if "i" in r}
+    todo = [(i, r) for i, r in enumerate(recs) if i not in done]
+    if todo:
+        import torch
+        from model_backend import NanochatLocal
+        import ooa_format as F
+        import ooa_server as S
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        local = NanochatLocal(str(root), str(rpa / "nanochat"), source="sft", device=dev, catalog=str(cat))
+        catd = {json.loads(l)["id"]: json.loads(l) for l in open(cat, encoding="utf-8") if l.strip()}
+        prompt_fn = RL.router_prompter(str(cat), str(rpa / "platform"), str(ex) if ex.exists() else None,
+                                       str(rpa / "serving"))
+        log(f"   {kind}: {len(todo)} held-out rows, greedy ({dev})")
+        with open(out_f, "a", encoding="utf-8") as fo:
+            for k in range(0, len(todo), GEN_BATCH if kind == "job" else 1):
+                part = todo[k:k + (GEN_BATCH if kind == "job" else 1)]
+                if kind == "split":
+                    i, r = part[0]
+                    req = r.get("request") or ""
+                    text = local.generate_text(F.jobs_user(req), max_tokens=S.split_tokens(req), prefix=S.SPLIT_PREFIX,
+                                               temperature=0.0, seed=1000)
+                    gold = {"kind": "split", "request": req, "jobs": list(r.get("jobs") or [req])}
+                    try:
+                        sc = V.score_split(gold, text, ended=True)
+                    except Exception as ex_:                       # an answer the reader cannot follow is wrong
+                        sc = {"total": 0.0, "error": str(ex_)[:80]}
+                    row = {"i": i, "R": round(float(sc.get("total") or 0.0), 4), "count_ok": sc.get("count") == 1.0,
+                           "label": sc.get("label"), "text": text[:400]}
+                    fo.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    fo.flush()
+                    done[i] = row
+                    continue
+                items, golds = [], []
+                for i, r in part:
+                    g, _t = RFT.v4_gold_of(r, catd)
+                    golds.append(g)
+                    items.append({"prompt": RFT.user_of(r, prompt_fn), "attempt": 0, "temperature": 0.0, "seed": 1000})
+                texts = local.generate_batch(items)
+                stats = getattr(local, "last_batch_stats", None) or [{}] * len(texts)
+                for (i, r), g, text, st in zip(part, golds, texts, stats):
+                    ended = str((st or {}).get("stop", "end")) == "end"
+                    try:                                       # the whole breakdown (wire is not in score_v4's)
+                        sc = V.reward(g, text, ended=ended, tokens=(st or {}).get("tokens") or 0) if g else {}
+                    except Exception as ex_:
+                        sc = {"total": 0.0, "label": "unreadable: " + str(ex_)[:60]}
+                    row = {"i": i, "R": round(float(sc.get("total") or 0.0), 4),
+                           "exact": float(sc.get("exact") or 0.0), "wire": sc.get("wire"), "V": sc.get("V"),
+                           "loops_off": sc.get("loops") != sc.get("gold_loops"), "ended": ended,
+                           "label": sc.get("label"), "text": text[:600]}
+                    fo.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    fo.flush()
+                    done[i] = row
+    return [done[i] for i in sorted(done)]
+
+
+def job_numbers(rows):
+    if not rows:
+        return {}
+    n = len(rows)
+    wires = [float(r["wire"]) for r in rows if isinstance(r.get("wire"), (int, float))]
+    return {"wired_job_n": n, "wired_job_exact_pct": round(100.0 * sum(r.get("exact", 0) >= 1.0 for r in rows) / n, 2),
+            "heldout_mean_r": round(sum(r.get("R", 0.0) for r in rows) / n, 4),
+            "wired_mean_wire": round(sum(wires) / len(wires), 4) if wires else None,
+            "wired_v_ok_pct": round(100.0 * sum(r.get("V") == 1 for r in rows) / n, 2),
+            "wired_loops_off": sum(bool(r.get("loops_off")) for r in rows)}
+
+
+def split_numbers(rows):
+    if not rows:
+        return {}
+    n = len(rows)
+    return {"split_noseq_n": n, "split_noseq_mean_r": round(sum(r.get("R", 0.0) for r in rows) / n, 4),
+            "split_noseq_count_ok_pct": round(100.0 * sum(bool(r.get("count_ok")) for r in rows) / n, 2)}
+
+
+def suite_rows(rpa, eval_dir):
+    """The suite's row lists: (289 rows, composed rows, wired-composed rows)."""
+    _paths(rpa)
+    import eval_pc as E
+    rows = E.sample_rows(rpa / "eval", 0)
+    comp = [r for r in rows if r[1] == COMPOSED]
+    wc = [(f"wired_composed:{i}", "wired_composed", r)
+          for i, r in enumerate(read_jsonl(Path(eval_dir) / EVAL4[1]))] if eval_dir else []
+    return rows, comp, wc
+
+
+def score_main(a):
+    rpa = Path(a.rpa).resolve()
+    _paths(rpa)
+    E = use_pack(rpa, a.pack)
+    import score_split as SS
+    out = Path(a.out)
+    key = pack_key(a.pack) + [a.eval_dir or "-", a.my_requests or "-"]
+    stamp = read_json(out / "suite_stamp.json")
+    if stamp != key:                       # answers of another checkpoint are never reused
+        if out.exists():
+            print(f"   {out}: scores of another checkpoint: scoring again")
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        write_json(out / "suite_stamp.json", key)
+    (out / "numbers.json").unlink(missing_ok=True)
+    info = pack_info(a.pack)
+    steady = {"OOA_STEADY": "1"}
+    rows, comp, wc = suite_rows(rpa, a.eval_dir)
+    print(f"== round 3 eval suite: {a.pack} (step {info.get('step')}), out {out}", flush=True)
+    nums, unfinished = {"pack": str(a.pack), "step": info.get("step"), "recipe": info.get("recipe")}, []
+    sets = a.only or ["289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests"]
+
+    if "289" in sets:
+        print(f"\n== 289 set ({len(rows)} requests, long ones job by job)", flush=True)
+        res, ok = score_set(E, rpa, "suite 289", a.pack, rows, out / "s289.json", a.minutes, a.retries, a.threads,
+                            dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
+        nums.update(numbers_of(with_needed(res, rows), [r[0] for r in rows]))
+        unfinished += [] if ok else ["289"]
+    if "step" in sets and info.get("step_task"):
+        print(f"\n== composed by the step path ({len(comp)} requests)", flush=True)
+        res, ok = score_set(E, rpa, "suite step", a.pack, comp, out / "step.json", a.minutes, a.retries, a.threads,
+                            dict(steady, OOA_SPLIT="1", OOA_STEP="1"))
+        nums["composed_step"] = sum(bool(res[i].get("right")) for i in res if i in {r[0] for r in comp})
+        nums["step_loops"] = sum(1 for i in res if any(str(s).startswith("loop") for s in res[i].get("stops") or []))
+        unfinished += [] if ok else ["step"]
+    elif "step" in sets:
+        print("\n== step path: this model was not trained on state rows (not scored)")
+    if "oracle" in sets:
+        orows, table = SS.oracle_rows(rpa / "eval", 0)
+        if orows:
+            print(f"\n== composed with the gold split ({len(orows)} requests)", flush=True)
+            jobs_f = out / "oracle_jobs.json"
+            write_json(jobs_f, table)
+            root, d8, cat, ex = pack_paths(a.pack)
+            old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SPLIT", "OOA_STEP")}
+            os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
+            try:
+                res = SS.run_oracle_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context",
+                                            orows, a.minutes, a.retries, rpa / "platform", out / "oracle.json",
+                                            a.threads, jobs_f)
+            finally:
+                restore_env(old)
+            nums["composed_oracle"] = sum(bool(res[i].get("right")) for i in res)
+            nums["oracle_n"] = len(orows)
+            unfinished += [] if _complete(res, [r[0] for r in orows]) else ["oracle"]
+    if a.eval_dir:
+        ev = Path(a.eval_dir)
+        if "wired_jobs" in sets and (ev / EVAL4[0]).exists():
+            print(f"\n== held-out wired job rows ({EVAL4[0]})", flush=True)
+            nums.update(job_numbers(gen_rows(rpa, a.pack, read_jsonl(ev / EVAL4[0]), out / "wired_jobs.jsonl", "job")))
+        if "wired_composed" in sets and wc:
+            print(f"\n== held-out wired-composed requests ({len(wc)})", flush=True)
+            res, ok = score_set(E, rpa, "suite wired composed", a.pack, wc, out / "wired_composed.json", a.minutes,
+                                a.retries, a.threads, dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
+            nums["wired_composed_right"] = sum(bool(r.get("right")) for r in res.values())
+            nums["wired_composed_n"] = len(wc)
+            unfinished += [] if ok else ["wired_composed"]
+        if "split_noseq" in sets and (ev / EVAL4[2]).exists():
+            print(f"\n== split rows with no sequence word ({EVAL4[2]})", flush=True)
+            nums.update(split_numbers(gen_rows(rpa, a.pack, read_jsonl(ev / EVAL4[2]), out / "split_noseq.jsonl",
+                                               "split")))
+    if "my_requests" in sets and a.my_requests and Path(a.my_requests).exists():
+        mine = [(f"mine:{i}", "mine", {"prompt": r.get("prompt") or r.get("request") or ""})
+                for i, r in enumerate(read_jsonl(a.my_requests)) if (r.get("prompt") or r.get("request"))]
+        if mine:
+            print(f"\n== your own requests ({len(mine)}, no gold: report only, never trained on)", flush=True)
+            res, ok = score_set(E, rpa, "suite my requests", a.pack, mine, out / "my_requests.json", a.minutes,
+                                a.retries, a.threads, dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
+            nums["my_requests_n"] = len(mine)
+            nums["my_requests_verified"] = sum(bool(r.get("verified")) for r in res.values())
+            nums["my_requests_actions"] = round(sum(len(r.get("actions") or []) for r in res.values())
+                                                / max(1, len(res)), 2)
+    if unfinished:
+        print(f"\nUNFINISHED: {', '.join(unfinished)} (the time limit; run again to continue)")
+        write_json(out / "numbers_partial.json", nums)
+        return 4
+    write_json(out / "numbers.json", nums)
+    print("\nnumbers: " + json.dumps(nums))
+    return 0
+
+
+# ------------------------------------------------------------------------------------------------------- answers
+def whole_right(gold_old, text, RL):
+    """The checker passes the answer and its real actions equal the gold's real actions in order (no reward_v4)."""
+    import ooa_format as F
+    import ooa_reward as R
+    try:
+        sc = RL.reward({k: v for k, v in gold_old.items() if k != "reward"}, text, ended=True)
+    except Exception:
+        return False
+    if not sc.get("valid"):
+        return False
+    ans = F.parse_answer(text, expand=True)
+    flow = F.flow_object(ans.get("flow_text")) if ans.get("flow_text") else None
+    got = [x for x in (R.actions_of(flow) if isinstance(flow, dict) else []) if not x.startswith("core/")]
+    need = [x for x in (gold_old.get("actions") or []) if not str(x).startswith("core/")]
+    return bool(need) and got == need
+
+
+def answers_of(samples, RL):
+    out = []
+    for s in samples:
+        g, go = s.get("gold_v4"), s.get("gold_old")
+        if not g or not go:
+            continue
+        for j, t in enumerate(s.get("texts") or []):
+            ended = (s.get("ended") or [True] * 99)[j]
+            out.append({"gold": g, "answer": t, "ended": ended, "tokens": (s.get("tokens") or [0] * 99)[j],
+                        "right": bool(ended) and whole_right(go, t, RL)})
+    return out
+
+
+def answers_main(a):
+    rpa = Path(a.rpa).resolve()
+    _paths(rpa)
+    import rl_setup as RL
+    cat = a.catalog or str(rpa / "train_data" / "sft_render" / "catalog.jsonl")
+    RL.configure(cat, str(rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))
+    rows = answers_of(read_jsonl(a.samples), RL)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+    with open(a.out, "w", encoding="utf-8") as fo:
+        for r in rows:
+            fo.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"{len(rows)} answers ({sum(r['right'] for r in rows)} whole-right) -> {a.out}")
+    return 0 if rows else 2
+
+
+# ---------------------------------------------------------------------------------------------------------- best
+def pick_best(cands, floor=SHORT_FLOOR):
+    """cands: [{"stage", "lever", "numbers", "pack"}] in stage order. -> (pick or None, why)."""
+    ok = [c for c in cands if c.get("lever") in PASS.get(c.get("stage"), ()) and c.get("pack")]
+    if not ok:
+        return None, ["no stage passed its gate: nothing is installed"]
+    shorts = [c["numbers"].get("short_solved") for c in ok if c["numbers"].get("short_solved") is not None]
+    top = max(shorts) if shorts else None
+    why, fit = [], []
+    for c in ok:
+        s = c["numbers"].get("short_solved")
+        if top is not None and s is not None and s < top - floor:
+            why.append(f"{c['stage']}: short set {s:g} is more than {floor} below {top:g}: not picked")
+            continue
+        fit.append(c)
+    fit = fit or ok
+    best = None
+    for c in fit:                   # later stages win ties (they passed a gate against the earlier one)
+        r = c["numbers"].get("heldout_mean_r")
+        r = -1.0 if r is None else r
+        if best is None or r >= best[0]:
+            best = (r, c)
+    why.append(f"picked {best[1]['stage']} (held-out mean R {best[0] if best[0] >= 0 else 'not measured'})")
+    return best[1], why
+
+
+def best_main(a):
+    cands = []
+    for spec in a.gate:
+        stage, _, rest = spec.partition("=")
+        gate_f, _, pack = rest.partition("=")
+        g = read_json(gate_f, {}) or {}
+        nums = read_json(Path(pack) / ".." / "suite" / "numbers.json", None) if pack else None
+        cands.append({"stage": stage, "lever": g.get("lever"), "numbers": nums or g.get("new") or {},
+                      "pack": pack if pack and Path(pack).exists() else None})
+    pick, why = pick_best(cands)
+    rep = {"pick": pick["stage"] if pick else None, "pack": pick["pack"] if pick else None, "why": why,
+           "candidates": [{k: c[k] for k in ("stage", "lever", "pack")} for c in cands]}
+    if a.out:
+        write_json(a.out, rep)
+    for w in why:
+        print("  -", w)
+    print(f"BEST: {rep['pick'] or 'none'}")
+    return 0 if pick else 3
+
+
+# ------------------------------------------------------------------------------------------------------- install
+def install_main(a):
+    rpa = Path(a.rpa).resolve()
+    _paths(rpa)
+    import eval_pc as E
+    root, d8, cat, ex = pack_paths(a.pack)
+    step = newest(d8)
+    if step is None:
+        raise SystemExit(f"no model in the pack {a.pack}")
+    bad = E.weights_problem(d8, step)
+    if bad:
+        raise SystemExit(f"NOT INSTALLED: the model has broken weights (nan/inf): {bad}")
+    info = pack_info(a.pack)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    meta = read_json(d8 / f"meta_{step:06d}.json", {}) or {}
+    loc = meta.get("ooa_local") if isinstance(meta.get("ooa_local"), dict) else {}
+    # installed as the step it really is (the start model's step + this run's), as train_pc's install_step
+    final = int(loc["from_step"]) + step if isinstance(loc.get("from_step"), int) else step
+    m = E.install(rpa, d8, step, cat.parent, {"mode": "round3", "recipe": info.get("recipe"), "install_step": final,
+                                              "tokenizer": str(root / "tokenizer")}, stamp)
+    rep_f = rpa / "sft" / "render_report.json"
+    rep = read_json(rep_f, {}) or {}
+    rep.setdefault("settings", {})["step"] = bool(a.step_on)
+    write_json(rep_f, rep)
+    hist = rpa / "nanochat_base" / "topup_history.jsonl"
+    with open(hist, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": stamp, "new": info.get("model"), "new_step": step, "installed": str(m),
+                            "round3": True, "step_on": bool(a.step_on)}) + "\n")
+    print(f"INSTALLED {m} (split: {rep['settings'].get('split') is True}, step: {bool(a.step_on)})")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------- main
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--rpa", default=str(RPA_DEFAULT))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("pack")
+    p.add_argument("--model", required=True, help="a folder with model_<N>.pt + meta_<N>.json")
+    p.add_argument("--out", required=True)
+    p.add_argument("--data", default=None, help="its training data (sft_render: catalog, examples, render report)")
+    p.add_argument("--sft-from", default=None, help="a saved pack (catalog, examples) to use instead of --data")
+    p.add_argument("--tokenizer", default=None)
+    p = sub.add_parser("run")
+    p.add_argument("--pack", required=True)
+    p.add_argument("script")
+    p.add_argument("args", nargs=argparse.REMAINDER)
+    p = sub.add_parser("score")
+    p.add_argument("--pack", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--eval-dir", default=None, help="make_round3_data's held-out sets (train_data/round3/4jobs/"
+                                                    "records/eval)")
+    p.add_argument("--my-requests", default=None, help="requests the user typed (no gold, report only)")
+    p.add_argument("--minutes", type=float, default=600, help="at most this long per set")
+    p.add_argument("--retries", type=int, default=2)
+    p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--only", nargs="*", default=None)
+    p = sub.add_parser("numbers")
+    p.add_argument("--scores", nargs="+", required=True)
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("answers")
+    p.add_argument("--samples", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--catalog", default=None)
+    p = sub.add_parser("best")
+    p.add_argument("--gate", nargs="+", required=True, help="STAGE=GATE_JSON=PACK (in stage order)")
+    p.add_argument("--out", default="")
+    p = sub.add_parser("install")
+    p.add_argument("--pack", required=True)
+    p.add_argument("--step-on", action="store_true")
+    return ap
+
+
+def main(argv=None):
+    try:
+        sys.stdout.reconfigure(errors="replace", line_buffering=True)
+    except Exception:
+        pass
+    argv = sys.argv[1:] if argv is None else list(argv)
+    a = build_parser().parse_args(argv)
+    if a.cmd == "pack":
+        info = make_pack(a.rpa, a.model, a.out, a.data, a.sft_from, a.tokenizer)
+        print(f"pack {a.out}: step {info['step']} ({info.get('recipe') or 'no recipe'}; split "
+              f"{'on' if info.get('split_task') else 'off'}, step path {'on' if info.get('step_task') else 'off'})")
+        return 0
+    if a.cmd == "run":
+        args = a.args[1:] if a.args and a.args[0] == "--" else a.args
+        return run_main(Path(a.rpa).resolve(), a.pack, a.script, args)
+    return {"score": score_main, "numbers": numbers_main, "answers": answers_main, "best": best_main,
+            "install": install_main}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

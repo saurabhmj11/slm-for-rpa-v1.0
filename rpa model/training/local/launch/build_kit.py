@@ -61,12 +61,20 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
          "split": ["training/local/score_split.py", "serving/request_split.py", "training/local/eval_pc.py",
                    "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
                    "eval/compose_requests.jsonl"],
-         # round 3: the jobs data, its render, the recipe, the split flag at install and the split test
+         # round 3: the jobs data, its render, the recipe, the split flag at install and the split test (3a), then the
+         # round-4 plan built in: reward audit, 4jobs data (G1-G4), stage packs and eval suite, gates, strict keep,
+         # own-fix rows, DPO (test_round3_kit.py checks every module the kit script reaches is in the kit)
          "round3": ["training/make_jobs_data.py", "training/local/make_round3_data.py", "training/render_dataflow.py",
                     "training/ooa_format.py", "training/sft_setup.py", "training/local/train_pc.py",
                     "training/local/eval_pc.py", "training/local/score_split.py", "serving/request_split.py",
                     "serving/ooa_server.py", "assistant/model_backend.py", "eval/beginner_score.py",
-                    "eval/compose_requests.jsonl"],
+                    "eval/compose_requests.jsonl",
+                    "training/reward_v4.py", "training/ooa_reward.py", "training/local/reward_audit.py",
+                    "training/wire_flows.py", "training/request_grammar.py", "training/reword.py",
+                    "training/make_state_rows.py", "training/make_own_fix.py", "training/gen_fix.py",
+                    "training/compose_flows.py", "training/rl_setup.py", "training/local/make_rft_data.py",
+                    "training/local/dpo_pc.py", "training/local/round3_gate.py", "training/local/round3_suite.py",
+                    "training/local/make_big_dataflow.py", "training/dataflow_families/glue_drills.py"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 
