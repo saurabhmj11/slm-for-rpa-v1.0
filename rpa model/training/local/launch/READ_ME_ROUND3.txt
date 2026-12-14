@@ -55,6 +55,20 @@ Backup: d8_backup_before_round3 (backup_done.txt in it marks a whole copy); ever
 its catalog, examples and render settings in nanochat_base\old_model_<date>.
 Safe mode is on (GPU clock cap when run as Administrator, cool-down pauses, temperature log). -FullSpeed turns it off.
 
+Another PC, or a PC without a GPU
+  The model and the data are only in the v7 folder (they are not in the kit or on GitHub). Copy the whole folder
+  C:\Users\<you>\Documents\v7_kit\v7_laptop_kit from the laptop to the same place on the PC (a USB disk is fine;
+  at least nanochat_base, train_data\dataflow_big, train_data\sft_render, nanochat and platform inside "rpa model").
+  1. Install Python 3.10 or newer from python.org (tick "Add python.exe to PATH").
+  2. PowerShell in the unzipped kit folder:
+       powershell -ExecutionPolicy Bypass -File .\SETUP_PC.ps1
+     (makes rpa model\.venv with PyTorch for the CPU, or for the GPU when the PC has an NVIDIA one)
+  3. Then:
+       powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1 -CpuOnly      (no GPU)
+       powershell -ExecutionPolicy Bypass -File .\RUN_ROUND3.ps1               (NVIDIA GPU)
+  Without a GPU: data about 1-2 hours, training about 1-3 DAYS (4 chunks; a stop keeps the finished chunks), scoring
+  about 6-10 hours. Keep the PC plugged in and set Windows to never sleep. Add -SkipSplitTest to save up to 4 hours.
+
 Options
   -Until 3a         stop after this stage (3a, audit, probe, 3b, 3c, 3d, final); run again without it to go on
   -Redo 3b          run this stage again and every stage after it (once: running the same line again continues;
