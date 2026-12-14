@@ -23,11 +23,14 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
           found in d8_backup_before_round3 or nanochat_base\old_model_<date>), makes the 4jobs data
           (about 40 min of CPU the first time), then trains 20% of it once without and once with plan-lite (about
           30 min of training) and scores both. The gate decides whether wired jobs help and whether plan-lite stays.
+          When wired jobs do not help, only they are left out: 3b still trains the split, state and fix rows.
           Scoring adds about 2-4 hours.
   3b      recipe 4jobs, about 2 epochs from the start model (about 2.5 hours), then the eval suite (about 3-5 hours):
           the 289 set, the composed set by split / step path / gold split, 300 held-out wired job rows, 150 held-out
           wired-composed requests, 200 split rows with no sequence word, and your own requests (see below). The gate
-          says go, kill, or one more epoch (then about 1.2 hours more and the suite again).
+          says go, kill, or one more epoch (then about 1.2 hours more and the suite again). A model that passes a
+          gate (3b, 3c, 3d) is scored once more with other seeds (about 2-4 hours) and the gate is read again on
+          the mean of both runs, so one lucky run does not decide.
   3c      only after a 3b "go": the 3b model writes 8 answers to 6,000 job and state prompts, the reward check part
           (b) runs on those answers, the strictly right answers are kept, the failed ones become fix rows; the model
           also answers 3,000 long requests whole, and about 30% of the state rows are cut from those answers. Then
@@ -89,7 +92,9 @@ Options
   -Until 3a         stop after this stage (3a, audit, probe, 3b, 3c, 3d, final); run again without it to go on
   -Redo 3b          run this stage again and every stage after it (once: running the same line again continues;
                     to redo it once more, delete round3_results\redo_3b.txt)
-  -Restart          train a new 3jobs model in 3a even when one finished (once); the later stages follow it
+  -Restart          train a new 3jobs model in 3a even when one finished (once); the later stages follow it.
+                    Refused when 3a's 3jobs model is already installed (it would train from it). -Redo 3a then
+                    keeps 3a's scores (the only scores of the model before round 3) and redoes the split tests only.
   -NoInstall        score only, never install
   -SkipTrain        3a only: the split test and the report (no training, no later stage)
   -SkipSplitTest    3a: no split test (saves up to 4 hours)

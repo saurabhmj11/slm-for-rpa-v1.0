@@ -906,6 +906,10 @@ def score_flow(gold, text, ended=True, tokens=0):
     total = max(0.0, min(1.0, base - sum(pens.values())))
     out.update({k: round(v, 4) for k, v in terms.items()})
     out.update({"pen_" + k: round(v, 4) for k, v in pens.items()})
+    # diagnostics (plan D, reported only): the join edges reproduced, gold real steps of the flow's second half missed
+    half = G.real[len(G.real) // 2:]
+    out.update(glue_recall=round(sum(1 for e in glue if e in hit) / len(glue), 4) if glue else None,
+               second_half_missing=sum(1 for i in half if i not in g2a))
     out.update(total=round(total, 4), base=round(base, 4), V=V, r=r, vars_ok=bool(vok), aligned=m,
                actions=len(a_real), gold_actions=len(g_real), loops=A.loops, gold_loops=G.loops, duplicates=dup_n,
                edges=len(all_edges), edges_hit=len(hit), valid=bool(V), solved=bool(V and exact == 1.0))

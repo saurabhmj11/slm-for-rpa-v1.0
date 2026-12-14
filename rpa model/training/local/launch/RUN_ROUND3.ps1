@@ -6,10 +6,11 @@
 #   audit  reward_audit.py part (a): the gold must beat every single code corruption (blocking: no GPU work after
 #          it when it fails)
 #   probe  which model 3b starts from (round3_gate start: 3jobs when it held up, else the model before round 3), the
-#          4jobs data, 20% of it once with and once without plan-lite (recipe 4jobsprobe); the gate keeps G1 and
-#          picks plan-lite or not
-#   3b     recipe 4jobs (about 2 epochs) from the start model, the eval suite, the 3b gate (go / kill / one more
-#          epoch) and the step-path gate
+#          4jobs data, 20% of it once with and once without plan-lite (recipe 4jobsprobe); the gate keeps or kills G1
+#          and picks plan-lite or not
+#   3b     recipe 4jobs (about 2 epochs; G1 killed: without the wired job rows, G2-G4 kept) from the start model, the
+#          eval suite (a passing model scored again with other seeds, the gate read on the mean), the 3b gate (go /
+#          kill / one more epoch) and the step-path gate
 #   3c     (3b go) k=8 samples on 6k job and state prompts, reward_audit part (b) on them (blocking for 3d), strict
 #          keep, own-fix rows from the failures, retrain, eval suite, 3c gate
 #   3d     (only when loops or overrun persist after 3c and audit (b) passed) DPO (dpo_pc.py), eval suite, 3d gate
@@ -134,13 +135,13 @@ function Pack-Id([string]$pack) {
     if ($i) { return "$($i.model_id)|$($i.time)" }
     return ""
 }
-function Suite([string]$s, [string]$pack, [string]$dir, [string[]]$only) {
+function Suite([string]$s, [string]$pack, [string]$dir, [string[]]$only, [int]$seed = 0) {
     # the eval suite of one pack (round3_suite.py score); numbers.json is written only when every set finished and
     # is used again only while numbers_pack.json says it belongs to the pack as it is now (and the same sets)
     $nums = Join-Path $dir "numbers.json"
     $tie = Join-Path $dir "numbers_pack.json"
     $id = Pack-Id $pack
-    $sets = ($only -join ",")
+    $sets = ($only -join ",") + $(if ($seed) { "|seed $seed" } else { "" })
     $t = Read-Json $tie
     if ((Test-Path -LiteralPath $nums) -and $t -and $id -and "$($t.id)" -eq $id -and "$($t.sets)" -eq $sets) { return $nums }
     if (Test-Path -LiteralPath $nums) { Write-Host "the $s scores belong to another model: scoring again" -ForegroundColor Yellow }
@@ -150,11 +151,19 @@ function Suite([string]$s, [string]$pack, [string]$dir, [string[]]$only) {
     if (Test-Path -LiteralPath $EvalDir) { $a += @("--eval-dir", $EvalDir) }
     if ($Mine) { $a += @("--my-requests", $Mine) }
     if ($only) { $a += @("--only") + $only }
+    if ($seed) { $a += @("--seed-offset", "$seed") }
     $rc = Run-Py "suite_$s.txt" $a
     if ($rc -eq 4) { Stop-Run "the $s scoring did not finish (time limit). Run this script again to continue it." }
     if ($rc -ne 0 -or -not (Test-Path -LiteralPath $nums)) { Stop-Run "the $s scoring stopped (exit $rc). Run this script again to continue it." }
     Write-Json $tie @{ id = $id; pack = $pack; sets = $sets; time = (Get-Date -Format s) }
     return $nums
+}
+function Seed2([string]$s, [string]$pack, [string]$dir) {
+    # plan D "re-run any promising checkpoint with 2 seeds": a pack that passed its gate is scored again, steady, with
+    # other sampling seeds (the sampled sets; the greedy held-out rows would give the same answers), and its gate is
+    # read again on the mean of both runs (round3_gate --runs) -> the second run's numbers.json
+    Write-Step "$s`: the model passed its gate; scoring it again with other seeds (the gate is read on the mean of both runs)"
+    return (Suite "$s`_seed2" $pack $dir @("289", "step", "oracle", "wired_composed") 100000)
 }
 function Make-Pack([string]$model, [string]$pack, [string]$sftFrom, [string]$tok) {
     $a = @("training\local\round3_suite.py", "pack", "--model", $model, "--out", $pack, "--data", $Sft)
@@ -176,8 +185,16 @@ function Train-Stage([string]$s, [string]$name, [string]$recipe, [string]$startR
     if (-not $script:HasGpu) { $a += "--allow-cpu" }      # -CpuOnly: train_pc refuses the CPU unless told
     & $Py @a --check | Out-Host
     if ($LASTEXITCODE -ne 0) { Stop-Run "the $s check did not end with READY (see the lines marked ! above)" }
+    # --restart until train_pc has begun this run: started.json keeps the start time of the run that was in the run
+    # folder before (two trainings share one folder: probe plain / lite, 3b train / extra); while the folder's
+    # state.json still has that time (cut during the cool-down or before train_pc threw the old run away), the old
+    # run must never be continued as this one
     $started = Join-Path $d "started.json"
-    if (-not (Test-Path -LiteralPath $started)) { $a += "--restart"; Write-Json $started @{ time = (Get-Date -Format s) } }
+    $runSt = Read-Json (Join-Path $runDir "state.json")
+    $runBegan = if ($runSt -and $runSt.started) { "$($runSt.started)" } else { "" }
+    $s0 = Read-Json $started
+    if (-not $s0) { Write-Json $started @{ time = (Get-Date -Format s); old_run = $runBegan }; $s0 = Read-Json $started }
+    if (-not $runSt -or $runBegan -eq "$($s0.old_run)") { $a += "--restart" }
     Cool 120
     $rc = Run-Py "train_$s`_$name.txt" $a
     foreach ($f in "state.json", "train.log") {
@@ -333,6 +350,11 @@ $St0 = Read-Json (Join-Path $Rpa "local_run\refine3jobs\state.json")
 # 3a already installed its 3jobs model (an earlier kit): the installed model is round 3's own, never "the model before
 # round 3"; that one is in nanochat_base\old_model_<time> (the install moved it there), which the probe finds
 $After3a = $St0 -and $St0.installed -and ($null -ne $St0.start_step) -and ("$(Installed-Step)" -ne "$($St0.start_step)")
+# 3a's own 3jobs model is the one installed now (its run finished, was scored and installed: install_step = the
+# installed step). Its scores (eval_round3) are then the only scores of the model before round 3: never redone, as
+# scoring again would compare the 3jobs model with itself; and -Restart would train from the 3jobs model
+$Own3a = [bool]($St0 -and $St0.finished -and $St0.installed -and ($null -ne $St0.install_step) -and
+                ("$(Installed-Step)" -eq "$($St0.install_step)"))
 if (-not (Test-Path -LiteralPath $BackupDone) -and $After3a) {
     Write-Host "the installed model (step $(Installed-Step)) is 3a's 3jobs model: no backup of it as the model before round 3 (that one, step $($St0.start_step), is kept in nanochat_base\old_model_<time>)" -ForegroundColor Yellow
 } elseif (-not (Test-Path -LiteralPath $BackupDone)) {
@@ -376,7 +398,11 @@ if ($Redo) {
     else {
         Write-Host "-Redo $Redo`: stage $Redo and the stages after it run again" -ForegroundColor Yellow
         if ($Redo -eq "3a") {
-            foreach ($m2 in "done.txt", "done_noinstall.txt") { Remove-Item -LiteralPath (Join-Path $Out "eval_round3\$m2") -ErrorAction SilentlyContinue }
+            if ($Own3a) {
+                Write-Host "3a's 3jobs model is installed (step $(Installed-Step)): its scores against the model before round 3 (eval_round3) are kept; the split test and the oracle diagnostic run again" -ForegroundColor Yellow
+            } else {
+                foreach ($m2 in "done.txt", "done_noinstall.txt") { Remove-Item -LiteralPath (Join-Path $Out "eval_round3\$m2") -ErrorAction SilentlyContinue }
+            }
             foreach ($d in "local_run\eval_split_round3", "local_run\eval_split_oracle") {
                 Remove-Item -LiteralPath (Join-Path $Rpa $d) -Recurse -Force -ErrorAction SilentlyContinue
             }
@@ -394,6 +420,11 @@ $st = Read-Json $State
 $RestartMark = Join-Path $Out "round3_restarted.txt"
 $Restarted = $st -and $st.finished -and $st.started -and (Test-Path -LiteralPath $RestartMark) -and
              ((Get-Content -LiteralPath $RestartMark -Raw).Trim() -eq "$($st.started)")
+if ($Restart -and -not $Restarted -and $Own3a) {
+    Stop-Run ("-Restart: 3a's 3jobs model is installed (step $(Installed-Step)); a new 3jobs run would start from it, not " +
+              "from the model before round 3 (step $($St0.start_step)), and its scores would replace that model's. " +
+              "Run without -Restart (the probe already chooses between the 3jobs model and the model before round 3).")
+}
 if ($Restart -and -not $Restarted -and (Test-Path -LiteralPath (Stamp-File "3a"))) {
     Remove-Item -LiteralPath (Stamp-File "3a") -Force        # a new 3a run: every later stage follows it
 }
@@ -648,13 +679,16 @@ $Probe = Stage-Done "probe"
 if ($Probe -and (Stage-Wanted "3b") -and -not (Stage-Done "3b")) {
     Enter-Stage "3b"
     $B = Stage-Dir "3b"
-    if ($Probe.lever -ne "go") {
-        $null = Mark-Done "3b" @{ lever = "skipped"; why = "the probe killed G1 (wired job exact did not rise enough)" }
+    # plan D: a probe that kills G1 drops only the wired job rows (make_round3_data --no-g1: G1 share 0); the G2 split
+    # grammar, G3 state and G4 fix rows are still trained in 3b (and 3c)
+    $NoG1 = @(); if ($Probe.lever -eq "kill_g1") { $NoG1 = @("--no-g1") }
+    if ($Probe.lever -ne "go" -and $Probe.lever -ne "kill_g1") {
+        $null = Mark-Done "3b" @{ lever = "skipped"; why = "the probe gate said $($Probe.lever)" }
     } else {
         $lite = @(); if ($Probe.plan_lite) { $lite = @("--plan-lite") }
         if (-not (Test-Path -LiteralPath (Join-Path $B "train\trained.json"))) {
-            Write-Step "3b 1/4 the 4jobs data ($(if ($Probe.plan_lite) { 'plan-lite' } else { 'plan descriptions' }))"
-            $rc = Run-Py "data_4jobs.txt" (@("training\local\make_round3_data.py", "--stage", "4jobs", "--workers", "$Workers") + $lite)
+            Write-Step "3b 1/4 the 4jobs data ($(if ($Probe.plan_lite) { 'plan-lite' } else { 'plan descriptions' })$(if ($NoG1.Count) { '; G1 killed by the probe: no wired job rows' }))"
+            $rc = Run-Py "data_4jobs.txt" (@("training\local\make_round3_data.py", "--stage", "4jobs", "--workers", "$Workers") + $lite + $NoG1)
             if ($rc -ne 0) { Stop-Run "the 4jobs data step stopped (see above). Run this script again to continue it." }
         }
         Write-Step "3b 2/4 training recipe 4jobs from $($Probe.start) (about 2 epochs, about 2.5 hours; charger in, lid open)"
@@ -665,6 +699,11 @@ if ($Probe -and (Stage-Wanted "3b") -and -not (Stage-Done "3b")) {
             Write-Step "3b 3/4 the eval suite on the 3b model (289, composed split / step / oracle, held-out wired, split, your requests)"
             $n = Suite "3b" "$($t.pack)" (Join-Path $B "train\suite") @()
             $g = Gate "3b" (Join-Path $B "gate.json") @("--new", $n)
+            $n2 = ""
+            if ($g.lever -eq "go") {
+                $n2 = Seed2 "3b" "$($t.pack)" (Join-Path $B "train\suite_seed2")
+                $g = Gate "3b" (Join-Path $B "gate.json") @("--runs", "--new", $n, $n2)
+            }
             $pack = "$($t.pack)"; $gf = Join-Path $B "gate.json"
             if ($g.lever -eq "one_more_epoch") {
                 Write-Step "3b 3b/4 between the go and kill bars: one more epoch (about 1.2 hours), then its scores"
@@ -675,12 +714,19 @@ if ($Probe -and (Stage-Wanted "3b") -and -not (Stage-Done "3b")) {
                     $n = Suite "3b_extra" "$($t2.pack)" (Join-Path $B "extra\suite") @()
                     $gf = Join-Path $B "gate_extra.json"
                     $g = Gate "3b" $gf @("--new", $n, "--extra-epoch-done")
+                    $n2 = ""
+                    if ($g.lever -eq "go") {
+                        $n2 = Seed2 "3b_extra" "$($t2.pack)" (Join-Path $B "extra\suite_seed2")
+                        $g = Gate "3b" $gf @("--runs", "--new", $n, $n2, "--extra-epoch-done")
+                    }
                     $pack = "$($t2.pack)"
                 }
             }
             Write-Step "3b 4/4 the step-path gate"
-            $gs = Gate "step" (Join-Path $B "gate_step.json") @("--new", $n) -Soft     # incomplete: step stays off
-            $null = Mark-Done "3b" @{ lever = "$($g.lever)"; pack = $pack; gate = $gf; numbers = $n; step = "$($gs.lever)" }
+            $gsa = @("--runs", "--new", $n); if ($n2) { $gsa += $n2 }
+            $gs = Gate "step" (Join-Path $B "gate_step.json") $gsa -Soft     # incomplete: step stays off
+            $null = Mark-Done "3b" @{ lever = "$($g.lever)"; pack = $pack; gate = $gf; numbers = $n; numbers2 = $n2;
+                                      step = "$($gs.lever)"; g1 = ($Probe.lever -eq "go") }
         }
     }
 }
@@ -725,6 +771,7 @@ if ($S3b -and (Stage-Wanted "3c") -and -not (Stage-Done "3c")) {
             if (-not (Test-Path -LiteralPath (Join-Path $C "train\trained.json"))) {
                 Write-Step "3c 3/5 own-fix rows from the failed answers, state rows from the model's own long answers (the 4jobs data again with them; CPU)"
                 $lite = @(); if ($Probe.plan_lite) { $lite = @("--plan-lite") }
+                if ($Probe.lever -eq "kill_g1") { $lite += "--no-g1" }       # G1 stays killed in the 4rft replay
                 $ss = Join-Path $Rpa "train_data\rft\state_samples.jsonl"
                 if (Test-Path -LiteralPath $ss) { $lite += @("--state-samples", $ss) }
                 $rc = Run-Py "data_4jobs.txt" (@("training\local\make_round3_data.py", "--stage", "4jobs", "--workers", "$Workers",
@@ -738,9 +785,17 @@ if ($S3b -and (Stage-Wanted "3c") -and -not (Stage-Done "3c")) {
             } else {
                 Write-Step "3c 5/5 the eval suite on the 3c model, then the 3c gate"
                 $n = Suite "3c" "$($t.pack)" (Join-Path $C "train\suite") @()
-                $g = Gate "3c" (Join-Path $C "gate.json") @("--new", $n, "--ref", "$($S3b.numbers)")
+                $refs = @("$($S3b.numbers)"); if ($S3b.numbers2) { $refs += "$($S3b.numbers2)" }   # 3b's runs, averaged
+                $gca = @("--runs", "--new", $n, "--ref") + $refs
+                $g = Gate "3c" (Join-Path $C "gate.json") $gca
+                $n2 = ""
+                if ($g.lever -eq "keep") {
+                    $n2 = Seed2 "3c" "$($t.pack)" (Join-Path $C "train\suite_seed2")
+                    $gca = @("--runs", "--new", $n, $n2, "--ref") + $refs
+                    $g = Gate "3c" (Join-Path $C "gate.json") $gca
+                }
                 $null = Mark-Done "3c" @{ lever = "$($g.lever)"; pack = "$($t.pack)"; gate = (Join-Path $C "gate.json");
-                                          numbers = $n; run_3d = [bool]$g.run_3d; audit_b = $auditB }
+                                          numbers = $n; numbers2 = $n2; run_3d = [bool]$g.run_3d; audit_b = $auditB }
             }
         }
     }
@@ -772,8 +827,18 @@ if ($S3c -and (Stage-Wanted "3d") -and -not (Stage-Done "3d")) {
         Make-Pack $model (Join-Path $Dd "pack") "" (Join-Path $work "out\tokenizer")
         Write-Step "3d 2/2 the eval suite on the 3d model, then the 3d gate"
         $n = Suite "3d" (Join-Path $Dd "pack") (Join-Path $Dd "suite") @()
-        $g = Gate "3d" (Join-Path $Dd "gate.json") @("--new", $n, (Join-Path $work "dpo_report.json"), "--ref", "$($base.numbers)")
-        $null = Mark-Done "3d" @{ lever = "$($g.lever)"; pack = (Join-Path $Dd "pack"); gate = (Join-Path $Dd "gate.json"); numbers = $n }
+        $refs = @("$($base.numbers)"); if ($base.numbers2) { $refs += "$($base.numbers2)" }
+        $dr = Join-Path $work "dpo_report.json"
+        $gda = @("--runs", "--new", $n, $dr, "--ref") + $refs
+        $g = Gate "3d" (Join-Path $Dd "gate.json") $gda
+        $n2 = ""
+        if ($g.lever -eq "keep") {
+            $n2 = Seed2 "3d" (Join-Path $Dd "pack") (Join-Path $Dd "suite_seed2")
+            $gda = @("--runs", "--new", $n, $n2, $dr, "--ref") + $refs
+            $g = Gate "3d" (Join-Path $Dd "gate.json") $gda
+        }
+        $null = Mark-Done "3d" @{ lever = "$($g.lever)"; pack = (Join-Path $Dd "pack"); gate = (Join-Path $Dd "gate.json");
+                                  numbers = $n; numbers2 = $n2 }
     }
 }
 $S3d = Stage-Done "3d"

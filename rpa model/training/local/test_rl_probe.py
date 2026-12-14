@@ -23,11 +23,10 @@ class Skip(Exception):
 
 
 def skip(msg):
-    try:
+    if "pytest" in sys.modules:          # under pytest: its own skip (as a script: SKIP, not a failure)
         import pytest
         pytest.skip(msg)
-    except ImportError:
-        raise Skip(msg)
+    raise Skip(msg)
 
 
 def sc(total, recall, solved=False, join=None):

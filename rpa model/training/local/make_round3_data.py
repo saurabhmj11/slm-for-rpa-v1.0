@@ -609,10 +609,14 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
     rows = {FILES4[k][1]: put_in_place(work4, sft, k, FILES4, TRAIN_OF4, lite) for k in names}
     base = base_plan_lite(sft, a.plan_lite)
     g = {"G1": mix.get("G1", T.REFINE4_G["G1"]), "G2": mix.get("G2", T.REFINE4_G["G2"])}
-    (sft / T.MIX4_FILE).write_text(json.dumps(dict(g, oracle=str(oracle) if mix else None, plan_lite=a.plan_lite),
-                                              indent=1), encoding="utf-8")
+    no_g1 = bool(getattr(a, "no_g1", False))
+    if no_g1:                        # the probe killed G1: its rows stay made (held-out sets, fix golds), not trained
+        g["G1"] = 0.0
+        MB.log("   G1 killed by the probe: the wired job rows are not trained (share 0); G2-G4 as planned")
+    (sft / T.MIX4_FILE).write_text(json.dumps(dict(g, oracle=str(oracle) if mix else None, plan_lite=a.plan_lite,
+                                                   no_g1=no_g1), indent=1), encoding="utf-8")
     fin = rec_d / "finish.json"
-    man = {"stage": STAGE4, "rows4": a.rows4, "counts": n, "mix": g, "oracle_advice": bool(mix),
+    man = {"stage": STAGE4, "rows4": a.rows4, "counts": n, "mix": g, "oracle_advice": bool(mix), "no_g1": no_g1,
            "plan_lite": a.plan_lite, "plan_lite_base": base, "records": records, "rows": rows,
            "render": {k: render_counts(work4, k) for k in names},
            "fix_sources": json.loads(fin.read_text(encoding="utf-8")) if fin.exists() else {},
@@ -647,6 +651,8 @@ def main(argv=None):
                                                              f"{T.PLAN_LITE_KEEP:.0%}".replace("%", "%%") + " of the base rows)")
     ap.add_argument("--oracle-summary", default=None, help="4jobs: score_split.py --oracle's summary.json (default "
                                                            f"{ORACLE_SUMMARY}); its advice moves G1 / G2")
+    ap.add_argument("--no-g1", action="store_true", help="4jobs: the probe killed G1 (plan D): the wired job rows "
+                                                         "are not trained (G1 share 0 in the mix file); G2-G4 stay")
     a = ap.parse_args(argv)
     t0 = time.time()
     rpa = Path(a.rpa)

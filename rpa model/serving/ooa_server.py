@@ -54,7 +54,7 @@ class Policy:
     local_retries: int = 2
     max_clauses_local: int = 6           # longer / more complex requests go to the cloud straight away ...
     local_first: bool = False            # ... unless this is on: our own model tries every request first
-    cloud_model: str = "claude-sonnet-5-5"
+    cloud_model: str = ""                # the escalation model's name (or OOA_CLOUD_MODEL); none is built in
     cloud_max_tokens: int = 6000
     log_dir: str = "ooa_logs"
     # escalation to any OpenAI-compatible endpoint instead of the Anthropic API (off unless allow_escalation is on)
@@ -1977,6 +1977,8 @@ class CloudBackend:
         import urllib.request
         if not self.key:
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        if not self.model:
+            raise RuntimeError("no escalation model set (policy cloud_model or OOA_CLOUD_MODEL)")
         body = json.dumps({"model": self.model, "max_tokens": self.max_tokens, "system": system,
                            "messages": [{"role": "user", "content": user}]}).encode()
         req = urllib.request.Request(self.url, body, {"x-api-key": self.key, "anthropic-version": "2023-06-01",
@@ -2021,7 +2023,7 @@ def make_cloud(policy):
     if policy.escalate_url:
         return OpenAICompatBackend(policy.escalate_url, policy.escalate_model or "default", policy.escalate_key_env,
                                    policy.cloud_max_tokens)
-    return CloudBackend(policy.cloud_model, policy.cloud_max_tokens)
+    return CloudBackend(policy.cloud_model or os.environ.get("OOA_CLOUD_MODEL", ""), policy.cloud_max_tokens)
 
 
 MODEL_ID = "ooa-assistant"

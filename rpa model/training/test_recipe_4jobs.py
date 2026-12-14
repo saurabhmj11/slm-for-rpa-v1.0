@@ -153,7 +153,8 @@ def test_4jobs_run_shape_and_marks():
     r = P.RECIPES["4jobs"]
     b = T.budget(r["steps"], P.TOKENS_PER_STEP)
     assert 120e6 <= b <= 160e6                                       # about 140M tokens (2 epochs of ~75k rows)
-    assert r["keep_best"] and r["chunks"] >= 4 and r["lr"] == P.RECIPES["2e2"]["lr"]   # the round-2 lr
+    assert r["chunks"] >= 4 and r["lr"] == P.RECIPES["2e2"]["lr"]   # the round-2 lr
+    assert not r["keep_best"]          # plan D: never pick a chunk by bpb (the last chunk; the suite and gates judge)
     pr = P.RECIPES["4jobsprobe"]
     assert 0.15 <= pr["steps"] / r["steps"] / 0.5 <= 0.25            # about 20% of the data, once
     assert "--stage 4jobs" in P.RECIPE_DATA["4jobs"]
@@ -288,7 +289,7 @@ def test_4rft_plan_for_local_needs_its_files_and_train_pc_marks_split_and_step()
         assert {"rft_train.jsonl", "own_fix_train.jsonl"} <= set(T.recipe_missing(st, "4rft"))
         assert any(l.startswith("! recipe 4rft") for l in lines)
     r = P.RECIPES["4rft"]
-    assert r["epoch"] and r["keep_best"] and r["lr"] == P.RECIPES["rft"]["lr"]
+    assert r["epoch"] and not r["keep_best"] and r["lr"] == P.RECIPES["rft"]["lr"]
     assert "4rft" in T.SPLIT_RECIPES and "4rft" in T.STEP_RECIPES and "4rft" in T.REFINE4RFT_RECIPES
     m = P.mark_split_task({}, "4rft")["ooa_local"]
     assert m == {"recipe": "4rft", "split_task": True, "step_task": True}
@@ -345,6 +346,31 @@ def test_make_round3_data_help_works():
     r = subprocess.run([sys.executable, str(HERE / "local" / "make_round3_data.py"), "--help"], capture_output=True,
                        text=True, timeout=120)
     assert r.returncode == 0 and "35%" in r.stdout, r.stderr[-400:]
+
+
+def test_a_probe_that_kills_g1_drops_only_the_wired_job_rows():
+    """plan D probe gate: kill G1 leaves the wired job rows out (G1 share 0, not even in the replay); G2-G4 and the
+    base replay are still trained, in 3b (4jobs) and in 3c (4rft)."""
+    with tempfile.TemporaryDirectory() as d:
+        Path(d, T.MIX4_FILE).write_text(json.dumps({"G1": 0.0, "G2": 0.10, "no_g1": True}), encoding="utf-8")
+        assert T.read_mix4(d) == {"G1": 0.0, "G2": 0.10}
+        Path(d, T.MIX4_FILE).write_text(json.dumps({"G1": 0.0, "G2": 0.0}), encoding="utf-8")
+        assert T.read_mix4(d) == {"G1": 0.0}                       # G2 0 is not a share (the plan's then)
+    b = T.budget(P.RECIPES["4jobs"]["steps"], P.TOKENS_PER_STEP)
+    v, st = T.plan_refine4(STATS, b, {"G1": 0.0})
+    assert "wired_jobs_train.jsonl" not in v and "wired_jobs_train.jsonl" not in st
+    for n in ("grammar_split_train.jsonl", "state_train.jsonl", "own_fix_train.jsonl", "split_train.jsonl"):
+        assert v.get(n, 0) > 0, n
+    tok = sum(v[n] * st[n][0] * st[n][1] for n in v)
+    assert abs(tok - b) / b < 0.02                                  # the same budget, spread over G2-G4 and the base
+    v0, st0 = T.plan_refine4(STATS, b)
+    assert v["state_train.jsonl"] >= v0["state_train.jsonl"]
+    steps = T.epoch_steps(RFT_STATS, P.TOKENS_PER_STEP, {"G1": 0.0})
+    vr, str_ = T.plan_refine4rft(RFT_STATS, T.budget(steps, P.TOKENS_PER_STEP), {"G1": 0.0})
+    assert "wired_jobs_train.jsonl" not in vr and vr.get("rft_train.jsonl", 0) >= 1.0 and vr.get("state_train.jsonl")
+    # make_round3_data --no-g1 writes the G1 share 0 into the mix file (its parser takes the flag)
+    src = (HERE / "local" / "make_round3_data.py").read_text(encoding="utf-8")
+    assert '"--no-g1"' in src and 'g["G1"] = 0.0' in src and "no_g1=no_g1" in src
 
 
 if __name__ == "__main__":

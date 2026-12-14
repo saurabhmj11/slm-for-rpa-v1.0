@@ -863,7 +863,7 @@ def plan_refine4rft(stats, budget_tokens, mix=None):
     (REFINE4_DROP never)."""
     mix = mix or {}
     named = refine4rft_shares(mix.get("G1"), mix.get("G2"))
-    stats = {n: s for n, s in stats.items() if n in named and n not in REFINE4_DROP}
+    stats = {n: s for n, s in stats.items() if named.get(n, 0) > 0 and n not in REFINE4_DROP}
     shares = row_token_shares(stats, named, 1.0)
     return plan_topup(stats, budget_tokens, shares, 0.0, max_views=REFINE2B_MAX_VIEWS, min_views=REFINE4RFT_MIN_VIEWS), stats
 
@@ -901,13 +901,17 @@ def refine4_shares(g1=None, g2=None):
 
 
 def read_mix4(sft_dir):
-    """{"G1", "G2"} written by make_round3_data --stage 4jobs (MIX4_FILE), or {} (the plan's shares)."""
+    """{"G1", "G2"} written by make_round3_data --stage 4jobs (MIX4_FILE), or {} (the plan's shares). G1 may be 0:
+    the probe killed G1 (--no-g1), so the wired job rows are not trained."""
     try:
         with open(os.path.join(sft_dir, MIX4_FILE), encoding="utf-8") as f:
             d = json.load(f)
     except (OSError, ValueError):
         return {}
-    return {k: float(d[k]) for k in ("G1", "G2") if isinstance(d.get(k), (int, float)) and 0 < d[k] < 1}
+    if not isinstance(d, dict):
+        return {}
+    return {k: float(d[k]) for k in ("G1", "G2") if isinstance(d.get(k), (int, float)) and not isinstance(d[k], bool)
+            and (0 <= d[k] < 1 if k == "G1" else 0 < d[k] < 1)}
 
 
 def row_token_shares(stats, row_shares, total=1.0):
@@ -921,8 +925,10 @@ def plan_refine4(stats, budget_tokens, mix=None):
     """(views, stats used) for a 4jobs round: REFINE4_DROP files left out, the row shares (refine4_shares with the
     oracle mix) as token shares, REFINE4_REPLAY for the rest, at most REFINE2B_MAX_VIEWS views per row."""
     mix = mix or {}
-    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
-    shares = row_token_shares(stats, refine4_shares(mix.get("G1"), mix.get("G2")), 1.0 - REFINE4_REPLAY)
+    named = refine4_shares(mix.get("G1"), mix.get("G2"))
+    # a part whose share is 0 (G1 killed by the probe) is left out, not read in the replay
+    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP and named.get(n, 1) > 0}
+    shares = row_token_shares(stats, named, 1.0 - REFINE4_REPLAY)
     return plan_topup(stats, budget_tokens, shares, REFINE4_REPLAY, max_views=REFINE2B_MAX_VIEWS), stats
 
 

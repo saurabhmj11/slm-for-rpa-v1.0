@@ -715,6 +715,126 @@ def test_3c_retrains_with_4rft_and_feeds_the_long_answers_to_the_state_rows():
     assert m["ooa_local"]["split_task"] is True and m["ooa_local"]["step_task"] is True
 
 
+def test_a_probe_that_kills_g1_still_trains_3b_without_the_wired_job_rows():
+    # plan D: "kill G1" drops G1 only; 3b (and 3c's data step) run with make_round3_data --no-g1, G2-G4 trained
+    b = _block('Enter-Stage "3b"', "$S3b = ")
+    assert '$NoG1 = @(); if ($Probe.lever -eq "kill_g1") { $NoG1 = @("--no-g1") }' in b
+    assert 'if ($Probe.lever -ne "go" -and $Probe.lever -ne "kill_g1")' in b
+    assert "+ $lite + $NoG1)" in b and b.index("$NoG1") < b.index('Train-Stage "3b" "train" "4jobs"')
+    assert "the probe killed G1" not in PS1
+    c = _block('Enter-Stage "3c"', "$S3c = ")
+    assert 'if ($Probe.lever -eq "kill_g1") { $lite += "--no-g1" }' in c and c.index("--no-g1") < c.index("make_round3_data.py")
+    r = parse_with("training/local/make_round3_data.py", ["--stage", "4jobs", "--workers", "2", "--plan-lite", "--no-g1"])
+    assert r.get("ok") and r["ns"]["no_g1"] is True, r
+    sys.path.insert(0, str(HERE))
+    import round3_gate as G
+    lever, _why, _x = G.gate_probe({"wired_job_exact_pct": 2.0}, {"wired_job_exact_pct": 7.0, "s289": 100})
+    assert lever == "kill_g1"
+    assert "only they are left out" in README
+
+
+def test_redo_3a_and_restart_keep_the_scores_of_the_model_before_round3():
+    # on the real PC (3a's 3jobs model installed as step 20000): -Redo 3a keeps eval_round3 (the only scores of 2e2),
+    # -Restart is refused (a new 3jobs run would start from the 3jobs model)
+    with tempfile.TemporaryDirectory() as t:
+        rpa, state, out, backup, split, st = _pc_after_3a(Path(t))
+        st = json.loads(state.read_text(encoding="utf-8"))
+        installed = max(int(f.stem[6:]) for f in (rpa / "nanochat_base/chatsft_checkpoints/d8").glob("model_*.pt"))
+        own3a = bool(st.get("finished") and st.get("installed") and st.get("install_step") is not None
+                     and str(installed) == str(st["install_step"]))
+        assert own3a and installed == 20000                         # the condition holds on the real files
+    own = _block("$Own3a = [bool]", "if (-not (Test-Path -LiteralPath $BackupDone)")
+    for need in ("$St0.finished", "$St0.installed", "$St0.install_step", "Installed-Step"):
+        assert need in own, need
+    redo = _block('if ($Redo -eq "3a") {', 'Remove-Item -LiteralPath (Stage-Dir $Redo)')
+    assert redo.index("if ($Own3a)") < redo.index("} else {") < redo.index('"done.txt", "done_noinstall.txt"')
+    assert "eval_split_round3" in redo                               # the split tests still run again
+    rs = _block("$Restarted = ", "$Done3a = Stage-Done")
+    assert "if ($Restart -and -not $Restarted -and $Own3a) {" in rs and "Stop-Run" in rs
+    assert rs.index("$Own3a") < rs.index('Remove-Item -LiteralPath (Stamp-File "3a")')
+    assert "Refused when 3a's 3jobs model is already installed" in README
+
+
+def test_train_stage_never_continues_the_previous_run_of_its_folder():
+    ts = _block("function Train-Stage", "function Gate")
+    # started.json keeps the start time of the run that was in the folder; --restart until state.json has another
+    assert "old_run = $runBegan" in ts and '$runBegan -eq "$($s0.old_run)"' in ts
+    assert 'if (-not $runSt -or $runBegan -eq "$($s0.old_run)") { $a += "--restart" }' in ts
+    assert ts.index("$runSt = Read-Json") < ts.index("Cool 120") < ts.index('Run-Py "train_')
+    assert 'if (-not (Test-Path -LiteralPath $started)) { $a += "--restart"' not in ts
+    # the shared folders the check is for
+    assert PS1.count('Train-Stage "probe" "plain" "4jobsprobe"') == 1 and 'Train-Stage "probe" "lite" "4jobsprobe"' in PS1
+    assert 'Train-Stage "3b" "extra" "4jobs"' in PS1 and 'Train-Stage "3b" "train" "4jobs"' in PS1
+
+
+def test_passing_checkpoints_are_scored_again_with_other_seeds():
+    sd = _block("function Seed2", "function Make-Pack")
+    assert '"--seed-offset"' not in sd and "100000" in sd and '@("289", "step", "oracle", "wired_composed")' in sd
+    su = _block("function Suite", "function Seed2")
+    assert 'if ($seed) { $a += @("--seed-offset", "$seed") }' in su and '"|seed $seed"' in su
+    b = _block('Enter-Stage "3b"', "$S3b = ")
+    assert b.index('if ($g.lever -eq "go") {') < b.index('Seed2 "3b"') < b.index('"one_more_epoch"')
+    assert '@("--runs", "--new", $n, $n2)' in b and 'Seed2 "3b_extra"' in b and "numbers2 = $n2" in b
+    c = _block('Enter-Stage "3c"', "$S3c = ")
+    assert 'if ($g.lever -eq "keep") {' in c and 'Seed2 "3c"' in c and "$S3b.numbers2" in c and '"--runs"' in c
+    d = _block('Enter-Stage "3d"', "$S3d = ")
+    assert 'Seed2 "3d"' in d and "$base.numbers2" in d and '"--runs"' in d
+    r = parse_with("training/local/round3_suite.py", ["score", "--pack", "P", "--out", "O", "--only", "289", "step",
+                                                       "--seed-offset", "100000"])
+    assert r.get("ok") and r["ns"]["seed_offset"] == 100000 and r["ns"]["only"] == ["289", "step"], r
+    # the gate on the mean of both runs; the DPO report's pair accuracy still read with --runs
+    sys.path.insert(0, str(HERE))
+    import round3_gate as G
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        n1 = {"s289": 104, "composed_split": 26, "composed_n": 150, "loops": 3, "actions_per_needed": 1.1,
+              "short_solved": 80, "heldout_mean_r": 0.6}
+        n2 = {"s289": 100, "composed_split": 20, "composed_n": 150, "loops": 3, "short_solved": 79}
+        ref = {"s289": 103, "composed_split": 20, "composed_n": 150, "loops": 3, "short_solved": 80}
+        for k, v in (("n1", n1), ("n2", n2), ("ref", ref)):
+            (t / f"{k}.json").write_text(json.dumps(v), encoding="utf-8")
+        (t / "dpo.json").write_text(json.dumps({"stage": "3d", "heldout": {"pair_accuracy": 0.8}}), encoding="utf-8")
+        g = t / "g.json"
+        G.main(["stage", "3c", "--runs", "--new", str(t / "n1.json"), "--ref", str(t / "ref.json"), "--out", str(g)])
+        assert json.loads(g.read_text(encoding="utf-8"))["lever"] == "keep"         # +6 on one run
+        G.main(["stage", "3c", "--runs", "--new", str(t / "n1.json"), str(t / "n2.json"), "--ref", str(t / "ref.json"),
+                "--out", str(g)])
+        rep = json.loads(g.read_text(encoding="utf-8"))
+        assert rep["lever"] == "kill" and rep["new"]["composed_split"] == 23, rep     # +3 on the mean: not kept
+        G.main(["stage", "3d", "--runs", "--new", str(t / "n1.json"), str(t / "dpo.json"), "--ref", str(t / "ref.json"),
+                "--out", str(g)])
+        rep = json.loads(g.read_text(encoding="utf-8"))
+        assert rep["new"]["heldout_pair_accuracy"] == 0.8 and rep["new"]["s289"] == 104, rep
+
+
+def test_real_step_of_a_last_chunk_and_the_4jobs_recipes_never_pick_by_bpb():
+    with tempfile.TemporaryDirectory() as t:
+        run = Path(t) / "refine4jobsprobe"
+        chunk = _fake_model(run / "chunks" / "chunk_001", 215, {})
+        (run / "state.json").write_text(json.dumps({"result": str(chunk), "install_step": 18430}), encoding="utf-8")
+        assert S.real_step(chunk, 215) == 18430
+        best = _fake_model(run / "best", 500, {})
+        (run / "state.json").write_text(json.dumps({"result": str(best), "install_step": 20000}), encoding="utf-8")
+        assert S.real_step(best, 500) == 20000 and S.real_step(chunk, 215) == 215       # not that run's result
+    sys.path.insert(0, str(HERE))
+    import train_pc as P
+    for r in ("4jobs", "4rft", "4jobsprobe"):           # plan D: keep-best never by bpb (the last chunk)
+        assert P.RECIPES[r]["keep_best"] is False, r
+
+
+def test_wired_job_diagnostics_are_reported():
+    j = S.job_numbers([{"R": 1.0, "exact": 1.0, "wire": 1.0, "V": 1, "glue_recall": 1.0, "second_half_missing": 0,
+                        "actions": 4, "gold_actions": 4, "ended": True},
+                       {"R": 0.5, "exact": 0.0, "wire": 0.5, "V": 0, "glue_recall": 0.5, "second_half_missing": 2,
+                        "actions": 3, "gold_actions": 4, "ended": False},
+                       {"R": 0.2, "exact": 0.0, "wire": 0.0, "V": 0}])
+    assert j["wired_glue_recall"] == 0.75 and j["wired_second_half_miss_pct"] == 50.0
+    assert j["wired_actions_per_needed"] == 0.875 and abs(j["wired_not_ended_pct"] - 33.33) < 0.01
+    import reward_v4 as V
+    src = Path(V.__file__).read_text(encoding="utf-8")
+    assert "glue_recall=" in src and "second_half_missing=" in src
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

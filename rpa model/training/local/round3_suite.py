@@ -127,11 +127,13 @@ def real_step(model, step, meta=None):
     """The step a model folder's model really is (the step it is installed as): train_pc's run state beside it
     (model = the run's result; install_step = the start model's step + the steps of the kept chunks: its own file is
     named by the chunk's step, e.g. 500 for a 3jobs model installed as 20000), else the meta's install_step (dpo_pc,
-    packs), else the file's step (installed models and their backups are named by their real step)."""
-    st = read_json(Path(model).parent / "state.json", {}) or {}
-    if isinstance(st, dict) and st.get("result") and _same_path(st["result"], model) and \
-            isinstance(st.get("install_step"), int) and st["install_step"] > 0:
-        return st["install_step"]
+    packs), else the file's step (installed models and their backups are named by their real step). The run
+    folder is the model's parent (keep-best: <run>/best) or its grandparent (the last chunk: <run>/chunks/chunk_<k>)."""
+    for run in (Path(model).parent, Path(model).parent.parent):
+        st = read_json(run / "state.json", {}) or {}
+        if isinstance(st, dict) and st.get("result") and _same_path(st["result"], model) and \
+                isinstance(st.get("install_step"), int) and st["install_step"] > 0:
+            return st["install_step"]
     m = meta if isinstance(meta, dict) else {}
     if isinstance(m.get("install_step"), int) and not isinstance(m.get("install_step"), bool) and m["install_step"] > 0:
         return m["install_step"]
@@ -355,6 +357,8 @@ def gen_rows(rpa, pack, recs, out_f, kind, log=print):
                         sc = {"total": 0.0, "label": "unreadable: " + str(ex_)[:60]}
                     row = {"i": i, "R": round(float(sc.get("total") or 0.0), 4),
                            "exact": float(sc.get("exact") or 0.0), "wire": sc.get("wire"), "V": sc.get("V"),
+                           "glue_recall": sc.get("glue_recall"), "second_half_missing": sc.get("second_half_missing"),
+                           "actions": sc.get("actions"), "gold_actions": sc.get("gold_actions"),
                            "loops_off": sc.get("loops") != sc.get("gold_loops"), "ended": ended,
                            "label": sc.get("label"), "text": text[:600]}
                     fo.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -372,7 +376,32 @@ def job_numbers(rows):
             "heldout_mean_r": round(sum(r.get("R", 0.0) for r in rows) / n, 4),
             "wired_mean_wire": round(sum(wires) / len(wires), 4) if wires else None,
             "wired_v_ok_pct": round(100.0 * sum(r.get("V") == 1 for r in rows) / n, 2),
-            "wired_loops_off": sum(bool(r.get("loops_off")) for r in rows)}
+            "wired_loops_off": sum(bool(r.get("loops_off")) for r in rows),
+            # plan D's diagnostics (report only): join (glue) edge recall, rows that miss a step of the gold's second
+            # half, real actions written per real action needed, answers that did not end
+            "wired_glue_recall": _mean([r.get("glue_recall") for r in rows]),
+            "wired_second_half_miss_pct": _pct([r.get("second_half_missing") for r in rows]),
+            "wired_actions_per_needed": (round(sum(r["actions"] for r in rows if _isnum(r.get("actions"))
+                                                   and _isnum(r.get("gold_actions")))
+                                               / max(1, sum(r["gold_actions"] for r in rows if _isnum(r.get("actions"))
+                                                            and _isnum(r.get("gold_actions")))), 3)
+                                         if any(_isnum(r.get("gold_actions")) for r in rows) else None),
+            "wired_not_ended_pct": round(100.0 * sum(r.get("ended") is False for r in rows) / n, 2)}
+
+
+def _isnum(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _mean(vals):
+    vals = [float(v) for v in vals if _isnum(v)]
+    return round(sum(vals) / len(vals), 4) if vals else None
+
+
+def _pct(counts):
+    """Share (%) of the rows with a count > 0, over the rows that have the count (None without any)."""
+    vals = [v for v in counts if _isnum(v)]
+    return round(100.0 * sum(v > 0 for v in vals) / len(vals), 2) if vals else None
 
 
 def split_numbers(rows):
@@ -421,6 +450,9 @@ def score_main(a):
     import score_split as SS
     out = Path(a.out)
     key = pack_key(a.pack) + [a.eval_dir or "-", a.my_requests or "-"]
+    seed = int(getattr(a, "seed_offset", 0) or 0)
+    if seed:                               # another steady run with other sampling seeds (plan D: 2 seeds)
+        key.append(f"seed {seed}")
     stamp = read_json(out / "suite_stamp.json")
     if stamp != key:                       # answers of another checkpoint are never reused
         if out.exists():
@@ -430,10 +462,12 @@ def score_main(a):
         write_json(out / "suite_stamp.json", key)
     (out / "numbers.json").unlink(missing_ok=True)
     info = pack_info(a.pack)
-    steady = {"OOA_STEADY": "1"}
+    steady = {"OOA_STEADY": "1", "OOA_SEED_OFFSET": str(seed)}
     rows, comp, wc = suite_rows(rpa, a.eval_dir)
     print(f"== round 3 eval suite: {a.pack} (step {info.get('step')}), out {out}", flush=True)
     nums, unfinished = {"pack": str(a.pack), "step": info.get("step"), "recipe": info.get("recipe")}, []
+    if seed:
+        nums["seed_offset"] = seed
     sets = a.only or ["289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests"]
 
     if "289" in sets:
@@ -460,7 +494,7 @@ def score_main(a):
             jobs_f = out / "oracle_jobs.json"
             write_json(jobs_f, table)
             root, d8, cat, ex = pack_paths(a.pack)
-            old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SPLIT", "OOA_STEP")}
+            old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP")}
             os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
             try:
                 res = SS.run_oracle_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context",
@@ -670,6 +704,8 @@ def build_parser():
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--threads", type=int, default=0)
     p.add_argument("--only", nargs="*", default=None)
+    p.add_argument("--seed-offset", type=int, default=0, help="OOA_SEED_OFFSET for the sampled sets: a second steady "
+                                                               "run of a passing checkpoint with other seeds (plan D)")
     p = sub.add_parser("numbers")
     p.add_argument("--scores", nargs="+", required=True)
     p.add_argument("--out", required=True)

@@ -125,17 +125,19 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            # the model's own fix rows (make_round3_data.py --stage 4jobs, sft_setup.refine4_shares): about 2 epochs of
            # the ~75k-row mix (about 140M tokens) at the round-2 lr, from the start model the kit passes (--start: the
            # 3jobs model when it held up, else 2e2), 6 chunks, validation adds the held-out wired job and no-sequence-
-           # word split rows (OOA_VAL_4JOBS), best chunk kept
-           "4jobs": {"steps": 4300, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": True, "eval_rows": 192},
+           # word split rows (OOA_VAL_4JOBS, reported only). The LAST chunk is the result: plan D "keep-best uses the
+           # held-out mean v4 R ... never bpb" (bpb does not predict the score, 2d), so no chunk is picked by bpb and
+           # no "no result" is declared by it; the kit's eval suite and gates judge the model
+           "4jobs": {"steps": 4300, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": False, "eval_rows": 192},
            # 4jobsprobe (plan C2): the same mix, about 20% of it once (one run with plan-lite data, one without)
            "4jobsprobe": {"steps": 430, "chunks": 2, "lr": 0.08, "warmup_chunks": 1, "keep_best": False,
                           "eval_rows": 192},
            # 4rft (round 3 stage 3c retrain, plan C step 4): the kept answers 40%, own-fix rows 20%, 4jobs replay 40%
            # (sft_setup.plan_refine4rft), ONE epoch: the step count is what reads each kept row once
            # (sft_setup.epoch_steps, from the data; "steps" is only the fallback when the kept rows are not there yet),
-           # rft's gentle lr, 3 chunks, best chunk kept; its model keeps the split and step marks (it reads the 4jobs
-           # split / job / state rows again), validation as 4jobs
-           "4rft": {"steps": 300, "epoch": True, "chunks": 3, "lr": 0.04, "warmup_chunks": 1, "keep_best": True,
+           # rft's gentle lr, 3 chunks, the last chunk kept (never picked by bpb, as 4jobs); its model keeps the split
+           # and step marks (it reads the 4jobs split / job / state rows again), validation as 4jobs (reported only)
+           "4rft": {"steps": 300, "epoch": True, "chunks": 3, "lr": 0.04, "warmup_chunks": 1, "keep_best": False,
                     "eval_rows": 192}}
 # the data step that makes a recipe's own files (train_pc --check names it when they are missing)
 RECIPE_DATA = {"3jobs": "make_round3_data.py", "4jobs": "make_round3_data.py --stage 4jobs",

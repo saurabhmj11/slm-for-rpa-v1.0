@@ -5,6 +5,6 @@
   "allow_training_on_data": false,
   "local_retries": 2,
   "max_clauses_local": 6,
-  "cloud_model": "claude-sonnet-5-5",
+  "cloud_model": "",
   "log_dir": "ooa_logs"
 }
