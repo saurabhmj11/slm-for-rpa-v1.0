@@ -5,11 +5,11 @@
  "chunks": 4,
  "seq": 4096,
  "device_batch": 1,
- "start": "C:\\Users\\SAURABH\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\nanochat_base",
+ "start": "C:\\Users\\owner\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\nanochat_base",
  "start_step": 18000,
  "lr": 0.04,
  "smoltalk": 0,
- "data": "C:\\Users\\SAURABH\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\train_data\\sft_render",
+ "data": "C:\\Users\\owner\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\train_data\\sft_render",
  "data_sig": "de5f8a8844eb",
  "views": {
   "beginner_train.jsonl": 0.185,
@@ -50,7 +50,7 @@
  },
  "done": 4,
  "started": "2026-12-12 16:16",
- "tokenizer": "C:\\Users\\SAURABH\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\nanochat_base\\tokenizer",
+ "tokenizer": "C:\\Users\\owner\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\nanochat_base\\tokenizer",
  "seed": 7239501,
  "data_order": "one_stream",
  "data_cursor": 79715,
@@ -79,7 +79,7 @@
  "best": {
   "chunk": 3,
   "val": 0.0229,
-  "dir": "C:\\Users\\SAURABH\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\local_run\\refine3jobs\\best"
+  "dir": "C:\\Users\\owner\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\local_run\\refine3jobs\\best"
  },
  "seconds_per_step": [
   2.45,
@@ -87,5 +87,5 @@
   2.46,
   2.46
  ],
- "result": "C:\\Users\\SAURABH\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\local_run\\refine3jobs\\best"
+ "result": "C:\\Users\\owner\\Documents\\v7_kit\\v7_laptop_kit\\rpa model\\local_run\\refine3jobs\\best"
 }
