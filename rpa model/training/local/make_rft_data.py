@@ -598,6 +598,31 @@ def state_samples(a, work, root, prompt_fn, model, stamp, log=MB.log):
     return n
 
 
+def record_key(p, rpa):
+    """A record file as the same on every machine: its path inside "rpa model" with "/" (the PC kit passes absolute
+    Windows paths, a notebook paths relative to "rpa model"), else the path as given."""
+    s = str(p).replace("\\", "/")
+    parts = [x for x in s.split("/") if x and x != "."]
+    if "rpa model" in parts:
+        return "/".join(parts[len(parts) - parts[::-1].index("rpa model"):])
+    try:
+        return Path(p).resolve().relative_to(Path(rpa).resolve()).as_posix()
+    except (ValueError, OSError):
+        return "/".join(parts) if not Path(p).is_absolute() else s
+
+
+def same_meta(old, new, rpa):
+    """requests_meta.json: the same --n, seed, kind and record files (wherever "rpa model" is on this machine), so a
+    run moved between the PC and a notebook keeps its requests and the answers already written."""
+    try:
+        o, n = json.loads(old), json.loads(new)
+    except ValueError:
+        return False
+    key = (lambda m: (m.get("n"), m.get("seed"), bool(m.get("prompts")),
+                      [record_key(f, rpa) for f in m.get("records") or []]))
+    return key(o) == key(n)
+
+
 def file_id(p):
     p = Path(p)
     st = p.stat()
@@ -651,7 +676,7 @@ def main(argv=None):
     req_f = work / "requests.jsonl"
     meta_f = work / "requests_meta.json"
     meta = json.dumps({"n": a.n, "seed": a.seed, "records": [str(f) for f in files], "prompts": bool(a.prompts)})
-    if req_f.exists() and (not meta_f.exists() or meta_f.read_text(encoding="utf-8") != meta):
+    if req_f.exists() and (not meta_f.exists() or not same_meta(meta_f.read_text(encoding="utf-8"), meta, rpa)):
         req_f.unlink()                    # another --n or other record files: pick again (old answers go too)
     if not req_f.exists():
         if a.prompts:

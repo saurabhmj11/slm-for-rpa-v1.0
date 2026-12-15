@@ -272,10 +272,18 @@ def dpo_loss_torch(pc, pr, rc, rr, nll_c, beta=BETA, nll=NLL_WEIGHT):
     return -Fn.logsigmoid(margin) + nll * nll_c, margin
 
 
-def model_sig(d8, step):
+def model_sig(d8, step, rpa=None):
+    """The start model: its folder (inside "rpa model": relative with "/", so a run moved between the PC and a
+    notebook keeps its resume state), its step, the model file's size and time."""
     f = Path(d8) / f"model_{step:06d}.pt"
     st = f.stat() if f.exists() else None
-    return _sha(Path(d8).resolve(), step, st.st_size if st else 0, int(st.st_mtime) if st else 0)[:16]
+    where = Path(d8).resolve()
+    if rpa is not None:
+        try:
+            where = where.relative_to(Path(rpa).resolve()).as_posix()
+        except ValueError:
+            pass
+    return _sha(where, step, st.st_size if st else 0, int(st.st_mtime) if st else 0)[:16]
 
 
 def load(rpa, d8, step, tok_dir, device, phase):
@@ -506,7 +514,7 @@ def main(argv=None):
 
     import action_tf_probe as AP
     (label, d8, step), *_ = AP.expand_model(str(rpa), a.model)
-    sig = model_sig(d8, step)
+    sig = model_sig(d8, step, rpa)
     done_f, done_sig = work / "finished.json", finished_sig(sig, batches, held, a)
     if not a.restart and finished_ok(done_f, done_sig, work):
         print(f"DPO already finished for this start model and these pairs ({work / 'dpo_report.json'}): nothing to "

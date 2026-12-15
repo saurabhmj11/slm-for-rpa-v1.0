@@ -50,7 +50,7 @@ BUSY = ("train_pc", "eval_pc", "score_layers", "score_split", "make_big_dataflow
         "bench_int8", "rl_pc", "rl_probe", "action_tf_probe", "score_trainfit", "round3_gate", "replay_forensics",
         "make_heldout", "assistant.app")
 # minutes per step before anything was measured (a P100 / T4 in float32; measured times replace them)
-EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 45, "eval3a": 300, "split": 240,
+EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 90, "eval3a": 300, "split": 240,
        "oracle": 240, "audit": 10, "before": 2, "pack": 3, "numbers": 1, "gate": 2, "data4": 45, "suite_min": 20,
        "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3}
 L = "training/local/"
@@ -197,10 +197,10 @@ def argv_data3a(workers):
     return [L + "make_round3_data.py", "--workers", str(workers)]
 
 
-def argv_train3a(allow_cpu):
+def argv_train3a(allow_cpu, no_compile=False):
     a = [L + "train_pc.py", "--mode", "refine", "--recipe", "3jobs", "--start-from", "pc", "--data",
          "train_data/sft_render"]
-    return a + (["--allow-cpu"] if allow_cpu else [])
+    return a + (["--allow-cpu"] if allow_cpu else []) + (["--no-compile"] if no_compile else [])
 
 
 def argv_eval3a(state, minutes, workers, margin, no_install):
@@ -260,10 +260,32 @@ def argv_suite(pack, out, minutes, workers, eval_dir=None, mine=None, only=(), s
     return a
 
 
-def argv_train_stage(recipe, start_root, extra=(), allow_cpu=False):
+def argv_train_stage(recipe, start_root, extra=(), allow_cpu=False, no_compile=False):
     a = [L + "train_pc.py", "--mode", "refine", "--recipe", recipe, "--start", start_root, "--data",
          "train_data/sft_render"] + list(extra)
-    return a + (["--allow-cpu"] if allow_cpu else [])
+    return a + (["--allow-cpu"] if allow_cpu else []) + (["--no-compile"] if no_compile else [])
+
+
+def needs_no_compile(has_gpu, cap):
+    """torch.compile (Triton) needs compute capability 7.5 here (train_pc's own check): a P100 (6.0) trains
+    without it. The PC kit never needs it (Windows trains without torch.compile anyway)."""
+    return bool(has_gpu and cap is not None and tuple(cap) < (7, 5))
+
+
+def scoring_left(d):
+    """Requests of the scoring runs in d that have no answer yet: eval_pc writes <name>.rows.json (the requests)
+    beside <name>.json (the answers, by request id). None when d holds no such run. eval_pc and score_split exit 0
+    when their --minutes run out, so this is how a capped run is told from a finished one."""
+    d, n, seen = Path(d), 0, False
+    for rf in sorted(d.glob("*.rows.json")) if d.is_dir() else []:
+        rows = read_json(rf)
+        if not isinstance(rows, list):
+            continue
+        seen = True
+        got = read_json(rf.with_name(rf.name[:-len(".rows.json")] + ".json"))
+        got = got if isinstance(got, dict) else {}
+        n += sum(1 for r in rows if not isinstance(r, list) or not r or str(r[0]) not in got)
+    return n if seen else None
 
 
 def argv_rft(pack, r4, n, minutes):
@@ -382,6 +404,18 @@ class DpoWatch(Watch):
         return fresh and self.b.on and self.b.room() < EST["dpo_resume"]
 
 
+RUNNING = []                       # the step running now (real_exec), ended with the runner on a SIGTERM
+
+
+def on_sigterm(signum=None, frame=None):
+    """A SIGTERM (the notebook's hard time limit, or a stopped cell): the running step's process group is ended
+    first (each step runs in its own session, so it would outlive the runner), then the run stops as for the time
+    budget (the report is packed; running again continues)."""
+    for pr in list(RUNNING):
+        _end(pr)
+    raise BudgetStop("the hard time limit (the run was stopped from outside)")
+
+
 def real_exec(cmd, env, cwd, log_path, watch):
     """Run cmd with its output shown and appended to log_path. -> exit code, or KILLED when watch asked for a stop
     (the child's process group is ended; it was at a safe point)."""
@@ -402,6 +436,7 @@ def real_exec(cmd, env, cwd, log_path, watch):
 
     th = threading.Thread(target=reader, daemon=True)
     th.start()
+    RUNNING.append(pr)
     try:
         while pr.poll() is None:
             if stop.wait(3) or (watch and watch.on_tick()):
@@ -411,6 +446,8 @@ def real_exec(cmd, env, cwd, log_path, watch):
         th.join(10)
         return pr.returncode
     finally:
+        if pr in RUNNING:
+            RUNNING.remove(pr)
         if fo:
             fo.close()
 
@@ -547,6 +584,7 @@ class Run:
             self.mine = next((p for p in (self.here / "my_requests.jsonl", self.root.parent / "my_requests.jsonl")
                               if p.exists()), None)
         self.mark = "done_noinstall.txt" if a.no_install else "done.txt"
+        self.no_compile = False
 
     # ---- paths
     def rel(self, p):
@@ -724,7 +762,7 @@ class Run:
             return done
         d.mkdir(parents=True, exist_ok=True)
         run_dir = self.rpa / "local_run" / f"refine{recipe}"
-        a = argv_train_stage(recipe, start_root, extra, allow_cpu=not self.has_gpu)
+        a = argv_train_stage(recipe, start_root, extra, allow_cpu=not self.has_gpu, no_compile=self.no_compile)
         self.need(f"{s}/{name} check", "check")
         if self.py_run(None, a + ["--check"]) != 0:
             raise Stop(f"the {s} check did not end with READY (see the lines marked ! above)")
@@ -826,6 +864,9 @@ class Run:
                        "Change runtime type > T4 GPU. Without a GPU: run again with --allow-cpu (training then "
                        "takes about 1-3 days on the CPU).")
         dtype = pick_dtype(a.dtype, self.has_gpu, cap)
+        self.no_compile = needs_no_compile(self.has_gpu, cap)
+        if self.no_compile:
+            log(f"torch.compile: off (GPU capability {cap[0]}.{cap[1]} is below 7.5; train_pc --no-compile)")
         log(f"GPU: {name} (capability {cap})" if self.has_gpu else
             f"CPU only ({os.cpu_count()} CPU threads): data about 1-2 h, training about 1-3 DAYS, scoring 6-10 h.")
         log(f"precision: {dtype or 'the tools choose (bfloat16 on this GPU, float32 on a CPU)'}")
@@ -935,6 +976,8 @@ class Run:
                         (self.out / "eval_round3" / m2).unlink(missing_ok=True)
                 for d in ("eval_split_round3", "eval_split_oracle"):
                     shutil.rmtree(self.rpa / "local_run" / d, ignore_errors=True)
+                for f in ("split_test", "oracle_split"):     # their copies would count the test as done
+                    (self.out / f / "summary.json").unlink(missing_ok=True)
             shutil.rmtree(self.stage_dir(r), ignore_errors=True)
             write_text(rm, "pending")
 
@@ -990,7 +1033,7 @@ class Run:
                 if man.exists():
                     shutil.copy2(man, self.out / "round3_manifest.json")
                 self.cool(120)
-                targs = argv_train3a(not self.has_gpu)
+                targs = argv_train3a(not self.has_gpu, self.no_compile)
                 self.step("3a 4/7 checking the training plan")
                 self.need("3a/check", "check")
                 if self.py_run(None, targs + ["--check"]) != 0:
@@ -1035,10 +1078,24 @@ class Run:
                         minutes, capped = self.capped(600, parts=4, least=EST["suite_min"] / 4)
                         if minutes is None:
                             raise BudgetStop("3a/scoring")
+                        # capped: scored without --install (a decision on the requests answered in time would
+                        # install on a part of the test); eval_pc caches every answer, so the deciding run comes next
                         rc = self.py_run("eval_round3.txt", argv_eval3a(self.rel(self.state), minutes, a.workers,
-                                                                        a.margin, a.no_install),
+                                                                        a.margin, a.no_install or capped),
                                          env={"OOA_SPLIT": "1"}, key=None if capped else "eval3a")
                         self.save_eval("eval_round3")
+                        if rc == 0 and capped:
+                            left = scoring_left(self.rpa / "local_run" / "eval")
+                            if left:
+                                log(f"3a scoring: {left} answer(s) still to write (cut by the time budget; the "
+                                    "answers so far are cached)")
+                                raise BudgetStop("3a/scoring")
+                            if not a.no_install:
+                                self.step("3a 5/7 every answer is in: the decision (and the install) on all of them")
+                                rc = self.py_run("eval_round3.txt", argv_eval3a(self.rel(self.state), 600, a.workers,
+                                                                                a.margin, a.no_install),
+                                                 env={"OOA_SPLIT": "1"})
+                                self.save_eval("eval_round3")
                         if rc == 0:
                             write_text(self.out / "eval_round3" / self.mark, "ok")
                         elif capped:
@@ -1097,7 +1154,14 @@ class Run:
                   f"(up to {minutes} min each)")
         rc = self.py_run("split_test.txt", argv_split(minutes, a.workers, self.rel(d)),
                          env={"OOA_EVAL_MODE": None, "OOA_SPLIT": None}, key=None if capped else "split")
+        cut = rc == 0 and capped and bool(scoring_left(d))     # score_split exits 0 when --minutes run out
+        if cut:
+            (d / "summary.json").unlink(missing_ok=True)       # a summary of the requests answered in time only
+            (self.out / "split_test" / "summary.json").unlink(missing_ok=True)
         copy_files(d, self.out / "split_test")
+        if cut:
+            log(f"the split test: {scoring_left(d)} answer(s) still to write (cut by the time budget)")
+            raise BudgetStop("3a/split test")
         if rc != 0 and capped:
             raise BudgetStop("3a/split test")
         if rc != 0:
@@ -1125,6 +1189,12 @@ class Run:
                       f"the gold split (up to {minutes} min each)")
             rc = self.py_run("oracle_split.txt", argv_split(minutes, a.workers, self.rel(d), oracle=True),
                              env={"OOA_EVAL_MODE": None}, key=None if capped else "oracle")
+            if rc == 0 and capped and scoring_left(d):     # cut by --minutes (exit 0): its recommend_mix would be
+                (d / "summary.json").unlink(missing_ok=True)   # read off a part of the requests
+                (self.out / "oracle_split" / "summary.json").unlink(missing_ok=True)
+                copy_files(d, self.out / "oracle_split")
+                log(f"the oracle diagnostic: {scoring_left(d)} answer(s) still to write (cut by the time budget)")
+                raise BudgetStop("3a/oracle diagnostic")
             if rc != 0:
                 (d / "summary.json").unlink(missing_ok=True)
                 copy_files(d, self.out / "oracle_split")
@@ -1296,7 +1366,13 @@ class Run:
         if not sampled:
             prog_f = C / "rft_progress.json"
             prog = read_json(prog_f) or {}
-            left = max(0, a.rft_minutes - float(prog.get("spent") or 0))
+            samples_stamp = rft / "samples_stamp.json"
+            stamp0 = read_text(samples_stamp)
+            # minutes spent count only for the answers still there (another model or other requests start over)
+            spent = float(prog.get("spent") or 0)
+            if prog.get("stamp") and (prog["stamp"] != stamp0 or not (rft / "samples.jsonl").exists()):
+                spent = 0.0
+            left = max(0, a.rft_minutes - spent)
             self.step(f"3c 1/5 the 3b model writes 8 answers to each of {a.rft_prompts} job and state prompts (at most "
                       f"{a.rft_minutes} min; strict keep, DPO pairs)")
             minutes, capped = left, False
@@ -1311,7 +1387,9 @@ class Run:
             argv = argv_rft(pack3b, self.rel(r4), a.rft_prompts, minutes)
             rc = self.py_run("rft_3c.txt", argv)
             if capped:                         # sampling continues next time (samples.jsonl is appended to)
-                write_json(prog_f, {"spent": float(prog.get("spent") or 0) + minutes, "time": now_s()})
+                stamp1 = read_text(samples_stamp)
+                write_json(prog_f, {"spent": (0.0 if stamp0 and stamp1 != stamp0 else spent) + minutes, "stamp": stamp1,
+                                    "time": now_s()})
                 raise BudgetStop("3c/sampling")
             rep = rft / "report.json"
             fresh = rep.exists() and rep.stat().st_mtime > began - 1
@@ -1517,6 +1595,10 @@ def ensure_modules(rpa, wheels, py=None):
 
 def main(argv=None, exec_fn=real_exec, clock=time.time, gpu=None, here=None, check_modules=True):
     a = build_parser().parse_args(argv)
+    if exec_fn is real_exec and os.name == "posix" and threading.current_thread() is threading.main_thread():
+        import signal
+        signal.signal(signal.SIGTERM, on_sigterm)
+    r = None
     try:
         r = Run(a, exec_fn=exec_fn, clock=clock, gpu=gpu, here=here)
         if check_modules:
@@ -1524,7 +1606,8 @@ def main(argv=None, exec_fn=real_exec, clock=time.time, gpu=None, here=None, che
         return r.run()
     except BudgetStop as e:
         try:
-            r.pack_results()
+            if r is not None:
+                r.pack_results()
         except Exception as e2:                       # the stop message matters more than the zip
             log(f"(packing the report failed: {e2})")
         log(f"\nSTOPPED: {e}")

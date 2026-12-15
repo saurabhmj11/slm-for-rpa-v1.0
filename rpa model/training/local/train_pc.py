@@ -46,6 +46,7 @@ next try of that chunk starts with a fresh optimizer state when the loaded one m
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -163,6 +164,24 @@ def mark_split_task(meta, recipe):
 
 BASES = ("current", "v6", "v7")   # MODE "full": the base model the SFT starts from (notebook cell 1 BASE; v7:
                                  # pretrain_pc.py --arch v7's pack, PC only)
+
+
+def here_path(rpa, p):
+    """A folder a run's state.json names, on this machine: as it is when it exists; else (the state was written on
+    another machine: the PC's Windows path on a Linux notebook, or a notebook's path on the PC) the same place in
+    this machine's "rpa model" when it exists there. The path as given when neither exists."""
+    if p in (None, ""):
+        return p
+    q = Path(p)
+    if q.exists():
+        return q
+    parts = [x for x in re.split(r"[\\/]+", str(p)) if x]
+    if "rpa model" in parts:
+        i = len(parts) - 1 - parts[::-1].index("rpa model")
+        m = Path(rpa).joinpath(*parts[i + 1:])
+        if m.exists():
+            return m
+    return q
 
 
 def base_root(rpa, base="current"):
@@ -551,7 +570,7 @@ def main(argv=None):
     if state.get("finished"):
         state = {}                                    # the last run is complete (eval_pc.py took it): a new one
     if state and a.mode in ("topup", "refine") and not a.start and a.start_from != "auto" and \
-            Path(state["start"]) != start_root(rpa, a.start_from):
+            here_path(rpa, state["start"]) != start_root(rpa, a.start_from):
         print(f"note: the run in progress started from {model_name(rpa, state['start'])}; --start-from "
               f"{a.start_from} (REFINE_FROM) asks for {model_name(rpa, start_root(rpa, a.start_from))}: a new run "
               "starts from it")
@@ -559,7 +578,7 @@ def main(argv=None):
         if not a.check:
             shutil.rmtree(run_dir, ignore_errors=True)
     if state and a.mode in ("topup", "refine") and not a.start and state.get("start_step") is not None:
-        _d8 = Path(state["start"]) / "chatsft_checkpoints" / "d8"
+        _d8 = here_path(rpa, state["start"]) / "chatsft_checkpoints" / "d8"
         if newest(_d8) != state["start_step"]:       # the start folder now holds another model (an install since)
             print(f"note: the run in progress started from step {state['start_step']}, but {_d8} now holds step "
                   f"{newest(_d8)} (a model was installed since): a new run starts from it")
@@ -583,7 +602,8 @@ def main(argv=None):
         src_d8, src_step = (Path(state["start_d8"]), state["start_step"]) if state else (c_d8, c_step)
         src_d8 = src_d8 or c_root / "chunks"
     elif state:
-        src_root, src_step = Path(state["start"]), state["start_step"]
+        # the run's own start folder (a run moved between the PC and a notebook: the same folder here)
+        src_root, src_step = here_path(rpa, state["start"]), state["start_step"]
     else:
         src_root = Path(a.start).expanduser().resolve() if a.start else (
             base_root(rpa, a.base) if full else start_root(rpa, a.start_from))
@@ -902,7 +922,7 @@ def main(argv=None):
             print(f"\nNO RESULT: no chunk beat the model it started from (best chunk {best['chunk'] + 1}: validation "
                   f"bpb {best['val']} vs {sv} at the start). The installed model stays; nothing to test.")
             return 3
-        last = Path(best["dir"])
+        last = here_path(rpa, best["dir"])
         if state.get("start_step") is not None:         # installed as the step it really is (start + its chunks)
             state["install_step"] = int(state["start_step"]) + bounds[best["chunk"] + 1]
         print(f"\nbest chunk: {best['chunk'] + 1} of {a.chunks} (validation bpb {best['val']}; start {sv})")

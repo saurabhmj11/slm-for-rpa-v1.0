@@ -380,6 +380,21 @@ def install(rpa, new_dir, new_step, data, info, stamp, log=print):
     return d8 / f"model_{final_step:06d}.pt"
 
 
+def here_path(rpa, p):
+    """A path a run's state.json holds, on this machine (train_pc.here_path): as it is when it exists, else the same
+    place in this machine's "rpa model" when it exists there (the state was written on another machine)."""
+    q = Path(p)
+    if q.exists():
+        return q
+    parts = [x for x in re.split(r"[\\/]+", str(p)) if x]
+    if "rpa model" in parts:
+        i = len(parts) - 1 - parts[::-1].index("rpa model")
+        m = Path(rpa).joinpath(*parts[i + 1:])
+        if m.exists():
+            return m
+    return q
+
+
 def start_pack(rpa, st, data, tok):
     """The model a training run started from, as a pack to score (root, catalog, examples, format, step), when it is
     not the installed model: a refine / top-up / RL of Drive's newest model (train_data/drive_model) while the PC has
@@ -455,6 +470,9 @@ def compare_main(a):
     rpa = Path(a.rpa).resolve()
     platform = Path(a.platform) if a.platform else rpa / "platform"
     st = json.loads(Path(a.run_state).read_text(encoding="utf-8")) if a.run_state and Path(a.run_state).exists() else {}
+    for k in ("result", "data", "tokenizer", "start"):       # a run moved between the PC and a notebook: paths here
+        if st.get(k):
+            st[k] = str(here_path(rpa, st[k]))
     a.new = a.new or st.get("result")
     a.data = a.data or st.get("data")
     if not a.new or not a.data:

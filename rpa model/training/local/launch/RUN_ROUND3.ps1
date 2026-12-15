@@ -406,6 +406,10 @@ if ($Redo) {
             foreach ($d in "local_run\eval_split_round3", "local_run\eval_split_oracle") {
                 Remove-Item -LiteralPath (Join-Path $Rpa $d) -Recurse -Force -ErrorAction SilentlyContinue
             }
+            # their copies in $Out would count the split test as done (same step)
+            foreach ($f in "split_test\summary.json", "oracle_split\summary.json") {
+                Remove-Item -LiteralPath (Join-Path $Out $f) -ErrorAction SilentlyContinue
+            }
         }
         Remove-Item -LiteralPath (Stage-Dir $Redo) -Recurse -Force -ErrorAction SilentlyContinue
         "pending" | Set-Content -LiteralPath $rm

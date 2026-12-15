@@ -364,7 +364,9 @@ def _vals_ok(vals, got):
 # train_pc argv (& $Py @a --check), and the 4jobs data's $lite / $NoG1 (test_the_spliced_flags checks the ps1 text)
 EXTRA_FLAGS = {("training/local/train_pc.py", "--check"): 0, ("training/local/make_round3_data.py", "--no-g1"): 0,
                ("training/local/make_round3_data.py", "--plan-lite"): 0,
-               ("training/local/make_round3_data.py", "--state-samples"): 1}
+               ("training/local/make_round3_data.py", "--state-samples"): 1,
+               # Linux only: a GPU below capability 7.5 (P100) trains without torch.compile (the PC never compiles)
+               ("training/local/train_pc.py", "--no-compile"): 0}
 
 
 def allowed(ps1, mine):
@@ -609,6 +611,10 @@ def test_budget_training_stops_between_chunks_and_continues():
         assert run(root, kit, Fake(), "--until", "probe")[0] == 0
         clock = Clock()
         fake = Fake(clock)
+        tf = root / "rpa model" / "local_run" / "round3" / "timings.json"
+        tim = R.read_json(tf)
+        tim["train_chunk:4jobs"] = {"minutes": CHUNK_MIN, "n": 1}     # measured here before (unmeasured: 90 min)
+        R.write_json(tf, tim)
         rc, out = run(root, kit, fake, "--hours", "2")         # 4jobs data 30 min, then one 45-min chunk fits
         assert rc == 3 and "time budget at 3b/train (recipe 4jobs)" in out, out[-1500:]
         st = R.read_json(root / "rpa model" / "local_run" / "refine4jobs" / "state.json")
