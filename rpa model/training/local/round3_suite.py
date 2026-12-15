@@ -27,7 +27,23 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         none when no stage passed. Exit 0 with a pick, 3 without.
     python training/local/round3_suite.py install --pack PACK [--step-on]
         Installs the pack (eval_pc.install: the old model is kept) with "split": true when it learned the split
-        task, and "step" in render_report.json only with --step-on (the step gate passed).
+        task, and "step" in render_report.json only with --step-on (the step gate passed). "selfcheck" is written
+        false: a newly installed model has passed no self-check gate (selfcheck-install below turns it on).
+    python training/local/round3_suite.py score ... --selfcheck on|off
+        The same suite with the serving self-check (serving/self_check.py, OOA_SELFCHECK) on or off in every set the
+        server answers; "on" stamps the frozen pair table's sha (numbers.json "selfcheck_table").
+    python training/local/round3_suite.py selfcheck --pack PACK --out DIR [--eval-dir DIR] [--seeds 2]
+                                                    [--off-from SUITE_DIR] [--minutes M] [--threads N]
+        The self-check install gate's scores (notes/RECURSIVE_PLAN.md idea 2): the 289 set (OOA_SPLIT=1) and, with
+        --eval-dir, the wired-composed set, self-check off and on, --seeds steady seeds each: DIR/off_s<k> and
+        DIR/on_s<k> (each a score folder with numbers.json). --off-from: the pack's own suite folder (seed 0, same
+        sets): its finished answers are copied into DIR/off_s0 instead of scoring them again. Exit 4 while a set is
+        unfinished (run again to continue), 2 without a pair table. Then:
+            round3_gate.py stage selfcheck --runs --ref DIR/off_s*/numbers.json --new DIR/on_s*/numbers.json
+    python training/local/round3_suite.py selfcheck-install --gate GATE.json [--pack PACK]
+        The install: settings.selfcheck true in the installed render_report.json (and the scored pair table copied
+        beside it, sft/self_check_pairs.json) only when the gate said "on", the table is still the one scored (sha)
+        and the installed model is the pack's; else settings.selfcheck false. Exit 0 either way (2: gate unreadable).
 
 No AI model writes anything here: scores come from the checker, reward_v4 and the eval sets made by code."""
 import argparse
@@ -233,11 +249,16 @@ def numbers_of(res, ids=None):
     rows = [res[i] for i in ids]
     comp = [r for r in rows if r.get("set") == COMPOSED]
     out = {"s289": sum(bool(r.get("right")) for r in rows), "n": len(rows),
+           "s289_verified": sum(bool(r.get("verified")) for r in rows),
            "composed_split": sum(bool(r.get("right")) for r in comp), "composed_n": len(comp),
            "short_solved": sum(bool(r.get("right")) for r in rows if r.get("set") != COMPOSED),
            "short_n": sum(1 for r in rows if r.get("set") != COMPOSED),
            "loops": sum(1 for r in rows if any(str(s).startswith("loop") for s in r.get("stops") or [])),
            "cut": sum(1 for r in rows if any(s == "max_tokens" for s in r.get("stops") or []))}
+    secs = sorted(float(r["seconds"]) for r in rows if _isnum(r.get("seconds")))
+    if secs:                        # per-request time (the self-check gate: p90 at most +20 s)
+        out["median_seconds"] = round(secs[(len(secs) - 1) // 2], 1)
+        out["p90_seconds"] = round(secs[min(len(secs) - 1, int(0.9 * len(secs)))], 1)
     got = need = 0
     for r in comp:                  # needed: the row's real must count (with_needed)
         if r.get("verified") and r.get("needed"):
@@ -453,6 +474,14 @@ def score_main(a):
     seed = int(getattr(a, "seed_offset", 0) or 0)
     if seed:                               # another steady run with other sampling seeds (plan D: 2 seeds)
         key.append(f"seed {seed}")
+    sc = getattr(a, "selfcheck", None)
+    sc_sha = None
+    if sc == "on":                         # the self-check's answers belong to its frozen table too
+        sc_sha = selfcheck_table_sha(rpa, a.pack)
+        if sc_sha is None:
+            print("NO SELF-CHECK TABLE: build it first (training/build_selfcheck_pairs.py)")
+            return 2
+        key += ["selfcheck on", sc_sha]
     stamp = read_json(out / "suite_stamp.json")
     if stamp != key:                       # answers of another checkpoint are never reused
         if out.exists():
@@ -463,11 +492,17 @@ def score_main(a):
     (out / "numbers.json").unlink(missing_ok=True)
     info = pack_info(a.pack)
     steady = {"OOA_STEADY": "1", "OOA_SEED_OFFSET": str(seed)}
+    if sc in ("on", "off"):                # every set the server answers (score_set and the oracle's env)
+        steady["OOA_SELFCHECK"] = "1" if sc == "on" else "0"
     rows, comp, wc = suite_rows(rpa, a.eval_dir)
     print(f"== round 3 eval suite: {a.pack} (step {info.get('step')}), out {out}", flush=True)
     nums, unfinished = {"pack": str(a.pack), "step": info.get("step"), "recipe": info.get("recipe")}, []
     if seed:
         nums["seed_offset"] = seed
+    if sc in ("on", "off"):
+        nums["selfcheck"] = sc
+        if sc_sha:
+            nums["selfcheck_table"] = sc_sha
     sets = a.only or ["289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests"]
 
     if "289" in sets:
@@ -494,7 +529,8 @@ def score_main(a):
             jobs_f = out / "oracle_jobs.json"
             write_json(jobs_f, table)
             root, d8, cat, ex = pack_paths(a.pack)
-            old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP")}
+            old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP",
+                                                  "OOA_SELFCHECK")}
             os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
             try:
                 res = SS.run_oracle_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context",
@@ -670,12 +706,127 @@ def install_main(a):
     rep_f = rpa / "sft" / "render_report.json"
     rep = read_json(rep_f, {}) or {}
     rep.setdefault("settings", {})["step"] = bool(a.step_on)
+    rep["settings"]["selfcheck"] = False          # a new model passed no self-check gate (selfcheck-install)
     write_json(rep_f, rep)
     hist = rpa / "nanochat_base" / "topup_history.jsonl"
     with open(hist, "a", encoding="utf-8") as f:
         f.write(json.dumps({"time": stamp, "new": info.get("model"), "new_step": step, "installed": str(m),
                             "round3": True, "step_on": bool(a.step_on)}) + "\n")
     print(f"INSTALLED {m} (split: {rep['settings'].get('split') is True}, step: {bool(a.step_on)})")
+    return 0
+
+
+# ----------------------------------------------------------------------------------------------------- self-check
+SELFCHECK_SETS = ("289", "wired_composed")     # the sets the server answers that the install gate reads
+SELFCHECK_SEED_STEP = 100000                   # eval_pc.SEED_STEP: the second steady seed
+
+
+def selfcheck_table(rpa, pack=None):
+    """The pair table the server would load for a pack (serving/self_check.find_table: beside the pack's examples,
+    else data/), or None."""
+    _paths(rpa)
+    import self_check as SC
+    ex = pack_paths(pack)[3] if pack else None
+    return SC.find_table(str(ex) if ex is not None and ex.exists() else None)
+
+
+def selfcheck_table_sha(rpa, pack=None):
+    import self_check as SC
+    f = selfcheck_table(rpa, pack)
+    return SC.file_sha(f) if f else None
+
+
+def selfcheck_runs(out, seeds):
+    """[(label, folder, switch, seed offset)] of the gate's score folders."""
+    out = Path(out)
+    return [(f"{sw}_s{k}", out / f"{sw}_s{k}", sw, k * SELFCHECK_SEED_STEP) for sw in ("off", "on")
+            for k in range(seeds)]
+
+
+def selfcheck_main(a):
+    rpa = Path(a.rpa).resolve()
+    if selfcheck_table_sha(rpa, a.pack) is None:
+        print("NO SELF-CHECK TABLE: build it first (training/build_selfcheck_pairs.py); nothing scored")
+        return 2
+    sets = [s for s in SELFCHECK_SETS if s != "wired_composed" or a.eval_dir]
+    runs = selfcheck_runs(a.out, a.seeds)
+    if a.off_from and Path(a.off_from).is_dir():         # seed 0 off = the pack's own suite: reuse its answers
+        dst = runs[0][1]
+        src_key = read_json(Path(a.off_from) / "suite_stamp.json")
+        want = pack_key(a.pack) + [a.eval_dir or "-", "-"]
+        if src_key == want and not (dst / "numbers.json").exists():
+            dst.mkdir(parents=True, exist_ok=True)
+            for f in ("s289.json", "wired_composed.json"):
+                if (Path(a.off_from) / f).exists():
+                    shutil.copy2(Path(a.off_from) / f, dst / f)
+            write_json(dst / "suite_stamp.json", want)
+            print(f"   off_s0: answers of {a.off_from} reused")
+    unfinished = []
+    for label, d, sw, seed in runs:
+        if (d / "numbers.json").exists() and read_json(d / "suite_stamp.json") is not None and \
+                (read_json(d / "numbers.json", {}) or {}).get("selfcheck") == sw:
+            print(f"   {label}: scored already")
+            continue
+        argv = ["--rpa", str(rpa), "score", "--pack", str(a.pack), "--out", str(d), "--minutes", str(a.minutes),
+                "--retries", str(a.retries), "--threads", str(a.threads), "--seed-offset", str(seed),
+                "--selfcheck", sw, "--only"] + sets
+        if a.eval_dir:
+            argv += ["--eval-dir", str(a.eval_dir)]
+        print(f"\n== self-check {sw}, seed {seed}: {', '.join(sets)} -> {d}", flush=True)
+        code = main(argv)
+        if code != 0:
+            unfinished.append(label)
+            if code != 4:
+                print(f"   {label}: exit {code}")
+    rep = {"pack": str(a.pack), "table": selfcheck_table_sha(rpa, a.pack), "sets": sets,
+           "runs": {label: str(d / "numbers.json") for label, d, _sw, _s in runs}, "unfinished": unfinished}
+    write_json(Path(a.out) / "selfcheck_runs.json", rep)
+    if unfinished:
+        print(f"\nUNFINISHED: {', '.join(unfinished)} (run again to continue)")
+        return 4
+    off = " ".join(str(d / "numbers.json") for _l, d, sw, _s in runs if sw == "off")
+    on = " ".join(str(d / "numbers.json") for _l, d, sw, _s in runs if sw == "on")
+    print(f"\nself-check scores done; gate: round3_gate.py stage selfcheck --runs --ref {off} --new {on}")
+    return 0
+
+
+def selfcheck_install_main(a):
+    """Turn the self-check on for the installed model only when its gate passed (see the module doc)."""
+    rpa = Path(a.rpa).resolve()
+    _paths(rpa)
+    import self_check as SC
+    g = read_json(a.gate)
+    if not isinstance(g, dict) or "lever" not in g:
+        print(f"SELF-CHECK GATE UNREADABLE: {a.gate}")
+        return 2
+    rep_f = rpa / "sft" / "render_report.json"
+    rep = read_json(rep_f, {}) or {}
+    if not isinstance(rep, dict):
+        rep = {}
+    why = []
+    on = g.get("lever") == "on"
+    if not on:
+        why.append(f"gate lever {g.get('lever')!r}: {g.get('decision', '')}".strip())
+    src = selfcheck_table(rpa, a.pack)
+    sha = SC.file_sha(src) if src else None
+    scored = g.get("table") or (g.get("new") or {}).get("selfcheck_table")
+    if on and (sha is None or (scored and scored != sha)):
+        on = False
+        why.append(f"the pair table changed since it was scored ({scored} -> {sha}): not installed (leak rule)")
+    if on and a.pack:
+        d8 = rpa / "nanochat_base" / "chatsft_checkpoints" / "d8"
+        installed, want = newest(d8), pack_info(a.pack).get("install_step")
+        if installed is None or (want is not None and installed != want):
+            on = False
+            why.append(f"the installed model (step {installed}) is not the gated pack's (step {want})")
+    if on:
+        shutil.copy2(src, rpa / "sft" / SC.PAIRS_FILE)
+        why.append(f"installed: settings.selfcheck true, table {sha} -> sft/{SC.PAIRS_FILE}")
+    rep.setdefault("settings", {})["selfcheck"] = bool(on)
+    write_json(rep_f, rep)
+    for w in why:
+        print("  -", w)
+    print(f"SELFCHECK: {'on' if on else 'off'}")
     return 0
 
 
@@ -706,6 +857,8 @@ def build_parser():
     p.add_argument("--only", nargs="*", default=None)
     p.add_argument("--seed-offset", type=int, default=0, help="OOA_SEED_OFFSET for the sampled sets: a second steady "
                                                                "run of a passing checkpoint with other seeds (plan D)")
+    p.add_argument("--selfcheck", choices=("on", "off"), default=None,
+                   help="the serving self-check (OOA_SELFCHECK) on / off in the sets the server answers")
     p = sub.add_parser("numbers")
     p.add_argument("--scores", nargs="+", required=True)
     p.add_argument("--out", required=True)
@@ -721,6 +874,18 @@ def build_parser():
     p = sub.add_parser("install")
     p.add_argument("--pack", required=True)
     p.add_argument("--step-on", action="store_true")
+    p = sub.add_parser("selfcheck")
+    p.add_argument("--pack", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--eval-dir", default=None)
+    p.add_argument("--seeds", type=int, default=2)
+    p.add_argument("--off-from", default=None, help="the pack's suite folder (seed 0): its answers are reused")
+    p.add_argument("--minutes", type=float, default=600)
+    p.add_argument("--retries", type=int, default=2)
+    p.add_argument("--threads", type=int, default=0)
+    p = sub.add_parser("selfcheck-install")
+    p.add_argument("--gate", required=True, help="round3_gate.py stage selfcheck's JSON")
+    p.add_argument("--pack", default=None, help="the gated pack (the installed model must be it)")
     return ap
 
 
@@ -740,7 +905,7 @@ def main(argv=None):
         args = a.args[1:] if a.args and a.args[0] == "--" else a.args
         return run_main(Path(a.rpa).resolve(), a.pack, a.script, args)
     return {"score": score_main, "numbers": numbers_main, "answers": answers_main, "best": best_main,
-            "install": install_main}[a.cmd](a)
+            "install": install_main, "selfcheck": selfcheck_main, "selfcheck-install": selfcheck_install_main}[a.cmd](a)
 
 
 if __name__ == "__main__":

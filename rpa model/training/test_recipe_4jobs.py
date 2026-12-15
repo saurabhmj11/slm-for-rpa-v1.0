@@ -1,5 +1,5 @@
 """Recipe 4jobs (round 3 stage 3b; notes/ROUND_4_PLAN.md A and E item 11): the plan's row shares (G1 28, G3 15, G2 10,
-G4 8, base short singles 32 with synth_train left out, 3jobs job rows 4, replay 3), the oracle-split shares (G1 24,
+G4 8, base short singles 32 with synth_train left out, 3jobs job rows 4, second-job pair drills 2, replay 1 (3 without the drill file)), the oracle-split shares (G1 24,
 G2 18), the views a real-sized round gets, the mix file, plan-lite answers (ids only, 35% of the base rows kept in
 the old format), the validation files, train_pc's run shape and marks, and make_round3_data's 4jobs helpers (counts,
 held-out cut by process, base plan-lite in place and back, the done marker of a script that ends with sys.exit(0)).
@@ -47,7 +47,25 @@ def test_plan_shares_sum_to_one_and_hold_the_plan_table():
     assert abs(s["own_fix_train.jsonl"] - 0.08) < 1e-5                               # G4
     assert abs(s["jobs_train.jsonl"] - 0.04) < 1e-5                                  # 3jobs job rows
     assert abs(sum(s[n] for n in T.REFINE4_BASE) - 0.32) < 1e-4                      # base short singles
-    assert T.REFINE4_REPLAY == 0.03
+    assert abs(s["pairdrill_train.jsonl"] - 0.02) < 1e-9                             # second-job drills
+    assert T.REFINE4_REPLAY == 0.01 and T.REFINE4_REPLAY + s["pairdrill_train.jsonl"] == 0.03   # from the replay
+    assert T.refine4_replay(STATS) == 0.03                                            # no drill file: 3% as before
+    assert T.refine4_replay(dict(STATS, **{"pairdrill_train.jsonl": (1500, 900)})) == 0.01
+
+
+def test_the_drills_are_a_small_share_of_a_round_taken_from_the_replay():
+    b = T.budget(P.RECIPES["4jobs"]["steps"], P.TOKENS_PER_STEP)
+    st4 = dict(STATS, **{"pairdrill_train.jsonl": (1500, 900)})
+    v, st = T.plan_refine4(st4, b)
+    seen = {n: v[n] * st[n][0] for n in v}
+    share = seen["pairdrill_train.jsonl"] / sum(seen.values())
+    assert 0.01 <= share <= 0.04, share
+    v0, st0 = T.plan_refine4(STATS, b)                     # the other parts keep their shares with or without it
+    s0 = {n: v0[n] * st0[n][0] for n in v0}
+    w_with, w_without = seen["wired_jobs_train.jsonl"] / sum(seen.values()), s0["wired_jobs_train.jsonl"] / sum(s0.values())
+    assert abs(w_with - w_without) < 0.02
+    r = T.refine4rft_shares()                              # 4rft replays it inside its 40% 4jobs part
+    assert 0 < r["pairdrill_train.jsonl"] < 0.02 and "pairdrill_train.jsonl" not in T.RECIPE_NEEDS["4jobs"]
 
 
 def test_no_synth_train_anywhere_in_the_round():
@@ -103,7 +121,7 @@ def test_plan_for_local_reads_the_mix_file_and_names_missing_files():
 
 def test_4jobs_needs_its_files_and_validates_on_held_out_rows_only_when_asked():
     assert set(G_FILES) <= set(T.RECIPE_NEEDS["4jobs"]) and T.RECIPE_NEEDS["4jobsprobe"] == T.RECIPE_NEEDS["4jobs"]
-    assert {v[1] for v in M.FILES4.values()} == set(G_FILES) | set(T.VAL_4JOBS_FILES)
+    assert {v[1] for v in M.FILES4.values()} == set(G_FILES) | set(T.VAL_4JOBS_FILES) | set(T.REFINE4_PAIRDRILL)
     block = T.tasks_block("/d", {"wired_jobs_train.jsonl": 1.0})
     for v in T.VAL_4JOBS_FILES:
         assert f"'/d/{v}'" in block
@@ -165,9 +183,13 @@ def test_4jobs_run_shape_and_marks():
 
 # ---------------------------------------------------------------------------------------------- make_round3_data
 def test_counts_follow_the_row_shares_and_the_oracle_advice():
-    assert M.counts4(75000, {}) == {"wired": 21000, "grammar": 7500, "state": 11250, "fix": 6000}
+    assert M.counts4(75000, {}) == {"wired": 21000, "grammar": 7500, "state": 11250, "fix": 6000, "pairdrill": 1500}
     assert M.counts4(75000, {"G1": 0.24, "G2": 0.18}) == {"wired": 18000, "grammar": 13500, "state": 11250,
-                                                          "fix": 6000}
+                                                          "fix": 6000, "pairdrill": 1500}
+    cmds = M.records4_cmds("s", Path("t"), "c", "x", 3, M.counts4(75000, {}))
+    pd = cmds[3]
+    assert pd[1].endswith("pair2_drills.py") and pd[pd.index("--n") + 1] == "1500"
+    assert pd[2].endswith(M.FILES4["pairdrill"][0])
     with tempfile.TemporaryDirectory() as d:
         f = Path(d, "summary.json")
         assert M.oracle_mix(f) == {}

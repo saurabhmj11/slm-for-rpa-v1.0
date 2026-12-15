@@ -41,7 +41,10 @@ train_data/round3/4jobs (stamped and resumed the same way):
                2/3/4, 200 split rows with no sequence word (the rest of the held-out rows: val_wired_jobs.jsonl,
                val_split_noseq.jsonl, a 4jobs run's validation).
   2. render    as step 2 (state rows with make_state_rows.py --render), the served examples file, context of the base.
-  3. in place  wired_jobs_train, grammar_split_train, state_train, own_fix_train (+ the two val files) in sft_render;
+               The second-job pair drills (pair2_drills.py: the same-app pairs the model confuses, decided in job 2
+               of a joined request; notes/RECURSIVE_PLAN.md step 0) get their row share (sft_setup.REFINE4_PAIRDRILL).
+  3. in place  wired_jobs_train, grammar_split_train, state_train, own_fix_train, pairdrill_train (+ the two val files)
+               in sft_render;
                --plan-lite writes their answers plan-lite and all but sft_setup.PLAN_LITE_KEEP of the base rows too
                (the base files as rendered wait in sft_render/planfull_backup/ and come back on a run without it);
                sft_render/mix_4jobs.json tells train_pc the G1 / G2 shares.
@@ -382,6 +385,8 @@ def refresh(rpa, sft, work, ctx, common, base_ex, empty_ix, workers, most=REFRES
 STAGE4 = "4jobs"
 ROWS4 = 75000                    # the round's rows; each part gets its row share of them (sft_setup.refine4_shares)
 STATE_SHARE4, FIX_SHARE4 = T.REFINE4_FIXED["state_train.jsonl"], T.REFINE4_FIXED["own_fix_train.jsonl"]
+PAIRDRILL_SHARE4 = T.REFINE4_PAIRDRILL["pairdrill_train.jsonl"]   # second-job pair drills (pair2_drills.py)
+PAIRDRILL_SCRIPT = TRAINING / "pair2_drills.py"
 EVAL_WIRED = 300                 # held-out wired job rows (unseen family pairs) in the eval set
 EVAL_COMPOSED = 150              # held-out wired-composed requests at depth 2/3/4
 EVAL_SPLIT = 200                 # split rows with no sequence word
@@ -392,6 +397,7 @@ FILES4 = {"wired": ("wired_jobs_records.jsonl", "wired_jobs_train.jsonl", False,
           "grammar": ("grammar_split_records.jsonl", "grammar_split_train.jsonl", False, "flow"),
           "state": ("state_records.jsonl", "state_train.jsonl", False, "state"),
           "fix": ("own_fix_records.jsonl", "own_fix_train.jsonl", False, "flow"),
+          "pairdrill": ("pairdrill_records.jsonl", "pairdrill_train.jsonl", False, "flow"),
           "wired_val": ("wired_val_records.jsonl", T.VAL_4JOBS_FILES[0], True, "flow"),
           "split_val": ("split_noseq_val_records.jsonl", T.VAL_4JOBS_FILES[1], True, "flow")}
 TRAIN_OF4 = {"wired_val": "wired", "split_val": "grammar"}
@@ -418,7 +424,8 @@ def counts4(rows, mix):
     g1 = mix.get("G1", T.REFINE4_G["G1"])
     g2 = mix.get("G2", T.REFINE4_G["G2"])
     return {"wired": int(round(rows * g1)), "grammar": int(round(rows * g2)),
-            "state": int(round(rows * STATE_SHARE4)), "fix": int(round(rows * FIX_SHARE4))}
+            "state": int(round(rows * STATE_SHARE4)), "fix": int(round(rows * FIX_SHARE4)),
+            "pairdrill": int(round(rows * PAIRDRILL_SHARE4))}
 
 
 def by_process(rows, key, first, seed=0):
@@ -449,7 +456,7 @@ def noseq_split_rows(pool, train_requests):
 
 def records4_cmds(src, tmp, cat, schema, seed, n, samples=None, state_samples=None):
     """The generator commands of stage 4jobs (run side by side): G1 + G2 + the held-out wired sets, G3, the split
-    pool for the no-sequence-word sets."""
+    pool for the no-sequence-word sets, the second-job pair drills (pair2_drills.py; --n 0 writes an empty file)."""
     py = sys.executable
     a = [py, str(JOBS_SCRIPT), str(src), str(tmp), "--catalog", str(cat), "--seed", str(seed), "--n-jobs", "0",
          "--n-split", "0", "--n-val-jobs", "0", "--n-val-split", "0", "--n-wired", str(n["wired"]),
@@ -461,7 +468,10 @@ def records4_cmds(src, tmp, cat, schema, seed, n, samples=None, state_samples=No
         b += ["--from-samples", str(state_samples)]
     c = [py, str(TRAINING / "request_grammar.py"), str(tmp / "split_pool.jsonl"), "--n", str(SPLIT_POOL),
          "--seed", str(seed * 7 + 1)]
-    return [a, b, c]
+    d = [py, str(PAIRDRILL_SCRIPT), str(tmp / FILES4["pairdrill"][0]), "--n", str(n.get("pairdrill", 0)),
+         "--seed", str(seed * 11 + 5), "--catalog", str(cat), "--schema", str(schema),
+         "--report", str(tmp / "pairdrill_report.json")]
+    return [a, b, c, d]
 
 
 def fix4_cmds(tmp, golds, cat, schema, seed, n, samples=None):
@@ -581,10 +591,10 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
         shutil.rmtree(rec_d, ignore_errors=True)
         (tmp / "state").mkdir(parents=True)
         MB.log("\n[4jobs 1/3] making the G1-G4 records and the held-out sets")
-        logs = ("wired_data.log", "state_data.log", "split_pool.log")
+        logs = ("wired_data.log", "state_data.log", "split_pool.log", "pairdrill_data.log")
         MB.run_parallel([(c, work4 / lf) for c, lf in zip(records4_cmds(src, tmp, cat, schema, a.seed, n,
                                                                              a.samples, a.state_samples), logs)],
-                        min(3, workers), "records 4jobs")
+                        min(4, workers), "records 4jobs")
         fixes = fix4_cmds(tmp, [tmp / FILES4["wired"][0], golds], cat, schema, a.seed, n["fix"], a.samples)
         MB.run_parallel([(c, work4 / f"fix_data_{i}.log") for i, c in enumerate(fixes)], min(2, workers), "fix rows")
         got = finish_records4(tmp, n["fix"], [golds])
@@ -641,7 +651,7 @@ def main(argv=None):
                     help="3jobs: the job and split rows (as before); 4jobs: those, then the G1-G4 rows of recipe 4jobs "
                          "and the held-out eval sets")
     ap.add_argument("--rows4", type=int, default=ROWS4, help="4jobs: rows of the round (each part gets its row share)")
-    for k in ("wired", "grammar", "state", "fix"):
+    for k in ("wired", "grammar", "state", "fix", "pairdrill"):
         ap.add_argument(f"--n-{k}4", type=int, default=0, help=f"4jobs: {k} rows (0: its share of --rows4)")
     ap.add_argument("--samples", default=None, help="4jobs G4: the model's own sampled answers (make_own_fix.py "
                                                     "--samples format); without it the fix rows are code corruptions")

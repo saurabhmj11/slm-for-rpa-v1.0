@@ -807,7 +807,11 @@ REFINE4_G2_GRAMMAR = 0.7                        # share of G2 that is the new gr
 REFINE4_DROP = ("synth_train.jsonl",)           # never read by a 4jobs round (not even in the replay)
 _BASE4 = {n: s for n, s in REFINE3_BASE.items() if n not in REFINE4_DROP}
 REFINE4_BASE = {n: round(s * 0.32 / sum(_BASE4.values()), 6) for n, s in _BASE4.items()}
-REFINE4_REPLAY = 0.03
+# second-job near-miss drills (pair2_drills.py through make_round3_data --stage 4jobs; notes/RECURSIVE_PLAN.md step 0):
+# the same-app pairs the model confuses most, decided in job 2 of a joined request. Taken from the replay: with the
+# drill file the other-file replay is REFINE4_REPLAY, without it REFINE4_REPLAY + this share (3%, as before).
+REFINE4_PAIRDRILL = {"pairdrill_train.jsonl": 0.02}
+REFINE4_REPLAY = 0.01
 MIX4_FILE = "mix_4jobs.json"     # sft_render/<this>: {"G1", "G2"} from make_round3_data (the oracle-split advice)
 RECIPE_NEEDS["4jobs"] = ("wired_jobs_train.jsonl", "state_train.jsonl", "grammar_split_train.jsonl",
                          "own_fix_train.jsonl", "jobs_train.jsonl", "split_train.jsonl")
@@ -890,7 +894,7 @@ def refine4_shares(g1=None, g2=None):
     the other parts then give up the difference in proportion, so the sum stays 1."""
     g1 = REFINE4_G["G1"] if g1 is None else float(g1)
     g2 = REFINE4_G["G2"] if g2 is None else float(g2)
-    rest = dict(REFINE4_FIXED, **REFINE4_BASE)
+    rest = dict(REFINE4_FIXED, **REFINE4_PAIRDRILL, **REFINE4_BASE)
     room = 1.0 - REFINE4_REPLAY - g1 - g2
     have = sum(rest.values())
     scale = 1.0 if abs(room - have) < 1e-4 else (room / have if have else 0.0)   # the plan's shares: as written
@@ -928,8 +932,15 @@ def plan_refine4(stats, budget_tokens, mix=None):
     named = refine4_shares(mix.get("G1"), mix.get("G2"))
     # a part whose share is 0 (G1 killed by the probe) is left out, not read in the replay
     stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP and named.get(n, 1) > 0}
-    shares = row_token_shares(stats, named, 1.0 - REFINE4_REPLAY)
-    return plan_topup(stats, budget_tokens, shares, REFINE4_REPLAY, max_views=REFINE2B_MAX_VIEWS), stats
+    replay = refine4_replay(stats)
+    shares = row_token_shares(stats, named, 1.0 - replay)
+    return plan_topup(stats, budget_tokens, shares, replay, max_views=REFINE2B_MAX_VIEWS), stats
+
+
+def refine4_replay(stats):
+    """The 4jobs other-file replay: REFINE4_REPLAY, plus the drill share when the drill file is not there (a 4jobs
+    round made before the drills replays 3% as it did)."""
+    return round(REFINE4_REPLAY + sum(v for n, v in REFINE4_PAIRDRILL.items() if n not in stats), 6)
 
 
 # plan-lite answers (plan A "Format A/B"): the plan lines become action ids only, on one line,

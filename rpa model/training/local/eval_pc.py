@@ -440,6 +440,10 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += ["split", "0"]
     if pack_splits(ex):              # the model splits requests itself: never mixed with its scores without that
         parts += ["split_task", "1"]
+    if os.environ.get("OOA_SELFCHECK", "") == "1":   # the serving self-check on: its code and frozen pair table count
+        parts += ["selfcheck", content_id(Path(rpa) / "serving" / "self_check.py"),
+                  content_id(Path(rpa) / "data" / "self_check_pairs.json"),
+                  content_id(Path(ex).parent / "self_check_pairs.json") if ex else "-"]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores

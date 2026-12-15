@@ -8,7 +8,8 @@ Corruptions (one per record, sometimes two of the checker-visible ones together)
   wrong_output     an output name is a plausible wrong one            "... has no output ..."
   undeclared_var   a step reads a variable under a wrong name          (kept only when repair cannot declare it away)
   invented_action  an action id that does not exist (file/rename)     "Unknown action ..."
-  swap_action      a nearby real action of the same toolkit (move -> delete, copy -> move)
+  swap_action      a nearby real action of the same toolkit (move -> delete, copy -> move; SWAP_PAIRS: the model's
+                   own top same-app wrong picks, e.g. create_workbook <-> open, from_records <-> to_records)
   drop_last        the last real step is missing (zip ... and never emails)
   drop_loop        the per-item steps are not inside their loop
   drop_session     the open / create step or the save step around Excel / Word edits is missing
@@ -85,6 +86,17 @@ SWAPS = {"ooa.file/move": ["ooa.file/delete", "ooa.file/copy"], "ooa.file/copy":
          "ooa.browser/get_text": ["ooa.browser/type_text"], "ooa.browser/type_text": ["ooa.browser/get_text", "ooa.browser/click"],
          "ooa.word/replace_text": ["ooa.word/read_text"], "ooa.folder/create": ["ooa.folder/delete"],
          "ooa.file/write_text": ["ooa.file/read_text"], "ooa.file/read_text": ["ooa.file/write_text"]}
+# the same-app wrong picks the round-3 model makes most (notes/RECURSIVE_PLAN.md step 0; the pairs show up in the
+# training-family probe answers too, never mined from eval answers): both directions, so own-fix (G4) rows, the DPO
+# short anchors (make_rft_data ANCHOR_KINDS swap_action) and the fix prompts all cover them. file/copy <-> file/move
+# is in the table above.
+SWAP_PAIRS = (("ooa.excel/create_workbook", "ooa.excel/open"), ("ooa.excel/write_table", "ooa.excel/open"),
+              ("ooa.datatable/from_records", "ooa.datatable/to_records"),
+              ("ooa.pdf/extract_tables", "ooa.pdf/extract_text"), ("ooa.file/copy", "ooa.file/move"))
+for _a, _b in SWAP_PAIRS:
+    for _x, _y in ((_a, _b), (_b, _a)):
+        if _y not in SWAPS.setdefault(_x, []):
+            SWAPS[_x].append(_y)
 CLOSERS = {"ooa.excel/close", "ooa.word/close", "ooa.browser/close", "ooa.email/disconnect", "ooa.database/disconnect",
            "ooa.file_transfer/disconnect", "ooa.powerpoint/close"}
 OPEN_SAVE = {"ooa.excel/open", "ooa.excel/create_workbook", "ooa.word/open", "ooa.word/create_document", "ooa.excel/save",

@@ -41,6 +41,11 @@ Stage gates (notes/ROUND_4_PLAN.md D, the round-4 plan run as round 3 stages 3a-
          over 50% kills. Also says whether 3d (DPO) is worth running: loops or overrun persist
   3d     kill (revert to 3c, --ref): held-out pair accuracy < 65% (dpo_pc's dpo_report.json), composed gain < 5, loops
          rising, or short solved down by more than 2 of 64
+  selfcheck  the serving self-check's install gate (notes/RECURSIVE_PLAN.md idea 2) on the final checkpoint: --ref the
+         self-check off, --new on (round3_suite.py selfcheck: 2 steady seeds each, OOA_SPLIT=1; use --runs). on (install,
+         round3_suite.py selfcheck-install): composed +6 or more per 150, 289 right and verified each down by 1 or less,
+         loops at most the off level, actions/needed <= 1.25, p90 time up by 20 s or less, wired-composed no worse;
+         kill: composed gain under +3 or 289 down by 3 or more; between: off (keep it off, re-test after 3d)
   null   the noise rule alone: within +-3 of the reference on the 289 set and on composed is a null result (3b and 3c
          report it too); --ref missing: the plan's base (83 of 289, composed 20 with split)
 
@@ -214,10 +219,14 @@ STEP_EARLY = 0.10              # ... or stopping early on more than this share o
 KEEP_GAIN, KEEP_LOOPS_UP, KEEP_APN, KEEP_289_DROP, KEEP_LOOP_RISE = 5, 2, 1.15, 2, 0.5
 DPO_LOOPS, DPO_APN = 3, 1.10   # 3d is worth running when loops or overrun persist after 3c
 DPO_MIN_ACC, DPO_GAIN, DPO_SHORT_DROP = 0.65, 5, 2
-STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null")
+SC_GAIN, SC_KILL_GAIN = 6, 3   # self-check: composed gain per 150 to install / under which it is killed
+SC_289_DROP, SC_KILL_289 = 1, 3   # 289 right / verified may drop by this much; this much down kills
+SC_APN, SC_P90_UP = 1.25, 20.0    # actions per needed at most; p90 seconds up by at most this
+STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null", "selfcheck")
 
 KEYS = ("s289", "composed_split", "composed_step", "composed_oracle", "composed_whole", "composed_n", "loops",
-        "actions_per_needed", "short_solved", "step_early_stop_rate", "wired_job_exact_pct", "heldout_pair_accuracy")
+        "actions_per_needed", "short_solved", "step_early_stop_rate", "wired_job_exact_pct", "heldout_pair_accuracy",
+        "s289_verified", "p90_seconds", "median_seconds", "wired_composed_right", "wired_composed_n")
 ALIASES = {"289": "s289", "right_289": "s289", "score_289": "s289", "composed": "composed_split",
            "split_right": "composed_split", "step_right": "composed_step", "oracle_right": "composed_oracle",
            "composed_requests": "composed_n", "apn": "actions_per_needed", "actions_needed": "actions_per_needed",
@@ -241,6 +250,10 @@ STAGE_DECISIONS = {
     ("3d", "keep"): "3d keep: the DPO model replaces 3c.",
     ("3d", "kill"): "3d kill: revert to 3c.",
     ("null", "null"): "Null result: do not run another SFT variant on the same data line.",
+    ("selfcheck", "on"): "Self-check passed its install gate: install it (round3_suite.py selfcheck-install writes "
+                         "settings.selfcheck true).",
+    ("selfcheck", "off"): "Self-check between the bars (+3 to +6 composed): keep it off by default; re-test after 3d.",
+    ("selfcheck", "kill"): "Kill the self-check: composed gain under +3 or the 289 set down by 3 or more; it stays off.",
     ("null", "signal"): "Outside the noise band: a real difference (re-run a promising checkpoint with 2 seeds).",
 }
 
@@ -490,6 +503,55 @@ def gate_3d(new, ref):
     return ("kill" if fails else "keep"), why
 
 
+def gate_selfcheck(new, ref):
+    """(lever, why): the self-check install gate, --new the self-check on, --ref off (the same checkpoint)."""
+    need = ("s289", "composed_split")
+    miss = [f"on {k}" for k in _missing(new, need)] + [f"off {k}" for k in _missing(ref, need)]
+    if miss:
+        return "incomplete", [f"missing: {', '.join(miss)}"]
+    why, fails = [], []
+    gain = per150(new, "composed_split") - per150(ref, "composed_split")
+    d289 = ref["s289"] - new["s289"]
+    why.append(f"composed {per150(ref, 'composed_split'):g} -> {per150(new, 'composed_split'):g} per {PER} "
+               f"({gain:+g}; install at +{SC_GAIN}, kill under +{SC_KILL_GAIN})")
+    why.append(f"289 right {ref['s289']:g} -> {new['s289']:g} (at most {SC_289_DROP} down; {SC_KILL_289} down kills)")
+    if d289 >= SC_KILL_289 or gain < SC_KILL_GAIN:
+        return "kill", why + ["failed: " + ("289 drop" if d289 >= SC_KILL_289 else "composed gain")]
+    if gain < SC_GAIN:
+        fails.append("composed gain")
+    if d289 > SC_289_DROP:
+        fails.append("289 right")
+    if new.get("s289_verified") is not None and ref.get("s289_verified") is not None:
+        why.append(f"289 verified {ref['s289_verified']:g} -> {new['s289_verified']:g} (at most {SC_289_DROP} down)")
+        if ref["s289_verified"] - new["s289_verified"] > SC_289_DROP:
+            fails.append("289 verified")
+    else:
+        fails.append("289 verified missing")
+    if new.get("loops") is not None and ref.get("loops") is not None:
+        why.append(f"loops {ref['loops']:g} -> {new['loops']:g} (at most the off level)")
+        if new["loops"] > ref["loops"]:
+            fails.append("loops")
+    if new.get("actions_per_needed") is not None:
+        why.append(f"actions/needed {new['actions_per_needed']:g} (at most {SC_APN})")
+        if new["actions_per_needed"] > SC_APN:
+            fails.append("actions/needed")
+    if new.get("p90_seconds") is not None and ref.get("p90_seconds") is not None:
+        up = new["p90_seconds"] - ref["p90_seconds"]
+        why.append(f"p90 time {ref['p90_seconds']:g} -> {new['p90_seconds']:g} s ({up:+.1f}; at most +{SC_P90_UP:g})")
+        if up > SC_P90_UP:
+            fails.append("p90 time")
+    else:
+        fails.append("p90 time missing")
+    if new.get("wired_composed_right") is not None and ref.get("wired_composed_right") is not None:
+        why.append(f"wired-composed {ref['wired_composed_right']:g} -> {new['wired_composed_right']:g} (no worse)")
+        if new["wired_composed_right"] < ref["wired_composed_right"]:
+            fails.append("wired-composed")
+    if fails:
+        why.append("not installed: " + ", ".join(fails))
+        return "off", why
+    return "on", why
+
+
 def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False):
     """(lever, why, extra) of one stage gate."""
     ref = ref or {}
@@ -509,6 +571,9 @@ def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False):
         return lever, why + nwhy, dict(extra, null_result=null)
     elif stage == "3d":
         lever, why = gate_3d(new, ref)
+        return lever, why, {}
+    elif stage == "selfcheck":
+        lever, why = gate_selfcheck(new, ref)
         return lever, why, {}
     elif stage == "null":
         null, why = null_result(new, ref)
@@ -573,6 +638,13 @@ def stage_main(argv):
             rep["why"] = why
         else:
             rep["unreadable"].append(str(a.split_test))
+    if a.stage == "selfcheck":         # the frozen pair table the "on" runs were scored with (selfcheck-install checks it)
+        shas = {(read_json(f) or {}).get("selfcheck_table") for f in a.new} - {None}
+        rep["table"] = shas.pop() if len(shas) == 1 else None
+        if len(shas) > 0:
+            lever = rep["lever"] = "incomplete"
+            rep["decision"] = "The self-check runs used different pair tables."
+            why = rep["why"] = rep["why"] + ["the --new runs were scored with different pair tables"]
     if a.stage == "start":
         rep["start_path"] = (a.new_path if lever == "3jobs" else a.ref_path) or None
     out = Path(a.out) if a.out else Path(a.rpa) / "local_run" / f"round3_gate_{a.stage}.json"

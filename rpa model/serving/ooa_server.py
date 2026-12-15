@@ -43,6 +43,7 @@ import companion_hints as CH
 import action_graph as AG
 import flow_graph as FG
 import request_split as RS
+import self_check as SC
 
 
 @dataclass
@@ -110,6 +111,10 @@ class Policy:
                                          # blocks in the prompt until the model says it is done (Router._step_run,
                                          # round 3 "continue" rows); tried before the split path, which stays the
                                          # default and takes over when it fails. OOA_STEP=1 / 0 overrides it
+    self_check_rounds: int = 0           # the self-check (serving/self_check.py): > 0 turns it on with this many
+                                         # rounds per answer; 0: off unless OOA_SELFCHECK=1 or the installed pack's
+                                         # settings.selfcheck (round3_suite.py selfcheck-install) says on
+    self_check_force: bool = True        # its prefix route (the partner action written into the answer's start)
 
     @classmethod
     def load(cls, path=None):
@@ -164,6 +169,12 @@ def step_log(request, entry):
             fo.write(json.dumps(dict(entry, request=request), ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def selfcheck_on(policy, router=None):
+    """Whether verified answers get the self-check (serving/self_check.py): OOA_SELFCHECK=1 / 0 when set, else
+    Policy.self_check_rounds > 0, else the installed pack's settings.selfcheck; never without a pair table."""
+    return SC.is_on(policy, router)
 
 
 def wants_steps(request):
@@ -445,6 +456,7 @@ class Router:
         """mode: the mode a request runs in when it names none (auto | fast | smart | ultra; None: the policy's own
         settings, without the agent team, as before modes existed)."""
         os.environ["OOA_CATALOG"] = catalog
+        self.catalog_path = catalog
         os.environ["OOA_SCHEMA"] = str(Path(platform) / "contracts/flow-schema/flow.v1.json")
         R.configure()
         self.cat = {}
@@ -470,6 +482,9 @@ class Router:
         self.trained_think = self._trained_think(examples) if self.examples is not None else False
         self.trained_split = self._trained_split(examples) if self.examples is not None else False
         self.step_setting = self._step_setting(examples) if self.examples is not None else False
+        self.selfcheck_setting = self._selfcheck_setting(examples) if self.examples is not None else False
+        # the self-check's frozen pair / cue table (training/build_selfcheck_pairs.py): beside the examples, else data/
+        self.check_table = SC.load_table(SC.find_table(examples if self.examples is not None else None), self.cat)
         self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
         self._trace = None           # per moded request: the graph trace the team graph adds its hops to
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
@@ -610,6 +625,18 @@ class Router:
             return False
         st = r.get("settings") if isinstance(r, dict) else None
         return bool(isinstance(st, dict) and st.get("step") is True)
+
+    @staticmethod
+    def _selfcheck_setting(examples):
+        """True only when the installed pack's render_report.json says settings.selfcheck is true (written by
+        round3_suite.py selfcheck-install when the self-check install gate passed); anything else is off."""
+        f = Path(examples).resolve().parent / "render_report.json"
+        try:
+            r = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        st = r.get("settings") if isinstance(r, dict) else None
+        return bool(isinstance(st, dict) and st.get("selfcheck") is True)
 
     def supports_split(self):
         """Whether the local model can split a request into jobs (the split task, Router.model_split): its backend
@@ -1175,7 +1202,7 @@ class Router:
         if len(good) == 1:
             return good[0]
         sigs = [tuple(F.actions_of(c["flow"])) for c in good]
-        cov = [SB.coverage(self, request, c["flow"]) for c in good]
+        cov = SC.best_key(self, request, good) or [SB.coverage(self, request, c["flow"]) for c in good]
         j = min(range(len(good)), key=lambda j: (cov[j], -sigs.count(sigs[j]), good[j]["k"]))
         best = good[j]
         if not best.get("clear"):
@@ -1580,7 +1607,7 @@ class Router:
             r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, agents
             r._mode = {"mode": chosen, "asked": mode, "why": f"{why}; answered as {len(jobs)} jobs"}
         res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(jobs)} jobs"], t0, assistant,
-                     existing, plan=plan, parts=True)
+                     existing, plan=plan, parts=True, self_check=False)      # (each job had its own)
         res["split"] = jobs
         res["split_tries"] = list(res.get("split_tries") or []) + [mark]    # not a generation: never in "attempts"
         return res
@@ -1649,7 +1676,7 @@ class Router:
             r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
             r._mode = {"mode": chosen, "asked": mode, "why": f"{why}; answered as {len(flows)} blocks"}
         res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(flows)} blocks, step by step"], t0,
-                     assistant, existing, plan=plan, parts=True)
+                     assistant, existing, plan=plan, parts=True, self_check=SC.is_on(self.policy, self))
         res["step"] = {"blocks": len(flows), "ended": ended}
         return res
 
@@ -1791,10 +1818,23 @@ class Router:
                            c.assistant, c.existing, reason=reason, plan=c.plan, critic=c.failed)
 
     def done(self, request, flow, source, tried, info, t0, assistant=False, existing=None, reason=None, plan=None,
-             question=None, parts=False, understood=None, critic=None, path=None):
+             question=None, parts=False, understood=None, critic=None, path=None, self_check=True):
         """flow: the verified flow dict or None. The result's "flow" is the text the client gets (answer_text).
         understood: the model's restatement of the request (result "understood"; Studio's notes start with it).
-        In a mode, the reporter's summary (report) ends Studio's notes and is the result's "report"."""
+        In a mode, the reporter's summary (report) ends Studio's notes and is the result's "report".
+        self_check: a local verified flow gets the self-check (serving/self_check.py) when it is switched on
+        (selfcheck_on); a split request's joined flow does not (its jobs had theirs)."""
+        checked = None
+        if flow is not None and self_check and source == "local" and selfcheck_on(self.policy, self):
+            ends = [x for x in (self._job_hard,) if x is not None]
+            if self.policy.time_limit:
+                ends.append(t0 + self.policy.time_limit)
+            fixed, fplan, sc_tried, checked = SC.run(self, request, flow, plan, existing, t0, min(ends) if ends else None)
+            tried = list(tried or []) + sc_tried
+            if checked["fixed"]:
+                flow, plan = fixed, fplan
+                info = list(info or []) + [f"self-check: {checked['fixed']} fix(es) kept ({checked['kept_route']})"]
+            self._agent("self_check", time.time() - checked["seconds"], fixed=checked["fixed"])
         warnings = safety.warnings(flow, self.cat) if flow is not None else []
         mode = getattr(self, "_mode", None) if self.policy.mode else None
         report = None
@@ -1814,6 +1854,8 @@ class Router:
                     res[k] = critic[k]
         if parts:
             res["built_in_parts"] = True
+        if checked is not None:
+            res["self_check"] = checked
         if understood and flow is not None:
             res["understood"] = understood
         if question:
