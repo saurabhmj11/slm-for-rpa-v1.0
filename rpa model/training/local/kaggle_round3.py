@@ -85,9 +85,15 @@ def working_dir():
     return Path(os.environ.get("KAGGLE_WORKING_DIR", "/kaggle/working"))
 
 
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._/\-]")
+
+
 def stored_name(rel):
-    """The name a file has inside the upload and round3_work: no spaces (the kit's real name is in the manifest)."""
-    return rel.replace(" ", "_sp_")
+    """The name a file has inside the upload and round3_work: letters, digits and . _ / - only (the kit's real name
+    is in the manifest, which restore uses). Kaggle refuses other characters in a dataset's file names, e.g. the '#'
+    of eval_pc's second run ('installed_model_#2.json'); a space stays '_sp_' as before, any other one '_xHH_'."""
+    return _SAFE_NAME.sub(lambda m: "_sp_" if m.group() == " " else
+                          "".join(f"_x{b:02x}_" for b in m.group().encode("utf-8")), rel)
 
 
 def read_json(p, default=None):
