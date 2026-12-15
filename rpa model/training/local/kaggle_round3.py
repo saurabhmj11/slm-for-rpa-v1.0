@@ -1,0 +1,754 @@
+"""Round 3 on Kaggle (free GPU notebooks): the helper behind launch/round3_kaggle.ipynb. The notebook's four cells call
+cell_check, cell_restore, cell_run and cell_save; the real work is round3_run.py (the Python twin of RUN_ROUND3.ps1),
+with the same stamps and folder layout as the PC, so a run can move between the PC and Kaggle.
+
+What is where on Kaggle
+  /kaggle/input/<dataset>/            the kit the PC made (launch/PACK_FOR_KAGGLE.ps1 -> pack_for_kaggle.py): a folder
+                                      with kaggle_kit.json (or one zip holding it), read-only
+  /kaggle/input/<notebook>/round3_work   an earlier session's saved state (this notebook's output added as input)
+  /kaggle/working/v7                  the v7 folder (holds "rpa model"), copied from the kit: the run's --root
+  /kaggle/working/round3_results      the run's results folder (beside v7, as on the PC)
+  /kaggle/working/round3_work         what the next session needs, written by cell_save (the notebook's Output)
+
+Saving: every file under v7, round3_results, d8_backup_before_round3 and my_requests.jsonl that is not the kit's own
+file as uploaded (new, or changed: other size or time) is MOVED into round3_work/files, kit files that are gone are
+listed as deleted, then those folders are removed, so the Output holds only the state (and the zips) and stays under
+the budget. The next session copies the kit again and lays round3_work over it. Kaggle keeps no file times, so both
+the kit and round3_work carry every file's size and time, set again on restore: the stamps of the data steps and the
+score caches compare sizes and times (file_sig), and a lost time would redo hours of work.
+
+    python kaggle_round3.py check | restore | run [--hours H] [--extra "..."] | save [--budget-gb G] | status
+    python kaggle_round3.py unpack --work round3_work --kit V7     (on the PC: a Kaggle state over the v7 folder)
+Test overrides: KAGGLE_INPUT_DIR, KAGGLE_WORKING_DIR (the /kaggle paths), OOA_KAGGLE_SESSION_HOURS."""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+MARKER = "kaggle_kit.json"           # the kit's manifest (at the top of the uploaded folder)
+WORK = "round3_work"                 # the saved state (the notebook's Output)
+WORK_STATE = "work_state.json"
+KIT = "v7"                           # the v7 folder (holds "rpa model"): round3_run.py --root
+RPA = "rpa model"
+RESULTS = "round3_results"           # the run's results folder, beside v7 (as RUN_ROUND3.ps1's $Out)
+BACKUP = "d8_backup_before_round3"   # beside v7 (as RUN_ROUND3.ps1's $Backup)
+MINE = "my_requests.jsonl"           # beside v7: the owner's own requests (scored only)
+ROOTS = (KIT, RESULTS, BACKUP, MINE)
+RESTORED = ".round3_restored.json"   # in /kaggle/working: this session restored (kit + state)
+KIT_COPY = ".round3_kit_files.json"  # in /kaggle/working: the kit's file list (what save compares with)
+SESSION = ".round3_session.json"     # in /kaggle/working: when this session began (for the time budget)
+CHECK = ".round3_check.json"         # in /kaggle/working: cell 1's findings (GPU, dtype)
+RUN_RC = "round3_run_rc.json"        # in /kaggle/working: how the last run ended
+RUN_LOG = "kaggle_run_log.txt"       # in round3_results: every session's run output
+RESULTS_ZIP = "round3_results.zip"
+MODEL_ZIP = "round3_model.zip"
+STAGES = ("3a", "audit", "probe", "3b", "3c", "3d", "final")
+SKIP_NAMES = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
+SKIP_SUFFIXES = (".pyc",)
+SESSION_HOURS = 12.0                 # Kaggle stops a session after 12 hours
+SAVE_RESERVE = 0.5                   # hours kept for the save cell
+BUDGET_GB = 18.5                     # the Output (round3_work + zips) stays under this (Kaggle keeps about 19.5 GB)
+# modules the run imports that a Kaggle image may lack (the kit's wheels/ holds Linux wheels for them when the PC could
+# download them); nanochat's own imports are tried too (missing_modules)
+NEED_MODULES = ("tiktoken", "rustbpe", "jsonschema", "psutil", "regex", "filelock")
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def input_dir():
+    return Path(os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input"))
+
+
+def working_dir():
+    return Path(os.environ.get("KAGGLE_WORKING_DIR", "/kaggle/working"))
+
+
+def stored_name(rel):
+    """The name a file has inside the upload and round3_work: no spaces (the kit's real name is in the manifest)."""
+    return rel.replace(" ", "_sp_")
+
+
+def read_json(p, default=None):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(p, obj):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def gb(n):
+    return f"{n / 1e9:.2f} GB"
+
+
+def skipped(rel):
+    parts = rel.split("/")
+    return any(p in SKIP_NAMES for p in parts) or rel.endswith(SKIP_SUFFIXES)
+
+
+def set_time(p, mtime_ns):
+    os.utime(p, ns=(int(mtime_ns), int(mtime_ns)))
+
+
+def same(stat_entry, kit_entry):
+    """A file is the kit's own when its size is the kit's and its time the same second (as file_sig sees it)."""
+    return stat_entry[0] == kit_entry[0] and int(stat_entry[1]) // 10 ** 9 == int(kit_entry[1]) // 10 ** 9
+
+
+def scan(working, roots=ROOTS):
+    """{rel: [size, mtime_ns]} of every file under the roots in working (caches skipped)."""
+    working = Path(working)
+    out = {}
+    for r in roots:
+        top = working / r
+        if top.is_file():
+            st = top.stat()
+            out[r] = [st.st_size, st.st_mtime_ns]
+            continue
+        for dp, dns, fns in os.walk(top):
+            dns[:] = [d for d in dns if d not in SKIP_NAMES]
+            for f in fns:
+                p = Path(dp) / f
+                rel = p.relative_to(working).as_posix()
+                if skipped(rel) or p.is_symlink():
+                    continue
+                st = p.stat()
+                out[rel] = [st.st_size, st.st_mtime_ns]
+    return out
+
+
+def walk_find(top, name, depth=5):
+    """Folders under top (at most depth levels down) that hold a file or folder called name."""
+    top = Path(top)
+    found = []
+    if not top.is_dir():
+        return found
+    base = len(top.parts)
+    for dp, dns, fns in os.walk(top):
+        if len(Path(dp).parts) - base >= depth:
+            dns[:] = []
+        if name in fns or name in dns:
+            found.append(Path(dp))
+        dns[:] = [d for d in dns if d not in SKIP_NAMES and d != WORK + ".old"]
+    return found
+
+
+# ---------------------------------------------------------------------------------------------- the kit
+class Kit:
+    """The uploaded kit: a folder with kaggle_kit.json (Kaggle extracts an uploaded zip) or the zip itself."""
+
+    def __init__(self, path, zip_prefix=None):
+        self.path = Path(path)
+        self.zip_prefix = zip_prefix
+        if zip_prefix is None:
+            self.manifest = read_json(self.path / MARKER, {})
+        else:
+            with zipfile.ZipFile(self.path) as z:
+                self.manifest = json.loads(z.read(zip_prefix + MARKER).decode("utf-8"))
+        self.files = self.manifest.get("files") or {}
+        self.id = self.manifest.get("kit_id") or "-"
+
+    @property
+    def is_zip(self):
+        return self.zip_prefix is not None
+
+    def size(self):
+        return sum(v[0] for v in self.files.values())
+
+    def wheels(self, tmp=None):
+        """The folder of the kit's Linux wheels (taken out of the zip first), or None."""
+        if self.is_zip:
+            w = Path(tmp or "/tmp/round3_wheels")
+            with zipfile.ZipFile(self.path) as z:
+                names = [n for n in z.namelist() if n.startswith(self.zip_prefix + "wheels/") and n.endswith(".whl")]
+                for n in names:
+                    w.mkdir(parents=True, exist_ok=True)
+                    (w / Path(n).name).write_bytes(z.read(n))
+            return w if names else None
+        w = self.path / "wheels"
+        return w if w.is_dir() and any(w.glob("*.whl")) else None
+
+    def copy_to(self, working):
+        """Every kit file into working at its real name with its PC time. -> files copied."""
+        working = Path(working)
+        n = 0
+        if self.is_zip:
+            with zipfile.ZipFile(self.path) as z:
+                for rel, (size, mt, stored) in self.files.items():
+                    dst = working / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(self.zip_prefix + stored) as fi, open(dst, "wb") as fo:
+                        shutil.copyfileobj(fi, fo, 1 << 22)
+                    set_time(dst, mt)
+                    n += 1
+        else:
+            for rel, (size, mt, stored) in self.files.items():
+                src = self.path / stored
+                dst = working / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                set_time(dst, mt)
+                n += 1
+        return n
+
+
+def find_kit(inp=None):
+    """The uploaded kit under /kaggle/input (the newest when there are several), or None."""
+    inp = Path(inp or input_dir())
+    kits = [Kit(d) for d in walk_find(inp, MARKER) if (d / MARKER).is_file()]
+    if not kits:
+        for dp, dns, fns in os.walk(inp):
+            if len(Path(dp).parts) - len(inp.parts) >= 4:
+                dns[:] = []
+            for f in fns:
+                if f.lower().endswith(".zip"):
+                    try:
+                        with zipfile.ZipFile(Path(dp) / f) as z:
+                            m = [n for n in z.namelist() if n == MARKER or n.endswith("/" + MARKER)]
+                    except (OSError, zipfile.BadZipFile):
+                        continue
+                    if m:
+                        kits.append(Kit(Path(dp) / f, m[0][:-len(MARKER)]))
+    kits = [k for k in kits if k.files]
+    return max(kits, key=lambda k: k.manifest.get("made", "")) if kits else None
+
+
+def find_previous(inp=None, working=None):
+    """The newest whole saved state: round3_work (with a complete work_state.json) under /kaggle/input (an earlier
+    session's Output added as input) or in /kaggle/working (this session saved before). -> its folder or None."""
+    cands = []
+    for top in (Path(inp or input_dir()), Path(working or working_dir())):
+        for d in walk_find(top, WORK, depth=4):
+            w = d / WORK
+            st = read_json(w / WORK_STATE, {})
+            if st.get("complete"):
+                cands.append((st.get("saved", ""), st.get("session", 0), w))
+    return max(cands, key=lambda c: (c[0], c[1]))[2] if cands else None
+
+
+# ---------------------------------------------------------------------------------------------- stages
+def stages_status(rpa):
+    """{stage: its stamp or None}, read as RUN_ROUND3.ps1's Stage-Done: a stamp counts only when its "after" is the
+    id of the stage before it ("start" for 3a)."""
+    out, prev = {}, "start"
+    for s in STAGES:
+        st = read_json(Path(rpa) / "local_run" / "round3" / s / "stage_done.json")
+        ok = isinstance(st, dict) and prev and str(st.get("after")) == prev
+        out[s] = st if ok else None
+        prev = str(st.get("id")) if isinstance(st, dict) and st.get("id") else ""
+    return out
+
+
+def installed_step(rpa):
+    d8 = Path(rpa) / "nanochat_base" / "chatsft_checkpoints" / "d8"
+    steps = [int(m.group(1)) for f in (d8.glob("model_*.pt") if d8.is_dir() else [])
+             for m in [re.match(r"model_(\d+)\.pt$", f.name)] if m]
+    return max(steps) if steps else None
+
+
+def describe(stages):
+    return ", ".join(f"{s} {'done (' + str(st.get('lever') or 'ok') + ')' if st else 'not done'}"
+                     for s, st in stages.items())
+
+
+# ---------------------------------------------------------------------------------------------- packages
+def missing_modules(names=NEED_MODULES, nanochat=None):
+    """Modules that cannot be imported: the named ones (found by spec) and, with nanochat (the folder holding the
+    nanochat package), whatever importing nanochat.tokenizer / nanochat.gpt reports missing (torch excluded)."""
+    gone = [m for m in names if importlib.util.find_spec(m) is None]
+    if nanochat and Path(nanochat).is_dir():
+        code = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                "for m in ('nanochat.tokenizer', 'nanochat.gpt'):\n"
+                "    try:\n        __import__(m)\n"
+                "    except ModuleNotFoundError as e:\n        print('MISSING', e.name)\n"
+                "    except Exception as e:\n        print('OTHER', m, type(e).__name__, e)\n")
+        r = subprocess.run([sys.executable, "-c", code, str(nanochat)], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            if line.startswith("MISSING "):
+                name = line.split()[1].split(".")[0]
+                if name not in gone and name != "torch" and name != "nanochat":
+                    gone.append(name)
+    return gone
+
+
+def ensure_packages(wheels=None, nanochat=None, rounds=3):
+    """Install what is missing: first from the kit's wheels (no internet needed), then from the internet when the
+    account has it. -> modules still missing."""
+    gone = missing_modules(nanochat=nanochat)
+    for _ in range(rounds):
+        if not gone:
+            return []
+        log(f"missing Python modules: {', '.join(gone)}")
+        if wheels:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-index", "--find-links", str(wheels)]
+                           + gone, check=False)
+        still = missing_modules(nanochat=nanochat)
+        if still:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check",
+                            "--timeout", "15", "--retries", "0"] + still, check=False)
+            still = missing_modules(nanochat=nanochat)
+        if still == gone:
+            return still
+        gone = still
+    return gone
+
+
+# ---------------------------------------------------------------------------------------------- cell 1: check
+def session_hours_left(working=None):
+    """Hours of this session left for the run (the save keeps SAVE_RESERVE)."""
+    st = read_json(Path(working or working_dir()) / SESSION, {})
+    began = st.get("began") or time.time()
+    total = float(os.environ.get("OOA_KAGGLE_SESSION_HOURS", SESSION_HOURS))
+    return total - SAVE_RESERVE - (time.time() - began) / 3600
+
+
+def gpu_info():
+    """(name, capability, count) of the GPU, or None (torch imported only here)."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_name(0), tuple(torch.cuda.get_device_capability(0)), torch.cuda.device_count()
+
+
+def pick_dtype(cap):
+    """bfloat16 needs capability 8.0; v7 overflows in float16, so a P100 / T4 trains and scores in float32."""
+    return "bfloat16" if cap and tuple(cap) >= (8, 0) else "float32"
+
+
+def cell_check(hours=11, need_gpu=True):
+    """Cell 1: the kit, an earlier session's state, the GPU, the disk. Raises (stops the notebook) when the kit or
+    the GPU is missing: nothing would be saved anyway."""
+    working = working_dir()
+    working.mkdir(parents=True, exist_ok=True)
+    if not (working / SESSION).exists():
+        write_json(working / SESSION, {"began": time.time()})
+    kit = find_kit()
+    if kit is None:
+        raise SystemExit("NO KIT FOUND under /kaggle/input. Right panel: Add Input (+) > Your Datasets > the dataset "
+                         "you uploaded (kaggle_upload), then run this cell again.")
+    log(f"kit: {kit.path} ({len(kit.files)} files, {gb(kit.size())}, made {kit.manifest.get('made', '?')}"
+        f"{', one zip' if kit.is_zip else ''})")
+    prev = find_previous()
+    if prev:
+        st = read_json(prev / WORK_STATE, {})
+        log(f"saved state of an earlier session: {prev} (session {st.get('session')}, saved {st.get('saved')}): "
+            + describe(st.get("stages") or {}))
+        if st.get("kit_id") != kit.id:
+            log("  note: it was saved on another kit upload; it is laid over this one all the same")
+    else:
+        log("no saved state of an earlier session: the run starts from the kit (the PC's state)")
+    g = gpu_info()
+    if g is None:
+        msg = ("NO GPU. Right panel: Session options > Accelerator > GPU P100 (or GPU T4 x2), then run all cells "
+               "again.")
+        if need_gpu:
+            raise SystemExit(msg)
+        log(msg)
+    dtype = pick_dtype(g[1] if g else None)
+    if g:
+        log(f"GPU: {g[0]} (capability {g[1][0]}.{g[1][1]}, {g[2]} GPU(s); the run uses one) -> {dtype}"
+            + (" (no bfloat16, and v7 overflows in float16)" if dtype == "float32" else ""))
+    free = shutil.disk_usage(working).free
+    log(f"free disk in {working}: {gb(free)}; the kit needs {gb(kit.size())} plus about 5-8 GB as the run goes")
+    if free < kit.size() + 4e9:
+        log("WARNING: little free disk for this kit (see READ_ME_KAGGLE.txt)")
+    left = session_hours_left()
+    log(f"time: this session can run about {min(hours, left):.1f} h (Kaggle stops a session at 12 h; "
+        f"{SAVE_RESERVE} h kept for saving)")
+    info = {"kit": str(kit.path), "kit_zip": kit.is_zip, "kit_id": kit.id, "previous": str(prev) if prev else None,
+            "gpu": g[0] if g else None, "dtype": dtype, "free": free}
+    write_json(working / CHECK, info)
+    return info
+
+
+# ---------------------------------------------------------------------------------------------- cell 2: restore
+def place(rel, places):
+    """Where a saved file goes: its first path part (v7, round3_results, ...) mapped by places."""
+    top, _, rest = rel.partition("/")
+    base = Path(places[top])
+    return base / rest if rest else base
+
+
+def apply_work(work, places):
+    """round3_work laid over the folders in places ({root name: folder}): files deleted by the run removed, the
+    saved files copied with their times. -> (files, bytes, removed)."""
+    st = read_json(Path(work) / WORK_STATE, {}) or {}
+    gone = 0
+    for rel in st.get("deleted") or []:
+        p = place(rel, places)
+        if p.is_file():
+            p.unlink()
+            gone += 1
+    n = size = 0
+    for rel, (sz, mt, stored) in (st.get("files") or {}).items():
+        dst = place(rel, places)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(work) / "files" / stored, dst)
+        set_time(dst, mt)
+        n += 1
+        size += sz
+    return n, size, gone
+
+
+def restore(kit, prev=None, working=None):
+    """The kit copied into working with its PC times, then the saved state laid over it. Safe to run again: a session
+    that already restored keeps its folders (and the run's progress in them). -> True when it copied now."""
+    working = Path(working or working_dir())
+    if (working / RESTORED).exists() and (working / KIT).is_dir():
+        r = read_json(working / RESTORED, {})
+        log(f"already restored in this session ({r.get('time')}): the folders are kept as they are now")
+        return False
+    for r in ROOTS:                                   # anything half-copied by an earlier try
+        p = working / r
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.exists():
+            p.unlink()
+    t = time.time()
+    n = kit.copy_to(working)
+    log(f"copied the kit: {n} files ({gb(kit.size())}) in {time.time() - t:.0f} s")
+    write_json(working / KIT_COPY, {"kit_id": kit.id, "files": {k: v[:2] for k, v in kit.files.items()}})
+    session = 1
+    if prev:
+        st = read_json(Path(prev) / WORK_STATE, {})
+        n, size, gone = apply_work(prev, {r: working / r for r in ROOTS})
+        session = int(st.get("session") or 0) + 1
+        log(f"laid the saved state over it: {n} files ({gb(size)}), {gone} kit file(s) removed (moved or deleted "
+            "by the run)")
+    saved = (read_json(Path(prev) / WORK_STATE, {}) or {}).get("files") or {} if prev else {}
+    bad = [rel for rel, v in scan(working).items() if rel in kit.files and v[0] != kit.files[rel][0]
+           and rel not in saved]
+    if bad:
+        raise SystemExit(f"{len(bad)} file(s) copied with another size, e.g. {bad[:3]}: the disk may be full")
+    write_json(working / RESTORED, {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kit_id": kit.id,
+                                    "previous": str(prev) if prev else None, "session": session})
+    return True
+
+
+def cell_restore():
+    """Cell 2: restore (see restore), then the Python modules the run needs."""
+    working = working_dir()
+    kit = find_kit()
+    if kit is None:
+        raise SystemExit("no kit: run cell 1 first")
+    restore(kit, find_previous(), working)
+    rpa = working / KIT / RPA
+    st = stages_status(rpa)
+    log(f"stages now: {describe(st)}; installed model step {installed_step(rpa)}")
+    wheels = kit.wheels()
+    info = read_json(working / CHECK, {}) or {}
+    info["wheels"] = str(wheels) if wheels else None
+    write_json(working / CHECK, info)
+    gone = ensure_packages(wheels, rpa / "nanochat")
+    if gone:
+        raise SystemExit(f"these Python modules are missing and could not be installed: {', '.join(gone)}. Either "
+                         "run PACK_FOR_KAGGLE.ps1 again on a PC with internet (it puts their Linux wheels in the kit) "
+                         "and upload the kit again, or turn Internet on (Settings > Internet; needs a phone-verified "
+                         "account), then run the cells again.")
+    log(f"free disk now: {gb(shutil.disk_usage(working).free)}")
+    log("READY")
+
+
+# ---------------------------------------------------------------------------------------------- cell 3: run
+def run_command(working, hours, dtype, extra="", wheels=None):
+    rpa = Path(working) / KIT / RPA
+    return [sys.executable, str(rpa / "training" / "local" / "round3_run.py"), "--root", str(Path(working) / KIT),
+            "--hours", f"{hours:.2f}", "--dtype", dtype] + (["--wheels", str(wheels)] if wheels else []) \
+        + shlex.split(extra or "")
+
+
+def cell_run(hours=11, extra="", dtype=None):
+    """Cell 3: round3_run.py on the restored folder for the time this session has left. Never raises: the save cell
+    must run whatever happens here. -> the run's exit code (0 done, 3 stopped for time: run again)."""
+    working = working_dir()
+    rpa = working / KIT / RPA
+    if not ((working / RESTORED).exists() and rpa.is_dir()):
+        log("not restored in this session (or already saved): run cell 2 first")
+        return None
+    script = rpa / "training" / "local" / "round3_run.py"
+    if not script.exists():
+        log(f"the kit has no {script.name}: make the kit again with the newest round3_kit.zip (PACK_FOR_KAGGLE.ps1)")
+        return None
+    info = read_json(working / CHECK, {}) or {}
+    dtype = dtype or info.get("dtype") or pick_dtype(None)
+    wheels = info.get("wheels") if info.get("wheels") and Path(info["wheels"]).is_dir() else None
+    left = session_hours_left(working)
+    h = min(float(hours), left)
+    if h < 0.5:
+        log(f"only {max(left, 0):.1f} h of this session left: not starting; the save cell runs next")
+        return None
+    cmd = run_command(working, h, dtype, extra, wheels)
+    out = working / RESULTS
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", OOA_DTYPE=dtype)
+    log("$ " + " ".join(shlex.quote(c) for c in cmd))
+    t = time.time()
+    rc = None
+    try:
+        with open(out / RUN_LOG, "a", encoding="utf-8") as fo:
+            fo.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} Kaggle session: {' '.join(cmd)}\n")
+            pr = subprocess.Popen(cmd, cwd=str(rpa), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace")
+            for line in pr.stdout:
+                print(line, end="", flush=True)
+                fo.write(line)
+            rc = pr.wait()
+    except Exception as e:                            # noqa: BLE001  (the save cell must still run)
+        log(f"the run could not be started or followed: {type(e).__name__}: {e}")
+    write_json(working / RUN_RC, {"rc": rc, "hours": round(h, 2), "minutes": round((time.time() - t) / 60, 1),
+                                  "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    log(f"\nround3_run.py ended with exit code {rc} after {(time.time() - t) / 3600:.1f} h"
+        + (" (stopped for the time budget: another session continues)" if rc == 3 else ""))
+    return rc
+
+
+# ---------------------------------------------------------------------------------------------- cell 4: save
+def finished_runs(working):
+    """Run folders (local_run/refine*) whose training finished: their chunks were made into the stage's pack."""
+    out = set()
+    lr = Path(working) / KIT / RPA / "local_run"
+    for st_f in lr.glob("refine*/state.json") if lr.is_dir() else []:
+        st = read_json(st_f, {})
+        if isinstance(st, dict) and st.get("finished") and not st_f.parent.name == "refine3jobs":
+            out.add(st_f.parent.relative_to(working).as_posix() + "/")
+    return out
+
+
+def drop_rules(working):
+    """What can go when the Output would be over the budget, in order: [(why, predicate(rel))]."""
+    fin = finished_runs(working)
+    lr = f"{KIT}/{RPA}/local_run/"
+
+    def answers_done(rel):
+        if not rel.startswith(lr + "round3/") or not (rel.endswith("answers.jsonl") or rel.endswith(".rows.json")):
+            return False
+        return (Path(working) / rel).parent.joinpath("numbers.json").exists()
+
+    return [("the scoring cache of eval_pc (local_run/eval)", lambda rel: rel.startswith(lr + "eval/")),
+            ("the chunks of finished training runs (made into their stage's pack)",
+             lambda rel: any(rel.startswith(f + "chunks/") for f in fin)),
+            ("per-request answers of finished eval suites", answers_done)]
+
+
+def plan_save(changed, budget, rules):
+    """(kept {rel: entry}, dropped [(rel, why)]): files dropped by the rules in order until the kept size is within
+    the budget (bytes)."""
+    kept = dict(changed)
+    dropped = []
+    total = sum(v[0] for v in kept.values())
+    for why, pred in rules:
+        if total <= budget:
+            break
+        for rel in sorted(kept):
+            if pred(rel):
+                total -= kept[rel][0]
+                dropped.append((rel, why))
+                del kept[rel]
+    return kept, dropped
+
+
+def zip_folder(src, dst, arc_root=""):
+    tmp = Path(str(dst) + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in sorted(Path(src).rglob("*")):
+            if f.is_file() and not skipped(f.as_posix()):
+                zf.write(f, (Path(arc_root) / f.relative_to(src)).as_posix())
+    os.replace(tmp, dst)
+
+
+def model_zip(working, dst):
+    """The installed model to take back to the PC: "rpa model/nanochat_base/chatsft_checkpoints/d8" (the newest step),
+    "rpa model/sft" (catalog, examples, render settings) and the install history."""
+    rpa = Path(working) / KIT / RPA
+    step = installed_step(rpa)
+    d8 = rpa / "nanochat_base" / "chatsft_checkpoints" / "d8"
+    tmp = Path(str(dst) + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED) as zf:
+        for f in sorted(d8.iterdir()):
+            m = re.match(r"(model|meta)_(\d+)\.(pt|json)$", f.name)
+            if f.is_file() and (not m or int(m.group(2)) == step) and not f.name.startswith("optim_"):
+                zf.write(f, f"{RPA}/nanochat_base/chatsft_checkpoints/d8/{f.name}")
+        for f in sorted((rpa / "sft").glob("*")) if (rpa / "sft").is_dir() else []:
+            if f.is_file():
+                zf.write(f, f"{RPA}/sft/{f.name}")
+        h = rpa / "nanochat_base" / "topup_history.jsonl"
+        if h.exists():
+            zf.write(h, f"{RPA}/nanochat_base/topup_history.jsonl")
+    os.replace(tmp, dst)
+
+
+def save(working=None, budget_gb=BUDGET_GB):
+    """Everything the next session needs into round3_work (see the module doc), the zips when round 3 is finished,
+    the rest of the working folders removed. Safe to run again (a stopped save carries on). -> work_state dict."""
+    working = Path(working or working_dir())
+    w = working / WORK
+    if not (working / KIT).is_dir():
+        st = read_json(w / WORK_STATE, {})
+        if st.get("complete"):
+            log(f"already saved ({st.get('saved')}): nothing left to save")
+            return st
+        log("nothing to save: the v7 folder is not here (run cells 2 and 3 first)")
+        return {}
+    kit_files = (read_json(working / KIT_COPY, {}) or {}).get("files")
+    if kit_files is None:
+        log("the kit's file list is missing (cell 2 did not finish): nothing is saved")
+        return {}
+    rpa = working / KIT / RPA
+    stages = stages_status(rpa)
+    finished = bool(stages.get("final"))
+    old = read_json(w / WORK_STATE, {}) if w.exists() else {}
+    if old.get("complete"):                          # an older save, already restored into v7: rebuilt from v7
+        shutil.rmtree(working / (WORK + ".old"), ignore_errors=True)
+        os.replace(w, working / (WORK + ".old"))
+        old = {}
+    moved = {rel: v for rel, v in (old.get("files") or {}).items()
+             if not (working / rel).exists() and (w / "files" / v[2]).exists()}       # a stopped save's moves
+    now = scan(working)
+    changed = {rel: v for rel, v in now.items() if rel not in kit_files or not same(v, kit_files[rel])}
+    # the zips first (they are made from the folders before the files move)
+    zips = 0
+    if finished:
+        if (working / RESULTS).is_dir():
+            zip_folder(working / RESULTS, working / RESULTS_ZIP)
+        if installed_step(rpa) is not None and any(r.startswith(f"{KIT}/{RPA}/nanochat_base/chatsft_checkpoints/d8/")
+                                                    for r in changed):
+            model_zip(working, working / MODEL_ZIP)
+    for z in (RESULTS_ZIP, MODEL_ZIP):
+        if (working / z).exists():
+            zips += (working / z).stat().st_size
+    budget = budget_gb * 1e9 - zips - sum(v[0] for v in moved.values())
+    kept, dropped = plan_save(changed, budget, drop_rules(working))
+    for rel, why in dropped:
+        log(f"  over the budget, not saved: {rel} ({why})")
+    files = dict(moved)
+    files.update({rel: [v[0], v[1], stored_name(rel)] for rel, v in kept.items()})
+    deleted = sorted(rel for rel in kit_files if rel not in now and rel not in files)
+    deleted += sorted(rel for rel, _w in dropped if rel in kit_files)
+    rc = read_json(working / RUN_RC, {}) or {}
+    restored = read_json(working / RESTORED, {}) or {}
+    state = {"complete": False, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "session": restored.get("session", 1),
+             "kit_id": (read_json(working / KIT_COPY, {}) or {}).get("kit_id"), "files": files, "deleted": deleted,
+             "dropped": [r for r, _w in dropped], "rc": rc.get("rc"), "finished": finished,
+             "stages": {s: ({"lever": v.get("lever"), "time": v.get("time")} if v else None)
+                        for s, v in stages.items()},
+             "installed_step": installed_step(rpa)}
+    write_json(w / WORK_STATE, state)                 # first: a stopped save knows what it moved
+    for rel in kept:
+        dst = w / "files" / stored_name(rel)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(working / rel), str(dst))
+    state["complete"] = True
+    write_json(w / WORK_STATE, state)
+    for r in ROOTS:
+        p = working / r
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.exists():
+            p.unlink()
+    for f in (RESTORED, KIT_COPY):
+        if (working / f).exists():
+            (working / f).unlink()
+    shutil.rmtree(working / (WORK + ".old"), ignore_errors=True)
+    size = sum(v[0] for v in files.values())
+    log(f"saved {len(files)} files ({gb(size)}) in {w}; {len(deleted)} kit file(s) listed as deleted"
+        + (f"; zips {gb(zips)}" if zips else ""))
+    return state
+
+
+def verdict(state, rc=None):
+    """The closing message: finished, or what to click for the next session."""
+    stages = state.get("stages") or {}
+    lines = ["", "=" * 100, "stages: " + ", ".join(f"{s} {('done (' + str(v.get('lever') or 'ok') + ')') if v else 'not done'}"
+                                                   for s, v in stages.items())]
+    if state.get("finished"):
+        lines += ["ROUND 3 IS FINISHED.",
+                  f"Output tab of this notebook version: download {RESULTS_ZIP} and send it back."
+                  + (f" {MODEL_ZIP} holds the installed model for the PC (see READ_ME_KAGGLE.txt)."
+                     if (working_dir() / MODEL_ZIP).exists() else "")]
+    elif rc not in (0, 3, None):
+        lines += [f"THE RUN STOPPED WITH AN ERROR (exit code {rc}); its progress is saved.",
+                  "Read the lines above the error. Often running again continues (same steps as 'run again' below);",
+                  f"if it stops at the same place again, download {RESULTS_ZIP} if there is one (or the log "
+                  f"{RESULTS}/{RUN_LOG} inside {WORK}) and send it."]
+    if not state.get("finished"):
+        lines += ["NOT FINISHED: RUN AGAIN (a new session continues where this one stopped).",
+                  "  1. Wait until this version shows 'Successful' (the Output is kept only then).",
+                  "  2. Open the notebook (Edit). Right panel: Add Input (+) > Your Work > Notebooks > this notebook >",
+                  "     Add (or, when it is already an input, pick its newest version). Keep the kit dataset as input.",
+                  "  3. Save Version > Save & Run All (Commit). About 30 GPU hours a week are free."]
+    lines.append("=" * 100)
+    log("\n".join(lines))
+
+
+def cell_save(budget_gb=BUDGET_GB):
+    """Cell 4: save (never raises: a failure is printed)."""
+    working = working_dir()
+    rc = (read_json(working / RUN_RC, {}) or {}).get("rc")
+    try:
+        state = save(working, budget_gb)
+    except Exception as e:                            # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        log(f"SAVING FAILED: {type(e).__name__}: {e}. The folders are left as they are.")
+        return None
+    if state:
+        verdict(state, rc)
+    return state
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("step", choices=("check", "restore", "run", "save", "status", "unpack"))
+    ap.add_argument("--work", default="", help="unpack: a downloaded round3_work folder")
+    ap.add_argument("--kit", default="", help="unpack: the PC's v7 folder (holds 'rpa model')")
+    ap.add_argument("--hours", type=float, default=11)
+    ap.add_argument("--extra", default="")
+    ap.add_argument("--budget-gb", type=float, default=BUDGET_GB)
+    ap.add_argument("--no-gpu", action="store_true", help="check: do not stop without a GPU")
+    a = ap.parse_args(argv)
+    if a.step == "check":
+        cell_check(a.hours, need_gpu=not a.no_gpu)
+    elif a.step == "restore":
+        cell_restore()
+    elif a.step == "run":
+        rc = cell_run(a.hours, a.extra)
+        return 0 if rc in (0, 3) else 1
+    elif a.step == "save":
+        return 0 if cell_save(a.budget_gb) is not None else 1
+    elif a.step == "unpack":                          # back to the PC: the Kaggle state over the v7 folder
+        kit = Path(a.kit)
+        if not (kit / RPA).is_dir() or not (Path(a.work) / WORK_STATE).exists():
+            log("unpack needs --work (a round3_work folder with work_state.json) and --kit (the folder holding "
+                "'rpa model')")
+            return 1
+        places = {KIT: kit, RESULTS: kit.parent / RESULTS, BACKUP: kit.parent / BACKUP, MINE: kit.parent / MINE}
+        n, size, gone = apply_work(a.work, places)
+        log(f"{n} files ({gb(size)}) copied over {kit}, {gone} removed: "
+            + describe(stages_status(kit / RPA)) + ". Run RUN_ROUND3.ps1 to continue on the PC.")
+    else:
+        rpa = working_dir() / KIT / RPA
+        log(describe(stages_status(rpa)) if rpa.is_dir() else "not restored")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

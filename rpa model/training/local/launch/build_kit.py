@@ -5,7 +5,9 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
     python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
     python training/local/launch/build_kit.py OUT_DIR --round split split_kit.zip (RUN_SPLIT.ps1, READ_ME_SPLIT.txt)
-    python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt;
+                                                                 Kaggle: PACK_FOR_KAGGLE.ps1, READ_ME_KAGGLE.txt,
+                                                                 round3_kaggle.ipynb)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -45,7 +47,9 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "all": ("all_kit", ("RUN_ALL.ps1", "READ_ME_ALL.txt")),
         "2e2": ("round2e2_kit", ("RUN_ROUND2E2.ps1", "READ_ME_2E2.txt")),
         "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt")),
-        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1"))}
+        # round 3 on the PC, or on Kaggle (PACK_FOR_KAGGLE.ps1 packs the v7 folder; the notebook runs round3_run.py)
+        "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1", "PACK_FOR_KAGGLE.ps1",
+                                  "READ_ME_KAGGLE.txt", "round3_kaggle.ipynb"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
@@ -74,7 +78,9 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                     "training/make_state_rows.py", "training/make_own_fix.py", "training/gen_fix.py",
                     "training/compose_flows.py", "training/rl_setup.py", "training/local/make_rft_data.py",
                     "training/local/dpo_pc.py", "training/local/round3_gate.py", "training/local/round3_suite.py",
-                    "training/local/make_big_dataflow.py", "training/dataflow_families/glue_drills.py"],
+                    "training/local/make_big_dataflow.py", "training/dataflow_families/glue_drills.py",
+                    "training/local/round3_run.py",
+                    "training/local/kaggle_round3.py", "training/local/pack_for_kaggle.py"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 
@@ -99,7 +105,8 @@ def main(argv):
         raise SystemExit(f"the {rnd} kit needs: {', '.join(missing)}")
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         for doc in docs:                                              # Windows line endings for PowerShell / Notepad
-            zf.writestr(f"{name}/{doc}", crlf((HERE / doc).read_bytes()))
+            b = (HERE / doc).read_bytes()
+            zf.writestr(f"{name}/{doc}", b if doc.endswith(".ipynb") else crlf(b))
         for p in files():
             zf.write(p, f"{name}/rpa model/{p.relative_to(RPA).as_posix()}")
             n += 1

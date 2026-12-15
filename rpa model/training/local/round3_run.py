@@ -1,0 +1,1538 @@
+"""Round 3 on Linux (Kaggle, Colab, a Linux PC): the same stages, stamps and folders as launch/RUN_ROUND3.ps1, in
+Python, so a run can move between the Windows PC and a GPU notebook in either direction.
+
+    python round3_run.py --root ROOT [--hours H] [--redo STAGE] [--until STAGE] [--no-install] [--restart]
+                         [--allow-cpu] [--dtype auto|float32|bfloat16|float16] [--workers N] [...]
+
+ROOT is the folder that holds "rpa model" (the v7 folder). As on the PC: round3_results (logs, reports, redo marks)
+and d8_backup_before_round3 sit next to it (--out / --backup to put them elsewhere), and the stages' own folders are
+"rpa model/local_run/round3/<stage>" with stage_done.json stamps chained by "after" (3a, audit, probe, 3b, 3c, 3d,
+final). A stage that stopped writes no stamp; running the same line again continues where it stopped.
+
+Time budget (--hours H, for a 12 h notebook session): before every step the runner estimates whether it fits
+(per-step estimates, refined by the times it measured, local_run/round3/timings.json). When it does not, it stops
+cleanly with exit code 3: "stopped for the time budget at <stage/step>; run again to continue". Steps that can
+continue later get a cap instead: training stops between two saved chunks (never inside one), DPO right after a
+resume checkpoint, the eval suite / split test / 3a scoring get --minutes caps (their answers are kept), and the 3c
+sampling (make_rft_data --minutes) is split over sessions (the minutes already spent are counted in
+local_run/round3/3c/rft_progress.json). Exit codes: 0 done (or stopped by --until), 1 stopped (see the message),
+3 the time budget.
+
+Precision: a GPU without bfloat16 (P100, T4) gets OOA_DTYPE / NANOCHAT_DTYPE = float32 (v7 overflows in float16);
+--dtype sets it by hand. Without a GPU the run stops unless --allow-cpu (the PC kit's -CpuOnly).
+Nothing here imports torch at module level, and no model, dataset or package is downloaded: the code comes from the
+kit (the folder that holds this file's "rpa model", copied into ROOT first as the PC kit does) and missing Python
+modules stop the run with a clear message (--wheels DIR installs them from wheel files without internet)."""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from pathlib import Path
+
+STAGES = ["3a", "audit", "probe", "3b", "3c", "3d", "final"]
+KILLED = -1000                     # a child the runner stopped at a safe point for the time budget
+SEED2_SETS = ["289", "step", "oracle", "wired_composed"]
+SEED2_OFFSET = 100000
+SUITE_CAPPED_SETS = 5              # the suite's sets that take --minutes (289, step, oracle, wired composed, mine)
+STATE_MINUTES = 45                 # make_rft_data --state-minutes (default), on top of --minutes
+NEEDED_MODULES = ("torch", "tiktoken", "jsonschema")
+BUSY = ("train_pc", "eval_pc", "score_layers", "score_split", "make_big_dataflow", "make_compose_data",
+        "make_round2e_data", "make_round3_data", "make_jobs_data", "make_rft_data", "make_state_rows", "make_own_fix",
+        "wire_flows", "request_grammar", "render_dataflow", "reward_audit", "round3_suite", "dpo_pc", "oracle_check",
+        "bench_int8", "rl_pc", "rl_probe", "action_tf_probe", "score_trainfit", "round3_gate", "replay_forensics",
+        "make_heldout", "assistant.app")
+# minutes per step before anything was measured (a P100 / T4 in float32; measured times replace them)
+EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 45, "eval3a": 300, "split": 240,
+       "oracle": 240, "audit": 10, "before": 2, "pack": 3, "numbers": 1, "gate": 2, "data4": 45, "suite_min": 20,
+       "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3}
+L = "training/local/"
+CLEAN_ENV = ("OOA_INT8", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP")
+
+
+class Stop(Exception):
+    code = 1
+
+
+class BudgetStop(Stop):
+    code = 3
+
+    def __init__(self, where):
+        super().__init__(f"stopped for the time budget at {where}; run again to continue")
+        self.where = where
+
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+def now_s():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")          # as PowerShell's Get-Date -Format s
+
+
+def ps(v):
+    """A value as PowerShell's "$(...)" prints it (stamps compare such strings)."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "True" if v else "False"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+# --------------------------------------------------------------------------------------------- files
+def read_json(p):
+    p = Path(p)
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8-sig"))
+    except (ValueError, OSError):
+        return None
+
+
+def write_json(p, obj):
+    """Atomic: a temp file in the same folder, then a rename (a stamp is either the old one or the new one)."""
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(obj, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def write_text(p, text):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(text + "\n", encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def read_text(p):
+    p = Path(p)
+    return p.read_text(encoding="utf-8-sig").strip() if p.exists() else ""
+
+
+def copy_files(src, dst, patterns=("*.json", "*.txt"), recurse=False, skip_dirs=(), skip_files=()):
+    """robocopy src dst patterns [/S /XD /XF]: files only, nothing deleted."""
+    src, dst = Path(src), Path(dst)
+    if not src.is_dir():
+        return 0
+    n = 0
+    for f in (src.rglob("*") if recurse else src.glob("*")):
+        if not f.is_file() or any(d in skip_dirs for d in f.relative_to(src).parts[:-1]):
+            continue
+        if not any(f.match(p) for p in patterns) or any(f.match(x) for x in skip_files):
+            continue
+        t = dst / f.relative_to(src)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(f, t)
+        n += 1
+    return n
+
+
+def mirror(src, dst, skip=("__pycache__", ".pytest_cache")):
+    """Every file of src into dst whose size or time differs (robocopy /E); nothing in dst is deleted."""
+    src, dst = Path(src), Path(dst)
+    n = 0
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in files:
+            s = Path(root) / f
+            d = dst / s.relative_to(src)
+            st = s.stat()
+            if d.exists() and d.stat().st_size == st.st_size and int(d.stat().st_mtime) == int(st.st_mtime):
+                continue
+            d.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s, d)
+            n += 1
+    return n
+
+
+def installed_step(d8):
+    steps = [int(m.group(1)) for f in Path(d8).glob("model_*.pt") if (m := re.match(r"model_(\d+)$", f.stem))]
+    return max(steps) if steps else None
+
+
+def local_path(rpa, p):
+    """A path from a stamp or a state file, here: as it is when it exists; a path another machine wrote (a Windows
+    path on Linux or the other way) is taken from its "rpa model" part (else from local_run / train_data on)."""
+    if p in (None, ""):
+        return None
+    s = str(p)
+    win = re.match(r"^[A-Za-z]:[\\/]", s) is not None
+    q = Path(s.replace("\\", "/")) if (os.sep == "/" and not win) else Path(s)
+    if not q.is_absolute() and not win:
+        q = Path(rpa) / q
+    if q.exists() and not (win and os.sep == "/"):
+        return q
+    parts = [x for x in re.split(r"[\\/]+", s) if x]
+    if "rpa model" in parts:
+        i = len(parts) - 1 - parts[::-1].index("rpa model")
+        return Path(rpa).joinpath(*parts[i + 1:])
+    for mk in ("local_run", "train_data", "nanochat_base"):
+        if mk in parts:
+            return Path(rpa).joinpath(*parts[parts.index(mk):])
+    return q
+
+
+# --------------------------------------------------------------------------------- the stage plan (pure)
+# Each returns the argv RUN_ROUND3.ps1 passes to $Py for that step (scripts and paths with "/"; paths as given).
+def argv_data3a(workers):
+    return [L + "make_round3_data.py", "--workers", str(workers)]
+
+
+def argv_train3a(allow_cpu):
+    a = [L + "train_pc.py", "--mode", "refine", "--recipe", "3jobs", "--start-from", "pc", "--data",
+         "train_data/sft_render"]
+    return a + (["--allow-cpu"] if allow_cpu else [])
+
+
+def argv_eval3a(state, minutes, workers, margin, no_install):
+    a = [L + "eval_pc.py", "--run-state", state, "--per-set", "0", "--minutes", str(minutes), "--threads",
+         str(max(2, workers)), "--steady", "--repeat", "2", "--margin", str(margin)]
+    return a + ([] if no_install else ["--install"])
+
+
+def argv_split(minutes, workers, out, oracle=False):
+    return [L + "score_split.py"] + (["--oracle"] if oracle else []) + \
+        ["--minutes", str(minutes), "--threads", str(max(2, workers)), "--out", out]
+
+
+def argv_audit_a(catalog, out, jobs=None):
+    a = [L + "reward_audit.py", "--records", "train_data/dataflow_big/train_records.jsonl", "--n", "600",
+         "--catalog", catalog, "--out", out]
+    return a + (["--gold", jobs] if jobs else [])
+
+
+def argv_before(backup, state, out):
+    return [L + "round3_gate.py", "before", "--backup", backup, "--state", state, "--out", out]
+
+
+def argv_pack(model, pack, data, sft_from="", tok=""):
+    a = [L + "round3_suite.py", "pack", "--model", model, "--out", pack, "--data", data]
+    return a + (["--sft-from", sft_from] if sft_from else []) + (["--tokenizer", tok] if tok else [])
+
+
+def argv_numbers(scores, out):
+    return [L + "round3_suite.py", "numbers", "--scores", scores, "--out", out]
+
+
+def argv_gate(stage, out, args):
+    return [L + "round3_gate.py", "stage", stage, "--out", out] + list(args)
+
+
+def argv_data4(workers, lite=False, no_g1=False, samples=None, state_samples=None, plan_lite_first=False):
+    """make_round3_data --stage 4jobs. plan_lite_first: the probe's plan-lite call (--plan-lite before --workers)."""
+    if plan_lite_first:
+        return [L + "make_round3_data.py", "--stage", "4jobs", "--plan-lite", "--workers", str(workers)]
+    a = [L + "make_round3_data.py", "--stage", "4jobs", "--workers", str(workers)]
+    if samples:
+        a += ["--samples", samples]
+    a += ["--plan-lite"] if lite else []
+    a += ["--no-g1"] if no_g1 else []
+    a += ["--state-samples", state_samples] if state_samples else []
+    return a
+
+
+def argv_suite(pack, out, minutes, workers, eval_dir=None, mine=None, only=(), seed=0):
+    a = [L + "round3_suite.py", "score", "--pack", pack, "--out", out, "--minutes", ps(minutes), "--threads",
+         str(max(2, workers))]
+    a += ["--eval-dir", eval_dir] if eval_dir else []
+    a += ["--my-requests", mine] if mine else []
+    a += ["--only"] + list(only) if only else []
+    a += ["--seed-offset", str(seed)] if seed else []
+    return a
+
+
+def argv_train_stage(recipe, start_root, extra=(), allow_cpu=False):
+    a = [L + "train_pc.py", "--mode", "refine", "--recipe", recipe, "--start", start_root, "--data",
+         "train_data/sft_render"] + list(extra)
+    return a + (["--allow-cpu"] if allow_cpu else [])
+
+
+def argv_rft(pack, r4, n, minutes):
+    return [L + "round3_suite.py", "run", "--pack", pack, "--", L + "make_rft_data.py", "--prompts",
+            f"{r4}/wired_jobs_records.jsonl", f"{r4}/state_records.jsonl", "--n", str(n), "--k", "8", "--rule",
+            "strict", "--minutes", ps(minutes), "--pairs", "5000", "--state-processes",
+            f"{r4}/state/state_processes.jsonl"]
+
+
+def argv_answers(samples, out):
+    return [L + "round3_suite.py", "answers", "--samples", samples, "--out", out]
+
+
+def argv_audit_b(answers, catalog, out):
+    return [L + "reward_audit.py", "--answers", answers, "--catalog", catalog, "--out", out]
+
+
+def argv_dpo(model_root, pairs, work, restart):
+    return [L + "dpo_pc.py", "--model", model_root, "--pairs", pairs, "--work", work] + \
+        (["--restart"] if restart else [])
+
+
+def argv_best(gates, out):
+    return [L + "round3_suite.py", "best", "--gate"] + list(gates) + ["--out", out]
+
+
+def argv_install(pack, step_on):
+    return [L + "round3_suite.py", "install", "--pack", pack] + (["--step-on"] if step_on else [])
+
+
+# ------------------------------------------------------------------------------------------- time budget
+class Budget:
+    """--hours: the session's end. need() stops before a step that does not fit; record() keeps measured minutes
+    (timings.json, a running mean) so the next estimate of that step is the PC's or the notebook's own."""
+
+    def __init__(self, hours, reserve, path, clock=time.time):
+        self.clock = clock
+        self.end = clock() + float(hours) * 3600 if hours else None
+        self.reserve = float(reserve)
+        self.path = Path(path)
+        self.t = read_json(self.path) or {}
+
+    @property
+    def on(self):
+        return self.end is not None
+
+    def room(self):
+        """Minutes left for work (the reserve kept back); a large number without a budget."""
+        return 1e9 if self.end is None else (self.end - self.clock()) / 60 - self.reserve
+
+    def est(self, key, default=None):
+        t = self.t.get(key)
+        if isinstance(t, dict) and isinstance(t.get("minutes"), (int, float)):
+            return float(t["minutes"])
+        return float(EST.get(key, 5) if default is None else default)
+
+    def need(self, where, minutes):
+        if self.end is not None and self.room() < minutes:
+            raise BudgetStop(where)
+
+    def record(self, key, minutes):
+        t = self.t.get(key) if isinstance(self.t.get(key), dict) else {}
+        n = min(int(t.get("n") or 0), 4)
+        m = float(t.get("minutes") or 0)
+        self.t[key] = {"minutes": round((m * n + float(minutes)) / (n + 1), 2), "n": n + 1,
+                       "last": round(float(minutes), 2), "time": now_s()}
+        try:
+            write_json(self.path, self.t)
+        except OSError:
+            pass
+
+
+class Watch:
+    """What the runner watches in a running step: output lines and a tick every few seconds. Either returns True
+    when the step is at a safe point and must stop (the time budget)."""
+
+    def on_line(self, line):
+        return False
+
+    def on_tick(self):
+        return False
+
+
+class TrainWatch(Watch):
+    """train_pc: measured chunk times; a stop only in the pause between two saved chunks (OOA_CHUNK_PAUSE)."""
+
+    def __init__(self, budget, key):
+        self.b, self.key = budget, key
+
+    def on_line(self, line):
+        m = re.search(r"chunk \d+ saved \((\d+) min\)", line)
+        if m:
+            self.b.record(self.key, max(1.0, float(m.group(1))))
+        if "cooling down" in line and "before the next chunk" in line:
+            return self.b.on and self.b.room() < self.b.est(self.key, EST["train_chunk"]) + EST["pack"]
+        return False
+
+
+class DpoWatch(Watch):
+    """dpo_pc: a stop only right after its resume checkpoint was written (resume/state.json changed)."""
+
+    def __init__(self, budget, work):
+        self.b, self.f = budget, Path(work) / "resume" / "state.json"
+        self.seen = self._mtime()
+
+    def _mtime(self):
+        try:
+            return self.f.stat().st_mtime
+        except OSError:
+            return None
+
+    def on_tick(self):
+        m = self._mtime()
+        fresh = m is not None and m != self.seen
+        self.seen = m
+        return fresh and self.b.on and self.b.room() < EST["dpo_resume"]
+
+
+def real_exec(cmd, env, cwd, log_path, watch):
+    """Run cmd with its output shown and appended to log_path. -> exit code, or KILLED when watch asked for a stop
+    (the child's process group is ended; it was at a safe point)."""
+    fo = open(log_path, "a", encoding="utf-8") if log_path else None
+    kw = {"start_new_session": True} if os.name == "posix" else {}
+    pr = subprocess.Popen([str(c) for c in cmd], cwd=str(cwd), env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **kw)
+    stop = threading.Event()
+
+    def reader():
+        for line in pr.stdout:
+            print(line, end="", flush=True)
+            if fo:
+                fo.write(line)
+                fo.flush()
+            if watch and watch.on_line(line):
+                stop.set()
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    try:
+        while pr.poll() is None:
+            if stop.wait(3) or (watch and watch.on_tick()):
+                stop.set()
+                _end(pr)
+                return KILLED
+        th.join(10)
+        return pr.returncode
+    finally:
+        if fo:
+            fo.close()
+
+
+def _end(pr):
+    import signal
+    try:
+        if os.name == "posix":
+            os.killpg(pr.pid, signal.SIGTERM)
+        else:
+            pr.terminate()
+        pr.wait(60)
+    except Exception:
+        try:
+            if os.name == "posix":
+                os.killpg(pr.pid, signal.SIGKILL)
+            else:
+                pr.kill()
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------------------------------- environment
+def gpu_info():
+    """(has_gpu, name, capability) without importing torch at module level; nvidia-smi when torch is missing."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return True, torch.cuda.get_device_name(0), tuple(torch.cuda.get_device_capability(0))
+        return False, "", None
+    except ImportError:
+        pass
+    if shutil.which("nvidia-smi"):
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True,
+                           text=True)
+        name = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ""
+        return bool(name), name, None
+    return False, "", None
+
+
+def pick_dtype(flag, has_gpu, cap):
+    """--dtype: the value given; auto: float32 on a GPU without bfloat16 (compute capability below 8.0), else the
+    tools' own choice (None)."""
+    if flag and flag != "auto":
+        return flag
+    if has_gpu and cap is not None and tuple(cap) < (8, 0):
+        return "float32"
+    return None
+
+
+def missing_modules(rpa, find=importlib.util.find_spec):
+    """Python modules the run needs that this Python lacks: NEEDED_MODULES and the third-party modules the v7
+    nanochat files import at their top level."""
+    import ast
+    need = set(NEEDED_MODULES)
+    nano = Path(rpa) / "nanochat" / "nanochat"
+    std = set(getattr(sys, "stdlib_module_names", ()))
+    for f in ("gpt.py", "tokenizer.py", "common.py", "engine.py", "checkpoint_manager.py"):
+        p = nano / f
+        if not p.exists():
+            continue
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        for node in tree.body:
+            names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else []
+            for n in names:
+                top = n.split(".")[0]
+                if top not in std and top != "nanochat" and not (nano / f"{top}.py").exists():
+                    need.add(top)
+    out = []
+    for m in sorted(need):
+        try:
+            if find(m) is None:
+                out.append(m)
+        except (ImportError, ValueError):
+            out.append(m)
+    return out
+
+
+def free_bytes(p):
+    return shutil.disk_usage(p).free
+
+
+def busy_processes():
+    """Other python processes running a round-3 tool (Linux /proc); the PC kit's one-job-at-a-time check."""
+    pat = re.compile(r"(?:%s)\.py" % "|".join(re.escape(b) for b in BUSY))
+    me, out = os.getpid(), []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return out
+    for d in proc.iterdir():
+        if not d.name.isdigit() or int(d.name) == me:
+            continue
+        try:
+            cmd = (d / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if "python" in cmd and pat.search(cmd):
+            out.append(f"{d.name}: {cmd[:160]}")
+    return out
+
+
+# --------------------------------------------------------------------------------------------- the runner
+class Run:
+    """RUN_ROUND3.ps1's stage logic. exec_fn(cmd, env, cwd, log_path, watch) runs one python step (tests stub it)."""
+
+    def __init__(self, a, exec_fn=real_exec, clock=time.time, gpu=None, here=None):
+        self.a = a
+        self.exec_fn = exec_fn
+        self.root = Path(a.root).resolve()
+        self.rpa = self.root / "rpa model"
+        self.out = Path(a.out).resolve() if a.out else self.root.parent / "round3_results"
+        self.backup = Path(a.backup).resolve() if a.backup else self.root.parent / "d8_backup_before_round3"
+        self.here = Path(here).resolve() if here else (Path(a.kit).resolve() if a.kit else
+                                                       Path(__file__).resolve().parents[3])
+        self.d8 = self.rpa / "nanochat_base" / "chatsft_checkpoints" / "d8"
+        self.sft = self.rpa / "train_data" / "sft_render"
+        self.r3 = self.rpa / "local_run" / "round3"
+        self.eval_dir = self.rpa / "train_data" / "round3" / "4jobs" / "records" / "eval"
+        self.tok = self.rpa / "nanochat_base" / "tokenizer"
+        self.run3 = self.rpa / "local_run" / "refine3jobs"
+        self.state = self.run3 / "state.json"
+        self.py = a.python or sys.executable
+        self.budget = Budget(a.hours, a.reserve_minutes, self.r3 / "timings.json", clock)
+        self.gpu = gpu
+        self.has_gpu = False
+        self.env = {}
+        if a.my_requests:
+            self.mine = Path(a.my_requests)
+        else:
+            self.mine = next((p for p in (self.here / "my_requests.jsonl", self.root.parent / "my_requests.jsonl")
+                              if p.exists()), None)
+        self.mark = "done_noinstall.txt" if a.no_install else "done.txt"
+
+    # ---- paths
+    def rel(self, p):
+        """A path for an argv or a stamp: relative to "rpa model" with "/" when it is inside it (every tool runs
+        there; the PC kit reads such a stamp from its own "rpa model" too), else absolute."""
+        p = Path(p)
+        if not p.is_absolute():
+            return p.as_posix()
+        try:
+            return p.resolve().relative_to(self.rpa.resolve()).as_posix()
+        except ValueError:
+            return str(p)
+
+    def at(self, p):
+        """A stamp's or a tool's path as a Path here (relative: inside "rpa model"; another machine's: mapped)."""
+        return local_path(self.rpa, p)
+
+    # ---- stamps (local_run/round3/<stage>/stage_done.json {id, after})
+    def stage_dir(self, s):
+        return self.r3 / s
+
+    def stamp_file(self, s):
+        return self.stage_dir(s) / "stage_done.json"
+
+    def prev_id(self, s):
+        i = STAGES.index(s)
+        if i <= 0:
+            return "start"
+        p = read_json(self.stamp_file(STAGES[i - 1]))
+        return ps(p.get("id")) if p else ""
+
+    def stage_done(self, s):
+        st = read_json(self.stamp_file(s))
+        prev = self.prev_id(s)
+        if st and prev and ps(st.get("after")) == prev:
+            return st
+        return None
+
+    def enter_stage(self, s):
+        d = self.stage_dir(s)
+        e = read_json(d / "entered.json")
+        prev = self.prev_id(s)
+        if not e or ps(e.get("after")) != prev:
+            shutil.rmtree(d, ignore_errors=True)
+            write_json(d / "entered.json", {"after": prev, "time": now_s()})
+
+    def mark_done(self, s, info):
+        h = {"id": str(uuid.uuid4()), "after": self.prev_id(s), "stage": s, "time": now_s()}
+        h.update(info)
+        write_json(self.stamp_file(s), h)
+        rm = self.out / f"redo_{s}.txt"
+        if rm.exists() and read_text(rm) == "pending":
+            write_text(rm, h["id"])
+        log(f"stage {s} done: {info.get('lever') or 'ok'}")
+        return read_json(self.stamp_file(s))
+
+    def stage_wanted(self, s):
+        if not self.a.until:
+            return True
+        return STAGES.index(s) <= STAGES.index(self.a.until)
+
+    # ---- running steps
+    def call_env(self, extra=None):
+        e = {k: v for k, v in os.environ.items() if k not in CLEAN_ENV}     # as the ps1's Remove-Item Env:
+        e.update(self.env)
+        for k, v in (extra or {}).items():
+            if v is None:
+                e.pop(k, None)
+            else:
+                e[k] = v
+        return e
+
+    def py_run(self, log_name, argv, env=None, watch=None, key=None):
+        """$Py argv in "rpa model" (Run-Py: output appended to round3_results/log_name; log_name None: shown only).
+        key: the measured minutes are kept under it (finished steps only)."""
+        t0 = self.budget.clock()
+        lp = self.out / log_name if log_name else None
+        rc = self.exec_fn([self.py] + list(argv), self.call_env(env), self.rpa, lp, watch)
+        if key and rc == 0:
+            self.budget.record(key, (self.budget.clock() - t0) / 60)
+        return rc
+
+    def need(self, where, key, default=None):
+        self.budget.need(where, self.budget.est(key, default))
+
+    def cool(self, s):
+        if self.a.cool and self.has_gpu:
+            log(f"cooling down {s} s ...")
+            time.sleep(s)
+
+    def step(self, msg):
+        log(f"\n=== {msg} ===")
+
+    def save_eval(self, name):
+        copy_files(self.rpa / "local_run" / "eval", self.out / name, patterns=("*.json",))
+
+    def pack_id(self, pack):
+        i = read_json(self.at(pack) / "pack.json")
+        return f"{ps(i.get('model_id'))}|{ps(i.get('time'))}" if i else ""
+
+    def capped(self, full, parts=1, least=None):
+        """--minutes for a step that continues later: the full value, or what the budget leaves (per part).
+        -> (minutes, capped). Stops for the budget when not even `least` minutes are left."""
+        if not self.budget.on:
+            return full, False
+        room = self.budget.room() / max(1, parts)
+        least = EST["suite_min"] if least is None else least
+        if room < least:
+            return None, True
+        if room >= full:
+            return full, False
+        return int(room), True
+
+    def suite(self, s, pack, d, only=(), seed=0):
+        """The eval suite of one pack (Suite in the ps1). -> its numbers.json (relative path)."""
+        d = self.at(d)
+        nums, tie = d / "numbers.json", d / "numbers_pack.json"
+        pid = self.pack_id(pack)
+        sets = ",".join(only) + (f"|seed {seed}" if seed else "")
+        t = read_json(tie)
+        if nums.exists() and t and pid and ps(t.get("id")) == pid and ps(t.get("sets")) == sets:
+            return self.rel(nums)
+        if nums.exists():
+            log(f"the {s} scores belong to another model: scoring again")
+        k = len(only) if only else SUITE_CAPPED_SETS
+        minutes, capped = self.capped(self.a.suite_minutes, parts=k, least=EST["suite_min"] / k)
+        if minutes is None:
+            raise BudgetStop(f"{s}/suite")
+        self.cool(60)
+        argv = argv_suite(self.rel(pack), self.rel(d), minutes, self.a.workers,
+                          self.rel(self.eval_dir) if self.eval_dir.exists() else None,
+                          str(self.mine) if self.mine else None, only, seed)
+        rc = self.py_run(f"suite_{s}.txt", argv, key=None if capped else "suite")
+        if rc == 4 and capped:
+            raise BudgetStop(f"{s}/suite")
+        if rc == 4:
+            raise Stop(f"the {s} scoring did not finish (time limit). Run this script again to continue it.")
+        if rc != 0 or not nums.exists():
+            raise Stop(f"the {s} scoring stopped (exit {rc}). Run this script again to continue it.")
+        write_json(tie, {"id": pid, "pack": self.rel(pack), "sets": sets, "time": now_s()})
+        return self.rel(nums)
+
+    def seed2(self, s, pack, d):
+        self.step(f"{s}: the model passed its gate; scoring it again with other seeds (the gate is read on the mean "
+                  "of both runs)")
+        return self.suite(f"{s}_seed2", pack, d, SEED2_SETS, SEED2_OFFSET)
+
+    def make_pack(self, model, pack, sft_from="", tok=""):
+        self.need("pack", "pack")
+        rc = self.py_run(None, argv_pack(self.rel(model), self.rel(pack), self.rel(self.sft),
+                                         self.rel(sft_from) if sft_from else "", self.rel(tok) if tok else ""))
+        if rc != 0:
+            raise Stop(f"could not make the pack {pack} (see above)")
+
+    def train(self, where, log_name, argv, run_dir, recipe, chunks=None):
+        """One train_pc run (its check came before). Under a budget it starts only when a chunk fits, and stops
+        in the pause after a saved chunk when the next one would not fit. -> exit code."""
+        key = f"train_chunk:{recipe}"
+        est = self.budget.est(key, self.budget.est("train_chunk"))
+        self.budget.need(where, est + EST["pack"])
+        env = {}
+        if self.budget.on and not float(self.env.get("OOA_CHUNK_PAUSE") or 0):
+            env["OOA_CHUNK_PAUSE"] = "15"              # the pause between chunks is the safe point to stop
+        rc = self.py_run(log_name, argv, env=env, watch=TrainWatch(self.budget, key))
+        if rc == KILLED:
+            raise BudgetStop(where)
+        return rc
+
+    def train_stage(self, s, name, recipe, start_root, extra=()):
+        d = self.stage_dir(s) / name
+        done = read_json(d / "trained.json")
+        if done:
+            if done.get("pack"):                       # written by the PC kit: its own absolute path
+                done["pack"] = self.rel(self.at(done["pack"]))
+            return done
+        d.mkdir(parents=True, exist_ok=True)
+        run_dir = self.rpa / "local_run" / f"refine{recipe}"
+        a = argv_train_stage(recipe, start_root, extra, allow_cpu=not self.has_gpu)
+        self.need(f"{s}/{name} check", "check")
+        if self.py_run(None, a + ["--check"]) != 0:
+            raise Stop(f"the {s} check did not end with READY (see the lines marked ! above)")
+        started = d / "started.json"
+        run_st = read_json(run_dir / "state.json")
+        began = ps(run_st.get("started")) if run_st and run_st.get("started") else ""
+        s0 = read_json(started)
+        if not s0:
+            write_json(started, {"time": now_s(), "old_run": began})
+            s0 = read_json(started)
+        if not run_st or began == ps(s0.get("old_run")):
+            a = a + ["--restart"]
+        self.cool(120)
+        rc = self.train(f"{s}/{name} (recipe {recipe})", f"train_{s}_{name}.txt", a, run_dir, recipe)
+        for f in ("state.json", "train.log"):
+            if (run_dir / f).exists():
+                self.out.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(run_dir / f, self.out / f"{s}_{name}_{f}")
+        if rc == 3:
+            log(f"No chunk beat the start model on validation: {s} {name} has no result.")
+            write_json(d / "trained.json", {"no_result": True})
+            return read_json(d / "trained.json")
+        if rc != 0:
+            raise Stop(f"{s} training stopped (exit {rc}). Run this script again to continue.")
+        st = read_json(run_dir / "state.json")
+        if not st or not st.get("result"):
+            raise Stop(f"{s} training ended without a result in {run_dir}/state.json")
+        self.make_pack(self.at(st["result"]), d / "pack")
+        write_json(d / "trained.json", {"no_result": False, "pack": self.rel(d / "pack"), "model": st["result"]})
+        return read_json(d / "trained.json")
+
+    def gate(self, stage, out, args, soft=False):
+        self.need(f"{stage} gate", "gate")
+        self.py_run("gates.txt", argv_gate(stage, self.rel(out), args))
+        g = read_json(out)
+        if not soft and (not g or g.get("lever") == "incomplete"):
+            raise Stop(f"the {stage} gate could not be read (numbers missing, see above)")
+        return g or {"lever": "incomplete"}
+
+    def pack_results(self):
+        self.step("packing the report")
+        o = self.out
+        o.mkdir(parents=True, exist_ok=True)
+        hist = self.rpa / "nanochat_base" / "topup_history.jsonl"
+        if hist.exists():
+            shutil.copy2(hist, o / "install_history.jsonl")
+        w = self.rpa / "train_data" / "round3"
+        for f in ("manifest.json", "records_opts.json", "render_stamp.json", "jobs_data.log", "4jobs/manifest.json"):
+            if (w / f).exists():
+                shutil.copy2(w / f, o / ("round3_" + f.replace("/", "_")))
+        for src, name in ((self.rpa / "train_data" / "rft" / "report.json", "rft_report.json"),
+                          (self.rpa / "sft" / "render_report.json", "installed_render_report.json")):
+            if src.exists():
+                shutil.copy2(src, o / name)
+        copy_files(self.r3, o / "stages", patterns=("*.json", "*.jsonl", "*.txt"), recurse=True,
+                   skip_dirs=("nanochat_base", "sft", "out", "resume"), skip_files=("answers.jsonl", "*.rows.json"))
+        z = o.parent / f"{o.name}.zip"
+        tmp = z.with_name(z.name + ".tmp")
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for f in sorted(o.rglob("*")):
+                if f.is_file():
+                    zf.write(f, f.relative_to(o).as_posix())
+        os.replace(tmp, z)
+        log(f"Send this small file back:  {z}")
+
+    # ---- setup: checks, GPU, backup, kit, environment
+    def setup(self):
+        a, rpa, kit = self.a, self.rpa, self.here / "rpa model"
+        self.step("3a 1/7 checking the folder")
+        need = {"the v7 folder": rpa, "the installed model": self.d8,
+                "the tokenizer": self.tok / "tokenizer.pkl",
+                "nanochat": rpa / "nanochat" / "nanochat" / "gpt.py",
+                "the flow rules": rpa / "platform" / "contracts" / "flow-schema" / "flow.v1.json",
+                "the catalog": self.sft / "catalog.jsonl", "the examples file": self.sft / "examples.jsonl",
+                "the render settings": self.sft / "render_report.json",
+                "the 2c2 data (launch kit)": rpa / "train_data" / "dataflow_big" / "train_records.jsonl"}
+        for what, rel in (("the kit", "training/local/make_round3_data.py"),
+                          ("the kit's jobs generator", "training/make_jobs_data.py"),
+                          ("the kit's request splitter", "serving/request_split.py"),
+                          ("the kit's split test", "training/local/score_split.py"),
+                          ("the kit's eval suite", "training/local/round3_suite.py"),
+                          ("the kit's gates", "training/local/round3_gate.py"),
+                          ("the kit's reward audit", "training/local/reward_audit.py"),
+                          ("the kit's reward", "training/reward_v4.py"),
+                          ("the kit's wired jobs", "training/wire_flows.py"),
+                          ("the kit's state rows", "training/make_state_rows.py"),
+                          ("the kit's DPO", "training/local/dpo_pc.py")):
+            need[what] = kit / rel
+        gone = [f"  {k}: {v}" for k, v in need.items() if not Path(v).exists()]
+        if gone:
+            raise Stop("not found:\n" + "\n".join(gone) + '\nIf the v7 folder is somewhere else, run again with '
+                       '--root "<folder that holds rpa model>" (and --kit "<folder that holds the kit\'s rpa model>")')
+        if installed_step(self.d8) is None:
+            raise Stop(f"no model_*.pt in {self.d8}")
+        has, name, cap = self.gpu if self.gpu is not None else gpu_info()
+        self.has_gpu = bool(has)
+        if not self.has_gpu and not a.allow_cpu:
+            raise Stop("no GPU found. On Kaggle: Settings > Accelerator > GPU (P100 or T4 x2); on Colab: Runtime > "
+                       "Change runtime type > T4 GPU. Without a GPU: run again with --allow-cpu (training then "
+                       "takes about 1-3 days on the CPU).")
+        dtype = pick_dtype(a.dtype, self.has_gpu, cap)
+        log(f"GPU: {name} (capability {cap})" if self.has_gpu else
+            f"CPU only ({os.cpu_count()} CPU threads): data about 1-2 h, training about 1-3 DAYS, scoring 6-10 h.")
+        log(f"precision: {dtype or 'the tools choose (bfloat16 on this GPU, float32 on a CPU)'}")
+        log(f"folder: {rpa}")
+        log(f"your own requests (my_requests.jsonl, scored only, never trained on): {self.mine or 'none'}")
+        if self.budget.on:
+            log(f"time budget: {a.hours} h ({a.reserve_minutes:.0f} min kept back); measured step times: "
+                f"{self.budget.path}")
+        busy = busy_processes()
+        if busy:
+            raise Stop("training, scoring or a data step is still running (one job at a time):\n  " +
+                       "\n  ".join(busy))
+        free = free_bytes(rpa)
+        if not a.skip_train and free < 8 * 1024 ** 3 and not (self.r3 / "probe").exists():
+            raise Stop(f"only {free / 1024 ** 3:.1f} GB free there: the round-3 data, training runs and checkpoints "
+                       "need about 8 GB (or add --skip-train)")
+        self.out.mkdir(parents=True, exist_ok=True)
+        with open(self.out / "system_info.txt", "a", encoding="utf-8") as f:
+            f.write(f"== {now_s()} (round3_run.py, {sys.platform})\n")
+            f.write(f"GPU: {name} capability {cap}\n" if self.has_gpu else f"no GPU: CPU only ({os.cpu_count()})\n")
+            f.write(f"dtype: {dtype or 'auto'}; hours: {a.hours}\n")
+        self.env = {"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1", "OOA_REFINE": "1", "OOA_HINTS": "1",
+                    "OOA_GRAPH": "1", "OOA_EVAL_MODE": "auto", "OOA_STEADY": "1",
+                    "OOA_CHUNK_PAUSE": "120" if (a.cool and self.has_gpu) else "0"}
+        if dtype:
+            self.env["OOA_DTYPE"] = dtype
+            self.env["NANOCHAT_DTYPE"] = dtype
+
+    def restore_3a_state(self):
+        """A notebook given round3_results but not local_run/refine3jobs: the 3a run's state.json from the packed
+        copy (round3_results/round3_state.json), with the marks eval_pc set on the PC (finished / installed) taken
+        from the install history when it installed that very run. Only when state.json is missing."""
+        src = self.out / "round3_state.json"
+        if self.state.exists() or not src.exists():
+            return False
+        st = read_json(src)
+        if not st:
+            return False
+        for h in (self.out / "install_history.jsonl", self.rpa / "nanochat_base" / "topup_history.jsonl"):
+            if not h.exists() or st.get("finished"):
+                continue
+            for line in h.read_text(encoding="utf-8").splitlines()[::-1]:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("new") and rec.get("new") == st.get("result") and rec.get("installed") and \
+                        re.search(r"model_0*%s\.pt$" % st.get("install_step"), str(rec["installed"]).replace("\\", "/")):
+                    st["finished"], st["installed"] = rec.get("time"), rec["installed"]
+                    break
+        write_json(self.state, st)
+        log(f"3a's training run state restored from {src}" + (" (finished, installed)" if st.get("installed") else ""))
+        return True
+
+    def backup_and_kit(self):
+        self.restore_3a_state()
+        st0 = read_json(self.state) or {}
+        cur = installed_step(self.d8)
+        self.after3a = bool(st0.get("installed") and st0.get("start_step") is not None and
+                            ps(cur) != ps(st0.get("start_step")))
+        self.own3a = bool(st0.get("finished") and st0.get("installed") and st0.get("install_step") is not None and
+                          ps(cur) == ps(st0.get("install_step")))
+        self.st0 = st0
+        done = self.backup / "backup_done.txt"
+        if not done.exists() and self.after3a:
+            log(f"the installed model (step {cur}) is 3a's 3jobs model: no backup of it as the model before round 3 "
+                f"(that one, step {st0.get('start_step')}, is kept in nanochat_base/old_model_<time>)")
+        elif not done.exists():
+            self.need("3a/backup", "backup")
+            mirror(self.d8, self.backup, skip=())
+            sft_now = self.rpa / "sft"
+            if sft_now.exists():
+                for f in ("catalog.jsonl", "examples.jsonl", "render_report.json"):
+                    if (sft_now / f).exists():
+                        (self.backup / "sft").mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(sft_now / f, self.backup / "sft" / f)
+            write_text(done, "ok")
+        log(f"backup of the installed model: {self.backup}")
+        log(f"installed model now: step {cur} (3a starts from the model installed when its training begins)")
+        self.step("3a 2/7 adding the kit's files")
+        kit = self.here / "rpa model"
+        if kit.resolve() == self.rpa.resolve():
+            log("the kit is this folder's own code: nothing to copy")
+        else:
+            log(f"{mirror(kit, self.rpa)} file(s) copied from {kit}")
+
+    def redo(self):
+        r = self.a.redo
+        if not r:
+            return
+        rm = self.out / f"redo_{r}.txt"
+        m = read_text(rm)
+        cur = read_json(self.stamp_file(r))
+        if m == "pending":
+            log(f"--redo {r}: continuing the redo that started earlier")
+        elif cur and m == ps(cur.get("id")):
+            log(f"--redo {r}: already redone ({cur.get('time')}); to redo it once more delete {rm}")
+        else:
+            log(f"--redo {r}: stage {r} and the stages after it run again")
+            if r == "3a":
+                if self.own3a:
+                    log(f"3a's 3jobs model is installed (step {installed_step(self.d8)}): its scores against the "
+                        "model before round 3 (eval_round3) are kept; the split test and the oracle diagnostic run "
+                        "again")
+                else:
+                    for m2 in ("done.txt", "done_noinstall.txt"):
+                        (self.out / "eval_round3" / m2).unlink(missing_ok=True)
+                for d in ("eval_split_round3", "eval_split_oracle"):
+                    shutil.rmtree(self.rpa / "local_run" / d, ignore_errors=True)
+            shutil.rmtree(self.stage_dir(r), ignore_errors=True)
+            write_text(rm, "pending")
+
+    # ---- 3a: the 3jobs control
+    def stage_3a(self):
+        a = self.a
+        st = read_json(self.state)
+        no_result = False
+        restart_mark = self.out / "round3_restarted.txt"
+        restarted = bool(st and st.get("finished") and st.get("started") and restart_mark.exists() and
+                         read_text(restart_mark) == ps(st.get("started")))
+        if a.restart and not restarted and self.own3a:
+            raise Stop(f"--restart: 3a's 3jobs model is installed (step {installed_step(self.d8)}); a new 3jobs run "
+                       f"would start from it, not from the model before round 3 (step {self.st0.get('start_step')}),"
+                       " and its scores would replace that model's. Run without --restart (the probe already "
+                       "chooses between the 3jobs model and the model before round 3).")
+        if a.restart and not restarted and self.stamp_file("3a").exists():
+            self.stamp_file("3a").unlink()
+        done3a = self.stage_done("3a")
+        ok3a = True
+        split_sum = self.rpa / "local_run" / "eval_split_round3" / "summary.json"
+        split_sum_out = self.out / "split_test" / "summary.json"
+        legacy = False
+        if not done3a and not a.skip_train and not a.restart and st and st.get("finished") and \
+                (st.get("result") or st.get("no_result")):
+            scored = (self.out / "eval_round3" / "done.txt").exists() or \
+                (self.out / "eval_round3" / "done_noinstall.txt").exists() or bool(st.get("no_result"))
+            sp = read_json(split_sum) or read_json(split_sum_out)
+            split_ok = a.skip_split_test or bool(sp and ps(sp.get("step")) == ps(installed_step(self.d8)))
+            if scored and split_ok:
+                legacy = True
+                no_result = bool(st.get("no_result"))
+                log(f"\n3a was run by an earlier kit: the 3jobs run finished ({st.get('finished')}), was scored and "
+                    f"the split test is done (installed model step {installed_step(self.d8)}): not trained or scored "
+                    "again")
+        if done3a and not a.skip_train:
+            log(f"\n3a already done ({done3a.get('time')}): the 3jobs run, its scores, the split test and the oracle "
+                "diagnostic")
+        else:
+            if legacy:
+                log("3a 3/7-5/7: the data, the 3jobs training and its double scoring are the earlier kit's (kept as "
+                    "they are)")
+            elif not a.skip_train:
+                if st and not a.restart:
+                    log("3a 3/7 data: the training run already started: its data is kept as it is")
+                else:
+                    self.cool(60)
+                    self.step("3a 3/7 making the round-3 data: job rows and split rows (about 1-2 hours of CPU work)")
+                    self.need("3a/data", "data3a")
+                    if self.py_run("data_round3.txt", argv_data3a(a.workers), key="data3a") != 0:
+                        raise Stop("the data step stopped (see above). Run this script again to continue it.")
+                man = self.rpa / "train_data" / "round3" / "manifest.json"
+                if man.exists():
+                    shutil.copy2(man, self.out / "round3_manifest.json")
+                self.cool(120)
+                targs = argv_train3a(not self.has_gpu)
+                self.step("3a 4/7 checking the training plan")
+                self.need("3a/check", "check")
+                if self.py_run(None, targs + ["--check"]) != 0:
+                    raise Stop("the check did not end with READY (see the lines marked ! above)")
+                train3 = not (st and st.get("finished") and (not a.restart or restarted))
+                if not train3:
+                    if st.get("no_result"):
+                        no_result = True
+                    log(f"the round-3 run --restart made already finished ({st.get('finished')}); to train another "
+                        f"one delete {restart_mark}" if a.restart else
+                        f"the round-3 run already finished ({st.get('finished')}); to train a new one add --restart")
+                else:
+                    cur = installed_step(self.d8)
+                    stale = bool(st and not st.get("finished") and st.get("start_step") is not None and
+                                 int(st["start_step"]) != cur)
+                    if stale:
+                        log(f"the round-3 run in progress started from step {st['start_step']}; the installed model "
+                            f"is step {cur}: starting it again from it")
+                    if stale or (a.restart and st and st.get("finished")):
+                        targs = targs + ["--restart"]
+                        for m in ("done.txt", "done_noinstall.txt"):
+                            (self.out / "eval_round3" / m).unlink(missing_ok=True)
+                    self.step(f"3a 4/7 training recipe 3jobs from step {cur} (2,000 steps in 4 chunks)")
+                    rc = self.train("3a/train (recipe 3jobs)", "train_round3.txt", targs, self.run3, "3jobs")
+                    for f in ("state.json", "train.log"):
+                        if (self.run3 / f).exists():
+                            shutil.copy2(self.run3 / f, self.out / f"round3_{f}")
+                    if rc == 3:
+                        log("\nNo chunk beat the start model on validation: nothing to score.")
+                        no_result = True
+                    elif rc != 0:
+                        raise Stop(f"training stopped (exit {rc}). Run this script again to continue.")
+                    if a.restart and self.state.exists():
+                        began = (read_json(self.state) or {}).get("started")
+                        if began:
+                            write_text(restart_mark, ps(began))
+                if not no_result:
+                    if not (self.out / "eval_round3" / self.mark).exists() or train3:
+                        self.cool(120)
+                        self.step("3a 5/7 scoring the new model against the installed model, job by job, steady, "
+                                  "2 runs of 289 requests")
+                        minutes, capped = self.capped(600, parts=4, least=EST["suite_min"] / 4)
+                        if minutes is None:
+                            raise BudgetStop("3a/scoring")
+                        rc = self.py_run("eval_round3.txt", argv_eval3a(self.rel(self.state), minutes, a.workers,
+                                                                        a.margin, a.no_install),
+                                         env={"OOA_SPLIT": "1"}, key=None if capped else "eval3a")
+                        self.save_eval("eval_round3")
+                        if rc == 0:
+                            write_text(self.out / "eval_round3" / self.mark, "ok")
+                        elif capped:
+                            raise BudgetStop("3a/scoring")
+                        else:
+                            ok3a = False
+                            log(f"scoring stopped (exit {rc}): run this script again to redo it; the log is still "
+                                "packed")
+                    else:
+                        log(f"3a 5/7 scores already in {self.out / 'eval_round3'}")
+            else:
+                log("\nskipped the data, training and scoring (--skip-train)")
+            ok3a = self.split_test(split_sum, split_sum_out) and ok3a
+            if not a.skip_train:
+                ok3a = self.oracle_test() and ok3a
+            if not a.skip_train and ok3a:
+                done3a = self.mark_done("3a", {"no_result": no_result, "installed_step": installed_step(self.d8),
+                                               "earlier_kit": legacy})
+        if a.skip_train:
+            self.pack_results()
+            log("\nDONE (--skip-train: no later stage).")
+            return False
+        if not done3a:
+            self.pack_results()
+            raise Stop("3a did not finish (see the lines above). Run this script again to continue it.")
+        return True
+
+    def split_test(self, split_sum, split_sum_out):
+        """3a 6/7: the split test on the model installed now (a finished test of this very model is kept)."""
+        a = self.a
+        sp = read_json(split_sum) or read_json(split_sum_out)
+        cur = installed_step(self.d8)
+        if a.skip_split_test:
+            log("\nskipped the split test (--skip-split-test)")
+            return True
+        if sp and ps(sp.get("step")) == ps(cur):
+            c = sp.get("configs") or {}
+            log(f"3a 6/7 the split test on the installed model (step {cur}) is done: whole "
+                f"{(c.get('whole') or {}).get('right')}, job by job {(c.get('split') or {}).get('right')} of "
+                f"{sp.get('requests')}")
+            if split_sum.exists():
+                copy_files(split_sum.parent, self.out / "split_test")
+            return True
+        d = split_sum.parent
+        stamp = d / "installed_step.txt"
+        if stamp.exists() and read_text(stamp) != ps(cur):
+            log("the split test answers belong to another installed model: starting the test again")
+            shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True, exist_ok=True)
+        write_text(stamp, ps(cur))
+        self.cool(60)
+        minutes, capped = self.capped(a.split_minutes, parts=2, least=10)
+        if minutes is None:
+            raise BudgetStop("3a/split test")
+        self.step(f"3a 6/7 the split test on the installed model (step {cur}): long requests whole, then job by job "
+                  f"(up to {minutes} min each)")
+        rc = self.py_run("split_test.txt", argv_split(minutes, a.workers, self.rel(d)),
+                         env={"OOA_EVAL_MODE": None, "OOA_SPLIT": None}, key=None if capped else "split")
+        copy_files(d, self.out / "split_test")
+        if rc != 0 and capped:
+            raise BudgetStop("3a/split test")
+        if rc != 0:
+            log(f"the split test stopped (exit {rc}): run this script again to continue it")
+            return False
+        return True
+
+    def oracle_test(self):
+        """3a 6b/7: the oracle-split diagnostic on the installed model (once per installed model)."""
+        a = self.a
+        d = self.rpa / "local_run" / "eval_split_oracle"
+        stamp = d / "installed_step.txt"
+        cur = installed_step(self.d8)
+        ok = True
+        if stamp.exists() and read_text(stamp) != ps(cur):
+            shutil.rmtree(d, ignore_errors=True)
+        if not (d / "summary.json").exists():
+            d.mkdir(parents=True, exist_ok=True)
+            write_text(stamp, ps(cur))
+            self.cool(60)
+            minutes, capped = self.capped(a.split_minutes, parts=2, least=10)
+            if minutes is None:
+                raise BudgetStop("3a/oracle diagnostic")
+            self.step(f"3a 6b/7 the oracle-split diagnostic on the installed model (step {cur}): model split vs "
+                      f"the gold split (up to {minutes} min each)")
+            rc = self.py_run("oracle_split.txt", argv_split(minutes, a.workers, self.rel(d), oracle=True),
+                             env={"OOA_EVAL_MODE": None}, key=None if capped else "oracle")
+            if rc != 0:
+                (d / "summary.json").unlink(missing_ok=True)
+                copy_files(d, self.out / "oracle_split")
+                if capped:
+                    raise BudgetStop("3a/oracle diagnostic")
+                ok = False
+                log(f"the oracle diagnostic stopped (exit {rc}): run this script again to continue it")
+        copy_files(d, self.out / "oracle_split")
+        return ok
+
+    # ---- audit
+    def stage_audit(self):
+        if not self.stage_wanted("audit") or self.stage_done("audit"):
+            return
+        self.enter_stage("audit")
+        self.step("audit: reward_v4 against single code corruptions (CPU, minutes; blocking for every later GPU "
+                  "step)")
+        self.need("audit/reward audit (a)", "audit")
+        jobs = self.rpa / "train_data" / "round3" / "records" / "jobs_records.jsonl"
+        rc = self.py_run("reward_audit.txt", argv_audit_a(self.rel(self.sft / "catalog.jsonl"),
+                                                          self.rel(self.stage_dir("audit") / "reward_audit_a.json"),
+                                                          self.rel(jobs) if jobs.exists() else None), key="audit")
+        if rc != 0:
+            self.pack_results()
+            raise Stop(f"the reward audit (a) did not pass (exit {rc}): no GPU stage runs. Send round3_results.zip.")
+        self.mark_done("audit", {"lever": "pass"})
+
+    # ---- probe
+    def stage_probe(self):
+        if not self.stage_wanted("probe") or self.stage_done("probe"):
+            return
+        a = self.a
+        self.enter_stage("probe")
+        P = self.stage_dir("probe")
+        self.step("probe 1/5 the start model (3jobs or the model before round 3)")
+        bf = P / "before.json"
+        self.need("probe/before", "before")
+        rc = self.py_run(None, argv_before(str(self.backup), self.rel(self.state), self.rel(bf)))
+        before = read_json(bf)
+        if rc != 0 or not before or not before.get("model"):
+            raise Stop(f"the model before round 3 was found neither in {self.backup} nor in "
+                       "nanochat_base/old_model_* (see above)")
+        ref = P / "pack_before"
+        self.make_pack(self.at(before["model"]), ref, self.at(before["sft"]) if before.get("sft") else "", self.tok)
+        ga = ["--runs", "--ref-path", self.rel(ref)]
+        ref_n, new_n = [], []
+        for suffix, k in (("", "1"), ("_#2", "2")):
+            old_j = self.out / "eval_round3" / f"installed_model{suffix}.json"
+            new_j = self.out / "eval_round3" / f"new_model{suffix}.json"
+            if old_j.exists():
+                nf = P / f"numbers_before_{k}.json"
+                if self.py_run(None, argv_numbers(str(old_j), self.rel(nf))) == 0:
+                    ref_n.append(self.rel(nf))
+            if new_j.exists():
+                nf = P / f"numbers_3jobs_{k}.json"
+                if self.py_run(None, argv_numbers(str(new_j), self.rel(nf))) == 0:
+                    new_n.append(self.rel(nf))
+        if ref_n:
+            ga += ["--ref"] + ref_n
+        st3 = read_json(self.state)
+        m3, sft3 = None, ""
+        if st3 and not st3.get("no_result"):
+            res = self.at(st3.get("result")) if st3.get("result") else None
+            if res is not None and res.exists():
+                m3 = res
+            elif st3.get("installed") and ps(installed_step(self.d8)) == ps(st3.get("install_step")):
+                m3, sft3 = self.d8, self.rpa / "sft"
+        if new_n and m3:
+            self.make_pack(m3, P / "pack_3jobs", sft3, "")
+            ga += ["--new"] + new_n + ["--new-path", self.rel(P / "pack_3jobs")]
+        for f in (self.rpa / "local_run" / "eval_split_round3" / "summary.json",
+                  self.out / "split_test" / "summary.json"):
+            sp = read_json(f)
+            if sp and st3 and ps(sp.get("step")) == ps(st3.get("install_step")):
+                ga += ["--split-test", self.rel(f)]
+                break
+        sg = self.gate("start", P / "start_gate.json", ga)
+        start_pack = ps(sg.get("start_path")) if sg.get("start_path") else self.rel(ref)
+        log(f"3b starts from: {sg.get('lever')} ({start_pack})")
+        if not (P / "plain" / "trained.json").exists():
+            self.step("probe 2/5 the 4jobs data without plan-lite (wired job, state, grammar split and fix rows)")
+            self.cool(60)
+            self.need("probe/4jobs data", "data4")
+            if self.py_run("data_4jobs.txt", argv_data4(a.workers), key="data4") != 0:
+                raise Stop("the 4jobs data step stopped (see above). Run this script again to continue it.")
+        self.step("probe 3/5 the start model on the held-out wired job rows")
+        n_start = self.suite("probe_start", start_pack, P / "start_suite", ["wired_jobs"])
+        self.step("probe 4/5 20% of the 4jobs data once, without plan-lite, then its scores")
+        tp = self.train_stage("probe", "plain", "4jobsprobe", f"{start_pack}/nanochat_base")
+        n_plain = self.suite("probe_plain", tp.get("pack"), P / "plain" / "suite", ["289", "wired_jobs"])
+        self.step("probe 5/5 the same with plan-lite (plan lines as ids only), then its scores")
+        if not (P / "lite" / "trained.json").exists():
+            self.need("probe/4jobs data (plan-lite)", "data4")
+            if self.py_run("data_4jobs.txt", argv_data4(a.workers, plan_lite_first=True), key="data4") != 0:
+                raise Stop("the 4jobs data step (plan-lite) stopped (see above). Run this script again to continue it.")
+        tl = self.train_stage("probe", "lite", "4jobsprobe", f"{start_pack}/nanochat_base")
+        n_lite = self.suite("probe_lite", tl.get("pack"), P / "lite" / "suite", ["289", "wired_jobs"])
+        g = self.gate("probe", P / "gate.json", ["--ref", n_start, "--new", n_plain, "--lite", n_lite])
+        self.mark_done("probe", {"lever": ps(g.get("lever")), "plan_lite": bool(g.get("plan_lite")),
+                                 "start": ps(sg.get("lever")), "start_pack": start_pack})
+
+    # ---- 3b: recipe 4jobs
+    def stage_3b(self, probe):
+        if not (probe and self.stage_wanted("3b") and not self.stage_done("3b")):
+            return
+        a = self.a
+        self.enter_stage("3b")
+        B = self.stage_dir("3b")
+        no_g1 = probe.get("lever") == "kill_g1"
+        if probe.get("lever") not in ("go", "kill_g1"):
+            self.mark_done("3b", {"lever": "skipped", "why": f"the probe gate said {ps(probe.get('lever'))}"})
+            return
+        lite = bool(probe.get("plan_lite"))
+        if not (B / "train" / "trained.json").exists():
+            self.step(f"3b 1/4 the 4jobs data ({'plan-lite' if lite else 'plan descriptions'}"
+                      f"{'; G1 killed by the probe: no wired job rows' if no_g1 else ''})")
+            self.need("3b/4jobs data", "data4")
+            if self.py_run("data_4jobs.txt", argv_data4(a.workers, lite=lite, no_g1=no_g1), key="data4") != 0:
+                raise Stop("the 4jobs data step stopped (see above). Run this script again to continue it.")
+        start_pack = self.rel(self.at(probe.get("start_pack")))
+        self.step(f"3b 2/4 training recipe 4jobs from {probe.get('start')} (about 2 epochs)")
+        t = self.train_stage("3b", "train", "4jobs", f"{start_pack}/nanochat_base")
+        if t.get("no_result"):
+            self.mark_done("3b", {"lever": "no_result", "why": "no chunk beat the start model on validation"})
+            return
+        self.step("3b 3/4 the eval suite on the 3b model (289, composed split / step / oracle, held-out wired, split, "
+                  "your requests)")
+        n = self.suite("3b", t["pack"], B / "train" / "suite")
+        g = self.gate("3b", B / "gate.json", ["--new", n])
+        n2 = ""
+        if g.get("lever") == "go":
+            n2 = self.seed2("3b", t["pack"], B / "train" / "suite_seed2")
+            g = self.gate("3b", B / "gate.json", ["--runs", "--new", n, n2])
+        pack, gf = t["pack"], B / "gate.json"
+        if g.get("lever") == "one_more_epoch":
+            self.step("3b 3b/4 between the go and kill bars: one more epoch, then its scores")
+            t2 = self.train_stage("3b", "extra", "4jobs", f"{t['pack']}/nanochat_base", ["--steps", "2150", "--chunks",
+                                                                                         "3"])
+            if t2.get("no_result"):
+                g = {"lever": "undecided"}
+            else:
+                n = self.suite("3b_extra", t2["pack"], B / "extra" / "suite")
+                gf = B / "gate_extra.json"
+                g = self.gate("3b", gf, ["--new", n, "--extra-epoch-done"])
+                n2 = ""
+                if g.get("lever") == "go":
+                    n2 = self.seed2("3b_extra", t2["pack"], B / "extra" / "suite_seed2")
+                    g = self.gate("3b", gf, ["--runs", "--new", n, n2, "--extra-epoch-done"])
+                pack = t2["pack"]
+        self.step("3b 4/4 the step-path gate")
+        gs = self.gate("step", B / "gate_step.json", ["--runs", "--new", n] + ([n2] if n2 else []), soft=True)
+        self.mark_done("3b", {"lever": ps(g.get("lever")), "pack": pack, "gate": self.rel(gf), "numbers": n,
+                              "numbers2": n2, "step": ps(gs.get("lever")), "g1": probe.get("lever") == "go"})
+
+    # ---- 3c: strict rejection sampling
+    def stage_3c(self, probe, s3b):
+        if not (s3b and self.stage_wanted("3c") and not self.stage_done("3c")):
+            return
+        a = self.a
+        self.enter_stage("3c")
+        C = self.stage_dir("3c")
+        if s3b.get("lever") != "go":
+            self.mark_done("3c", {"lever": "skipped", "why": f"3b did not pass its gate ({ps(s3b.get('lever'))})"})
+            return
+        pack3b = self.rel(self.at(s3b.get("pack")))
+        r4 = self.rpa / "train_data" / "round3" / "4jobs" / "records"
+        rft = self.rpa / "train_data" / "rft"
+        sampled = read_json(C / "sampled.json")
+        if not sampled:
+            prog_f = C / "rft_progress.json"
+            prog = read_json(prog_f) or {}
+            left = max(0, a.rft_minutes - float(prog.get("spent") or 0))
+            self.step(f"3c 1/5 the 3b model writes 8 answers to each of {a.rft_prompts} job and state prompts (at most "
+                      f"{a.rft_minutes} min; strict keep, DPO pairs)")
+            minutes, capped = left, False
+            if self.budget.on:
+                room = self.budget.room() - STATE_MINUTES - EST["answers"] - EST["audit_b"]
+                if room < EST["rft_min"]:
+                    raise BudgetStop("3c/sampling")
+                if room < left:
+                    minutes, capped = int(room), True
+            began = time.time()
+            self.cool(60)
+            argv = argv_rft(pack3b, self.rel(r4), a.rft_prompts, minutes)
+            rc = self.py_run("rft_3c.txt", argv)
+            if capped:                         # sampling continues next time (samples.jsonl is appended to)
+                write_json(prog_f, {"spent": float(prog.get("spent") or 0) + minutes, "time": now_s()})
+                raise BudgetStop("3c/sampling")
+            rep = rft / "report.json"
+            fresh = rep.exists() and rep.stat().st_mtime > began - 1
+            if rc != 0 and not fresh:
+                raise Stop(f"the sampling step stopped (exit {rc}). Run this script again to continue it.")
+            self.step("3c 2/5 reward audit (b): reward_v4 against whole-right on these answers (blocking for 3d)")
+            ans = C / "answers.jsonl"
+            self.py_run(None, argv_answers(self.rel(rft / "samples.jsonl"), self.rel(ans)))
+            rc_b = self.py_run("reward_audit.txt", argv_audit_b(self.rel(ans), self.rel(self.sft / "catalog.jsonl"),
+                                                                self.rel(C / "reward_audit_b.json")))
+            write_json(C / "sampled.json", {"rc": rc, "audit_b": rc_b == 0})
+            sampled = read_json(C / "sampled.json")
+        rc = int(sampled.get("rc") or 0)
+        audit_b = bool(sampled.get("audit_b"))
+        if rc != 0:
+            self.mark_done("3c", {"lever": "no_result", "why": "strict keep kept no answer", "audit_b": audit_b})
+            return
+        if not (C / "train" / "trained.json").exists():
+            self.step("3c 3/5 own-fix rows from the failed answers, state rows from the model's own long answers")
+            ss = rft / "state_samples.jsonl"
+            self.need("3c/own-fix data", "data4")
+            argv = argv_data4(a.workers, lite=bool(probe and probe.get("plan_lite")),
+                              no_g1=bool(probe and probe.get("lever") == "kill_g1"),
+                              samples=self.rel(rft / "failures.jsonl"),
+                              state_samples=self.rel(ss) if ss.exists() else None)
+            if self.py_run("data_4jobs.txt", argv, key="data4") != 0:
+                raise Stop("the own-fix data step stopped (see above). Run this script again to continue it.")
+        self.step("3c 4/5 retraining: kept answers, own-fix rows, 4jobs replay, one epoch (recipe 4rft)")
+        t = self.train_stage("3c", "train", "4rft", f"{pack3b}/nanochat_base")
+        if t.get("no_result"):
+            self.mark_done("3c", {"lever": "no_result", "why": "no chunk beat the 3b model on validation",
+                                  "audit_b": audit_b})
+            return
+        self.step("3c 5/5 the eval suite on the 3c model, then the 3c gate")
+        n = self.suite("3c", t["pack"], C / "train" / "suite")
+        refs = [self.rel(self.at(s3b["numbers"]))] + ([self.rel(self.at(s3b["numbers2"]))] if s3b.get("numbers2")
+                                                      else [])
+        g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, "--ref"] + refs)
+        n2 = ""
+        if g.get("lever") == "keep":
+            n2 = self.seed2("3c", t["pack"], C / "train" / "suite_seed2")
+            g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, n2, "--ref"] + refs)
+        self.mark_done("3c", {"lever": ps(g.get("lever")), "pack": t["pack"], "gate": self.rel(C / "gate.json"),
+                              "numbers": n, "numbers2": n2, "run_3d": bool(g.get("run_3d")), "audit_b": audit_b})
+
+    # ---- 3d: DPO
+    def stage_3d(self, s3b, s3c):
+        if not (s3c and self.stage_wanted("3d") and not self.stage_done("3d")):
+            return
+        self.enter_stage("3d")
+        D = self.stage_dir("3d")
+        why = None
+        if not s3c.get("numbers"):
+            why = f"3c has no model ({ps(s3c.get('lever'))})"
+        elif not s3c.get("run_3d"):
+            why = "loops and overrun do not persist after 3c"
+        elif not s3c.get("audit_b"):
+            why = "reward audit (b) did not pass"
+        if why:
+            self.mark_done("3d", {"lever": "skipped", "why": why})
+            return
+        base = s3c if s3c.get("lever") == "keep" else s3b
+        self.step(f"3d 1/2 DPO from the {'3c' if s3c.get('lever') == 'keep' else '3b'} model on the 3c pairs")
+        work = D / "dpo"
+        started = D / "started.json"
+        restart = not started.exists()
+        has_resume = (work / "resume" / "state.json").exists()
+        self.budget.need("3d/DPO", EST["dpo_resume"] if has_resume else self.budget.est("dpo"))
+        if restart:
+            write_json(started, {"time": now_s()})
+        argv = argv_dpo(f"{self.rel(self.at(base['pack']))}/nanochat_base",
+                        self.rel(self.rpa / "train_data" / "rft" / "dpo_pairs.jsonl"), self.rel(work), restart)
+        self.cool(120)
+        rc = self.py_run("dpo_3d.txt", argv, watch=DpoWatch(self.budget, work),
+                         key=None if has_resume else "dpo")
+        if rc == KILLED:
+            raise BudgetStop("3d/DPO")
+        if rc != 0:
+            raise Stop(f"DPO stopped (exit {rc}). Run this script again to continue it.")
+        self.make_pack(work / "out" / "chatsft_checkpoints" / "d8", D / "pack", "", work / "out" / "tokenizer")
+        self.step("3d 2/2 the eval suite on the 3d model, then the 3d gate")
+        n = self.suite("3d", D / "pack", D / "suite")
+        refs = [self.rel(self.at(base["numbers"]))] + ([self.rel(self.at(base["numbers2"]))]
+                                                      if base.get("numbers2") else [])
+        dr = self.rel(work / "dpo_report.json")
+        g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, dr, "--ref"] + refs)
+        n2 = ""
+        if g.get("lever") == "keep":
+            n2 = self.seed2("3d", D / "pack", D / "suite_seed2")
+            g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, n2, dr, "--ref"] + refs)
+        self.mark_done("3d", {"lever": ps(g.get("lever")), "pack": self.rel(D / "pack"),
+                              "gate": self.rel(D / "gate.json"), "numbers": n, "numbers2": n2})
+
+    # ---- final
+    def stage_final(self, s3b, s3d):
+        if not (s3d and self.stage_wanted("final") and not self.stage_done("final")):
+            return
+        self.enter_stage("final")
+        self.step("final: the best checkpoint that passed its gate")
+        gates = []
+        for s in ("3b", "3c", "3d"):
+            x = self.stage_done(s)
+            if x and x.get("pack") and x.get("gate"):
+                gates.append(f"{s}={self.rel(self.at(x['gate']))}={self.rel(self.at(x['pack']))}")
+        pick = None
+        best = self.stage_dir("final") / "best.json"
+        if gates:
+            self.need("final/best", "best")
+            self.py_run(None, argv_best(gates, self.rel(best)))
+            pick = read_json(best)
+        installed = "none"
+        if pick and pick.get("pack"):
+            pk = self.at(pick["pack"])
+            step_on = bool(s3b and s3b.get("step") == "keep" and (read_json(pk / "pack.json") or {}).get("step_task"))
+            if self.a.no_install:
+                log(f"best: {pick.get('pick')} (not installed: --no-install; run again without it to install it)")
+            else:
+                self.need("final/install", "install")
+                if self.py_run(None, argv_install(self.rel(pk), step_on)) != 0:
+                    raise Stop(f"installing {pick.get('pick')} failed (see above)")
+                installed = ps(pick.get("pick"))
+        else:
+            log("no 3b-3d stage passed its gate: the model installed by 3a (or before) stays")
+        if not (self.a.no_install and pick and pick.get("pack")):
+            self.mark_done("final", {"lever": installed, "pick": ps(pick.get("pick")) if pick else ""})
+
+    # ---- the whole run
+    def run(self):
+        self.setup()
+        self.backup_and_kit()
+        self.redo()
+        if not self.stage_3a():
+            return 0
+        self.stage_audit()
+        self.stage_probe()
+        probe = self.stage_done("probe")
+        self.stage_3b(probe)
+        s3b = self.stage_done("3b")
+        self.stage_3c(probe, s3b)
+        s3c = self.stage_done("3c")
+        self.stage_3d(s3b, s3c)
+        s3d = self.stage_done("3d")
+        self.stage_final(s3b, s3d)
+        self.pack_results()
+        if self.a.until and self.a.until != "final":
+            log(f"\nstopped after stage {self.a.until} (--until). Run without --until to continue.")
+        else:
+            log("\nDONE.")
+        self.summary()
+        return 0
+
+    def summary(self):
+        for s in STAGES:
+            x = self.stage_done(s)
+            log(f"  {s:<6} " + (f"done ({x.get('lever') or 'ok'})" if x else "not done"))
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", required=True, help='the folder that holds "rpa model" (the v7 folder)')
+    ap.add_argument("--out", default="", help="round3_results (default: next to --root)")
+    ap.add_argument("--backup", default="", help="d8_backup_before_round3 (default: next to --root)")
+    ap.add_argument("--kit", default="", help='the folder that holds the kit\'s "rpa model" (default: the one this '
+                    'file is in); its files are copied into ROOT first')
+    ap.add_argument("--python", default="", help="the Python for the steps (default: this one)")
+    ap.add_argument("--my-requests", default="", help="my_requests.jsonl (default: next to the kit or ROOT)")
+    ap.add_argument("--skip-train", action="store_true", help="3a: only the split test and the report")
+    ap.add_argument("--no-install", action="store_true", help="score only: never install a model")
+    ap.add_argument("--restart", action="store_true", help="throw a finished 3a run away and train a new one")
+    ap.add_argument("--redo", default="", choices=[""] + STAGES, help="redo this stage and the ones after it (once)")
+    ap.add_argument("--until", default="", choices=[""] + STAGES, help="stop after this stage")
+    ap.add_argument("--skip-split-test", action="store_true")
+    ap.add_argument("--split-minutes", type=int, default=120)
+    ap.add_argument("--margin", type=int, default=5)
+    ap.add_argument("--workers", type=int, default=2, help="CPU processes for the data steps and scoring")
+    ap.add_argument("--suite-minutes", type=int, default=600)
+    ap.add_argument("--rft-prompts", type=int, default=6000)
+    ap.add_argument("--rft-minutes", type=int, default=180)
+    ap.add_argument("--allow-cpu", "--cpu-only", dest="allow_cpu", action="store_true",
+                    help="no GPU: everything on the CPU (train_pc --allow-cpu)")
+    ap.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],
+                    help="OOA_DTYPE / NANOCHAT_DTYPE for the steps (auto: float32 on a GPU without bfloat16)")
+    ap.add_argument("--hours", type=float, default=None, help="time budget of this session (exit 3 when it ends)")
+    ap.add_argument("--reserve-minutes", type=float, default=10, help="kept back from --hours (packing, saving)")
+    ap.add_argument("--cool", action="store_true", help="the PC kit's safe-mode cool-down pauses (off here)")
+    ap.add_argument("--wheels", default="", help="a folder of wheel files: missing modules are installed from it "
+                    "(pip --no-index)")
+    return ap
+
+
+def ensure_modules(rpa, wheels, py=None):
+    gone = missing_modules(rpa)
+    if gone and wheels:
+        log(f"installing {', '.join(gone)} from {wheels} (no internet needed)")
+        subprocess.run([py or sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(wheels)] + gone)
+        importlib.invalidate_caches()
+        gone = missing_modules(rpa)
+    if gone:
+        raise Stop("Python modules missing: " + ", ".join(gone) + ". Put their wheel files (.whl) in the kit dataset "
+                   "and run again with --wheels <that folder>, or turn the notebook's internet on and pip install "
+                   "them.")
+
+
+def main(argv=None, exec_fn=real_exec, clock=time.time, gpu=None, here=None, check_modules=True):
+    a = build_parser().parse_args(argv)
+    try:
+        r = Run(a, exec_fn=exec_fn, clock=clock, gpu=gpu, here=here)
+        if check_modules:
+            ensure_modules(r.rpa, a.wheels, a.python or None)
+        return r.run()
+    except BudgetStop as e:
+        try:
+            r.pack_results()
+        except Exception as e2:                       # the stop message matters more than the zip
+            log(f"(packing the report failed: {e2})")
+        log(f"\nSTOPPED: {e}")
+        return e.code
+    except Stop as e:
+        log(f"\nSTOPPED: {e}")
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
