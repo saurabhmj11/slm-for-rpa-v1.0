@@ -656,6 +656,39 @@ def test_budget_3c_sampling_is_split_over_sessions():
         assert stamps(root)["3c"]["lever"] == "keep"
 
 
+def test_real_exec_stops_a_child_only_at_its_safe_point():
+    """The real runner on a small Python child: the output is logged, the watch's stop ends the whole process group
+    at the line it names (train_pc's pause between chunks), never before."""
+    child = ("import time,sys\nprint('chunk 1 saved (1 min)', flush=True)\n"
+             "print('   cooling down 15 s before the next chunk', flush=True)\ntime.sleep(60)\nprint('chunk 2')\n")
+    with tempfile.TemporaryDirectory() as t:
+        b = R.Budget(1, 0, Path(t) / "timings.json")
+        b.end = b.clock() + 60                          # one minute left: the next chunk (est. 1 min + pack) cannot fit
+        w = R.TrainWatch(b, "train_chunk:x")
+        lp = Path(t) / "log.txt"
+        rc = R.real_exec([sys.executable, "-c", child], dict(os.environ), t, lp, w)
+        text = lp.read_text(encoding="utf-8")
+        assert rc == R.KILLED and "cooling down" in text and "chunk 2" not in text
+        assert R.read_json(Path(t) / "timings.json")["train_chunk:x"]["minutes"] == 1
+        rc = R.real_exec([sys.executable, "-c", "print('hi')"], dict(os.environ), t, lp, R.Watch())
+        assert rc == 0 and lp.read_text(encoding="utf-8").endswith("hi\n")
+
+
+def test_dpo_stops_only_after_its_resume_checkpoint():
+    with tempfile.TemporaryDirectory() as t:
+        clock = Clock()
+        b = R.Budget(1, 0, Path(t) / "timings.json", clock)
+        w = R.DpoWatch(b, t)
+        clock.add(59)                                   # 1 min left, below the 30 the next checkpoint needs
+        assert not w.on_tick()                          # no checkpoint yet: keep going
+        R.write_json(Path(t) / "resume" / "state.json", {"step": 100})
+        assert w.on_tick() and not w.on_tick()          # right after it: stop (once)
+        clock.t -= 3600
+        R.write_json(Path(t) / "resume" / "state.json", {"step": 200})
+        os.utime(Path(t) / "resume" / "state.json", (1, 12345))
+        assert not w.on_tick()                          # time left: a checkpoint is no reason to stop
+
+
 def test_atomic_stamp_writes():
     with tempfile.TemporaryDirectory() as t:
         p = Path(t) / "s" / "stage_done.json"

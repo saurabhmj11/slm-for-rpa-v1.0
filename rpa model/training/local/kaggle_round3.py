@@ -335,7 +335,7 @@ def pick_dtype(cap):
 
 
 def cell_check(hours=11, need_gpu=True):
-    """Cell 1: the kit, an earlier session's state, the GPU, the disk. Raises (stops the notebook) when the kit or
+    """Cell 1: the kit, an earlier session's state, the GPU, the disk. Raises RuntimeError (stops Run All) when the kit or
     the GPU is missing: nothing would be saved anyway."""
     working = working_dir()
     working.mkdir(parents=True, exist_ok=True)
@@ -343,7 +343,7 @@ def cell_check(hours=11, need_gpu=True):
         write_json(working / SESSION, {"began": time.time()})
     kit = find_kit()
     if kit is None:
-        raise SystemExit("NO KIT FOUND under /kaggle/input. Right panel: Add Input (+) > Your Datasets > the dataset "
+        raise RuntimeError("NO KIT FOUND under /kaggle/input. Right panel: Add Input (+) > Your Datasets > the dataset "
                          "you uploaded (kaggle_upload), then run this cell again.")
     log(f"kit: {kit.path} ({len(kit.files)} files, {gb(kit.size())}, made {kit.manifest.get('made', '?')}"
         f"{', one zip' if kit.is_zip else ''})")
@@ -361,7 +361,7 @@ def cell_check(hours=11, need_gpu=True):
         msg = ("NO GPU. Right panel: Session options > Accelerator > GPU P100 (or GPU T4 x2), then run all cells "
                "again.")
         if need_gpu:
-            raise SystemExit(msg)
+            raise RuntimeError(msg)
         log(msg)
     dtype = pick_dtype(g[1] if g else None)
     if g:
@@ -438,7 +438,7 @@ def restore(kit, prev=None, working=None):
     bad = [rel for rel, v in scan(working).items() if rel in kit.files and v[0] != kit.files[rel][0]
            and rel not in saved]
     if bad:
-        raise SystemExit(f"{len(bad)} file(s) copied with another size, e.g. {bad[:3]}: the disk may be full")
+        raise RuntimeError(f"{len(bad)} file(s) copied with another size, e.g. {bad[:3]}: the disk may be full")
     write_json(working / RESTORED, {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kit_id": kit.id,
                                     "previous": str(prev) if prev else None, "session": session})
     return True
@@ -449,7 +449,7 @@ def cell_restore():
     working = working_dir()
     kit = find_kit()
     if kit is None:
-        raise SystemExit("no kit: run cell 1 first")
+        raise RuntimeError("no kit: run cell 1 first")
     restore(kit, find_previous(), working)
     rpa = working / KIT / RPA
     st = stages_status(rpa)
@@ -460,7 +460,7 @@ def cell_restore():
     write_json(working / CHECK, info)
     gone = ensure_packages(wheels, rpa / "nanochat")
     if gone:
-        raise SystemExit(f"these Python modules are missing and could not be installed: {', '.join(gone)}. Either "
+        raise RuntimeError(f"these Python modules are missing and could not be installed: {', '.join(gone)}. Either "
                          "run PACK_FOR_KAGGLE.ps1 again on a PC with internet (it puts their Linux wheels in the kit) "
                          "and upload the kit again, or turn Internet on (Settings > Internet; needs a phone-verified "
                          "account), then run the cells again.")

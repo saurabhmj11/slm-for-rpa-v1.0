@@ -76,7 +76,7 @@ def _helper_dir():
 
 _d = _helper_dir()
 if _d is None:
-    raise SystemExit("NO KIT FOUND under /kaggle/input. Right panel: Add Input > Your Datasets > the dataset you "
+    raise RuntimeError("NO KIT FOUND under /kaggle/input. Right panel: Add Input > Your Datasets > the dataset you "
                      "uploaded from the PC, then run this cell again.")
 if _d not in sys.path:
     sys.path.insert(0, _d)
