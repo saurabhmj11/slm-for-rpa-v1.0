@@ -214,7 +214,7 @@ def test_a_finished_run_is_not_trained_again():
         a = types.SimpleNamespace(max_pairs=D.MAX_PAIRS, batch=D.BATCH, seed=2026, epochs=D.EPOCHS, beta=D.BETA,
                                   nll=D.NLL_WEIGHT, lr=D.LR)
         tr, held, batches = D.plan(D.read_pairs(f)[0], a)
-        sig = D.finished_sig(D.model_sig(d8, 100), batches, held, a)
+        sig = D.finished_sig(D.model_sig(d8, 100, d), batches, held, a)
         out = work / "out" / "chatsft_checkpoints" / "d8"
         out.mkdir(parents=True)
         (out / "model_000013.pt").write_bytes(b"w")
@@ -222,9 +222,9 @@ def test_a_finished_run_is_not_trained_again():
         (work / "finished.json").write_text(json.dumps({"sig": sig}), encoding="utf-8")
         assert D.finished_ok(work / "finished.json", sig, work)
         assert D.main(argv) == 0 and (work / "finished.json").exists()           # nothing to do
-        assert D.finished_sig(D.model_sig(d8, 100), batches[1:], held, a) != sig   # other pairs: another run
+        assert D.finished_sig(D.model_sig(d8, 100, d), batches[1:], held, a) != sig   # other pairs: another run
         a2 = types.SimpleNamespace(**dict(vars(a), lr=1e-5))
-        assert D.finished_sig(D.model_sig(d8, 100), batches, held, a2) != sig     # other settings: another run
+        assert D.finished_sig(D.model_sig(d8, 100, d), batches, held, a2) != sig     # other settings: another run
         (out / "model_000013.pt").unlink()
         assert not D.finished_ok(work / "finished.json", sig, work)              # the result is gone: train again
         (out / "model_000013.pt").write_bytes(b"w")

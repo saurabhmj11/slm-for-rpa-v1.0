@@ -11,13 +11,17 @@ What is where on Kaggle
   /kaggle/working/round3_work         what the next session needs, written by cell_save (the notebook's Output)
 
 Saving: every file under v7, round3_results, d8_backup_before_round3 and my_requests.jsonl that is not the kit's own
-file as uploaded (new, or changed: other size or time) is MOVED into round3_work/files, kit files that are gone are
-listed as deleted, then those folders are removed, so the Output holds only the state (and the zips) and stays under
-the budget. The next session copies the kit again and lays round3_work over it. Kaggle keeps no file times, so both
-the kit and round3_work carry every file's size and time, set again on restore: the stamps of the data steps and the
-score caches compare sizes and times (file_sig), and a lost time would redo hours of work.
+file as uploaded (new, or changed: other size or time) goes into a few tar files round3_work/part_*.r3tar (each file
+deleted once its tar is complete: the Output keeps few files, and the disk never holds much twice), kit files that
+are gone are listed as deleted, then those folders are removed, so the Output holds only the state (and the zips) and
+stays under the budget. The next session copies the kit again and lays round3_work over it. Kaggle keeps no file
+times, so both the kit and round3_work carry every file's size and time, set again on restore: the stamps of the
+data steps and the score caches compare sizes and times (file_sig), and a lost time would redo hours of work.
 
-    python kaggle_round3.py check | restore | run [--hours H] [--extra "..."] | save [--budget-gb G] | status
+Time: a session ends at 12 h, or earlier when the week's GPU quota runs out (cell 1's GPU_HOURS_LEFT); the run gets
+that time minus the save's half hour, and the run cell stops it at the end of it even if a step overruns.
+
+    python kaggle_round3.py check [--quota Q] | restore | run [--hours H] [--quota Q] [--extra "..."] | save | status
     python kaggle_round3.py unpack --work round3_work --kit V7     (on the PC: a Kaggle state over the v7 folder)
 Test overrides: KAGGLE_INPUT_DIR, KAGGLE_WORKING_DIR (the /kaggle paths), OOA_KAGGLE_SESSION_HOURS."""
 import argparse
@@ -27,8 +31,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -55,6 +62,11 @@ SKIP_NAMES = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
 SKIP_SUFFIXES = (".pyc",)
 SESSION_HOURS = 12.0                 # Kaggle stops a session after 12 hours
 SAVE_RESERVE = 0.5                   # hours kept for the save cell
+QUOTA_MARGIN = 0.25                  # hours kept back from the weekly GPU quota left (Kaggle counts the whole session)
+MIN_START_HOURS = 0.5                # the run cell starts round3_run only with this much time left
+WATCH_EVERY = 5                      # seconds between the run cell's looks at its hard deadline
+PART_BYTES = 2 * 10 ** 9             # the saved state goes into tar files of about this size (few Output files)
+LOG_TAIL = "kaggle_run_log_tail.txt"  # in round3_work: the end of the run log, readable without the tars
 BUDGET_GB = 18.5                     # the Output (round3_work + zips) stays under this (Kaggle keeps about 19.5 GB)
 # modules the run imports that a Kaggle image may lack (the kit's wheels/ holds Linux wheels for them when the PC could
 # download them); nanochat's own imports are tried too (missing_modules)
@@ -311,10 +323,13 @@ def ensure_packages(wheels=None, nanochat=None, rounds=3):
 
 # ---------------------------------------------------------------------------------------------- cell 1: check
 def session_hours_left(working=None):
-    """Hours of this session left for the run (the save keeps SAVE_RESERVE)."""
+    """Hours of this session left for the run (the save keeps SAVE_RESERVE): Kaggle's 12 h, or less when the weekly
+    GPU quota left (cell 1's GPU_HOURS_LEFT) ends the session earlier (Kaggle then stops it before the save cell)."""
     st = read_json(Path(working or working_dir()) / SESSION, {})
     began = st.get("began") or time.time()
     total = float(os.environ.get("OOA_KAGGLE_SESSION_HOURS", SESSION_HOURS))
+    if st.get("quota") is not None:
+        total = min(total, float(st["quota"]) - QUOTA_MARGIN)
     return total - SAVE_RESERVE - (time.time() - began) / 3600
 
 
@@ -329,18 +344,34 @@ def gpu_info():
     return torch.cuda.get_device_name(0), tuple(torch.cuda.get_device_capability(0)), torch.cuda.device_count()
 
 
+def gpu_works():
+    """None when a small computation runs on the GPU, else the error: a PyTorch build without kernels for this GPU
+    (newer builds dropped the P100's capability 6.0) fails here, not hours later in training."""
+    try:
+        import torch
+        x = torch.arange(64, dtype=torch.float32, device="cuda")
+        float((x @ x).item())
+        return None
+    except Exception as e:                            # noqa: BLE001
+        return f"{type(e).__name__}: {str(e).strip().splitlines()[0][:200] if str(e).strip() else ''}"
+
+
 def pick_dtype(cap):
     """bfloat16 needs capability 8.0; v7 overflows in float16, so a P100 / T4 trains and scores in float32."""
     return "bfloat16" if cap and tuple(cap) >= (8, 0) else "float32"
 
 
-def cell_check(hours=11, need_gpu=True):
-    """Cell 1: the kit, an earlier session's state, the GPU, the disk. Raises RuntimeError (stops Run All) when the kit or
-    the GPU is missing: nothing would be saved anyway."""
+def cell_check(hours=11, need_gpu=True, quota_hours=None):
+    """Cell 1: the kit, an earlier session's state, the GPU, the disk, the time. Raises RuntimeError (stops Run All)
+    when the kit or the GPU is missing: nothing would be saved anyway. quota_hours: the weekly GPU hours left (as
+    Kaggle shows them), so the run stops and saves before Kaggle ends the session at the quota."""
     working = working_dir()
     working.mkdir(parents=True, exist_ok=True)
-    if not (working / SESSION).exists():
-        write_json(working / SESSION, {"began": time.time()})
+    sess = read_json(working / SESSION, {}) or {}
+    sess.setdefault("began", time.time())
+    if quota_hours is not None:
+        sess["quota"] = float(quota_hours)
+    write_json(working / SESSION, sess)
     kit = find_kit()
     if kit is None:
         raise RuntimeError("NO KIT FOUND under /kaggle/input. Right panel: Add Input (+) > Your Datasets > the dataset "
@@ -363,6 +394,13 @@ def cell_check(hours=11, need_gpu=True):
         if need_gpu:
             raise RuntimeError(msg)
         log(msg)
+    bad = gpu_works() if g else None
+    if bad:
+        msg = (f"THE GPU {g[0]} DOES NOT RUN with this Kaggle image's PyTorch ({bad}). Right panel: Session options > "
+               "Accelerator > GPU T4 x2, then run all cells again.")
+        if need_gpu:
+            raise RuntimeError(msg)
+        log(msg)
     dtype = pick_dtype(g[1] if g else None)
     if g:
         log(f"GPU: {g[0]} (capability {g[1][0]}.{g[1][1]}, {g[2]} GPU(s); the run uses one) -> {dtype}"
@@ -372,8 +410,14 @@ def cell_check(hours=11, need_gpu=True):
     if free < kit.size() + 4e9:
         log("WARNING: little free disk for this kit (see READ_ME_KAGGLE.txt)")
     left = session_hours_left()
-    log(f"time: this session can run about {min(hours, left):.1f} h (Kaggle stops a session at 12 h; "
-        f"{SAVE_RESERVE} h kept for saving)")
+    log(f"time: this session can run about {max(0.0, min(hours, left)):.1f} h (Kaggle stops a session at 12 h"
+        + (f" or when the {sess['quota']:g} GPU hours left this week run out" if sess.get("quota") is not None else "")
+        + f"; {SAVE_RESERVE} h kept for saving)")
+    if sess.get("quota") is None:
+        log("  note: GPU_HOURS_LEFT is not set: if this week's GPU quota has less than 12 hours left, Kaggle stops "
+            "the session before it saves. Set GPU_HOURS_LEFT in cell 1 to the hours Kaggle shows as left.")
+    elif left < MIN_START_HOURS:
+        log("WARNING: too few GPU hours left this week to start: wait for the weekly reset (see READ_ME_KAGGLE.txt)")
     info = {"kit": str(kit.path), "kit_zip": kit.is_zip, "kit_id": kit.id, "previous": str(prev) if prev else None,
             "gpu": g[0] if g else None, "dtype": dtype, "free": free}
     write_json(working / CHECK, info)
@@ -388,10 +432,16 @@ def place(rel, places):
     return base / rest if rest else base
 
 
+def stored_exists(w, v):
+    """A saved file's copy is in round3_work: in its (complete) tar part, or (older saves) in files/."""
+    return (Path(w) / v[3]).is_file() if len(v) > 3 and v[3] else (Path(w) / "files" / v[2]).is_file()
+
+
 def apply_work(work, places):
     """round3_work laid over the folders in places ({root name: folder}): files deleted by the run removed, the
-    saved files copied with their times. -> (files, bytes, removed)."""
-    st = read_json(Path(work) / WORK_STATE, {}) or {}
+    saved files written from their tar parts (or files/, older saves) with their times. -> (files, bytes, removed)."""
+    work = Path(work)
+    st = read_json(work / WORK_STATE, {}) or {}
     gone = 0
     for rel in st.get("deleted") or []:
         p = place(rel, places)
@@ -399,14 +449,58 @@ def apply_work(work, places):
             p.unlink()
             gone += 1
     n = size = 0
-    for rel, (sz, mt, stored) in (st.get("files") or {}).items():
+    parts = {}
+    for rel, v in (st.get("files") or {}).items():
+        if len(v) > 3 and v[3]:
+            parts.setdefault(v[3], {})[v[2]] = (rel, v)
+            continue
         dst = place(rel, places)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(work) / "files" / stored, dst)
-        set_time(dst, mt)
+        shutil.copyfile(work / "files" / v[2], dst)
+        set_time(dst, v[1])
         n += 1
-        size += sz
+        size += v[0]
+    for part, want in sorted(parts.items()):
+        with tarfile.open(work / part, "r:") as tf:
+            for m in tf:
+                hit = want.pop(m.name, None) if m.isfile() else None
+                if hit is None:
+                    continue                          # only names this state lists, written where it says
+                rel, v = hit
+                dst = place(rel, places)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with tf.extractfile(m) as fi, open(dst, "wb") as fo:
+                    shutil.copyfileobj(fi, fo, 1 << 22)
+                set_time(dst, v[1])
+                n += 1
+                size += v[0]
+        if want:
+            raise RuntimeError(f"{part} in {work} lacks {len(want)} saved file(s), e.g. {sorted(want)[:2]}")
     return n, size, gone
+
+
+def write_part(w, part, items, working):
+    """One tar part: the files (rel, stored name) from working, written as a temp file and renamed when complete;
+    only then are the files deleted (a save stopped inside a part loses nothing)."""
+    tmp = Path(w) / (part + ".tmp")
+    with tarfile.open(tmp, "w", format=tarfile.PAX_FORMAT) as tf:
+        for rel, stored in items:
+            tf.add(str(Path(working) / rel), arcname=stored, recursive=False)
+    os.replace(tmp, Path(w) / part)
+    for rel, _stored in items:
+        (Path(working) / rel).unlink()
+
+
+def plan_parts(kept, attempt, part_bytes=None):
+    """{rel: part name}: the kept files in order, a new part when one would pass part_bytes."""
+    part_bytes = PART_BYTES if part_bytes is None else part_bytes
+    out, k, size = {}, 0, 0
+    for rel in sorted(kept):
+        if size and size + kept[rel][0] > part_bytes:
+            k, size = k + 1, 0
+        out[rel] = f"part_{attempt:02d}_{k:03d}.r3tar"     # tar, under a name nothing unpacks on its own
+        size += kept[rel][0]
+    return out
 
 
 def restore(kit, prev=None, working=None):
@@ -476,9 +570,57 @@ def run_command(working, hours, dtype, extra="", wheels=None):
         + shlex.split(extra or "")
 
 
-def cell_run(hours=11, extra="", dtype=None):
-    """Cell 3: round3_run.py on the restored folder for the time this session has left. Never raises: the save cell
-    must run whatever happens here. -> the run's exit code (0 done, 3 stopped for time: run again)."""
+def end_group(pr, wait=90):
+    """SIGTERM to the run's process group (round3_run stops its step and packs the report), SIGKILL after wait s."""
+    try:
+        os.killpg(pr.pid, signal.SIGTERM)
+        pr.wait(wait)
+    except Exception:                                 # noqa: BLE001
+        try:
+            os.killpg(pr.pid, signal.SIGKILL)
+            pr.wait(30)
+        except Exception:                             # noqa: BLE001
+            pass
+
+
+def stray_processes(top):
+    """Processes (not this one) whose working folder is inside top: the run's steps run in "rpa model", each in its
+    own process group, so they are found by where they run."""
+    out = []
+    proc, top = Path("/proc"), os.path.realpath(top)
+    if not proc.is_dir():
+        return out
+    for d in proc.iterdir():
+        if not d.name.isdigit() or int(d.name) == os.getpid():
+            continue
+        try:
+            cwd = os.readlink(d / "cwd")
+        except OSError:
+            continue
+        if cwd == top or cwd.startswith(top + os.sep):
+            out.append(int(d.name))
+    return out
+
+
+def kill_strays(top):
+    pids = stray_processes(top)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        if sig == signal.SIGTERM and pids:
+            time.sleep(10)
+        pids = stray_processes(top)
+    return pids
+
+
+def cell_run(hours=11, extra="", dtype=None, quota_hours=None):
+    """Cell 3: round3_run.py on the restored folder for the time this session has left. A hard deadline backs up the
+    run's own estimates: at the end of that time the run is stopped (its running step ends; what it saved stays), so
+    the save cell always gets its time. Never raises: the save cell must run whatever happens here. -> the run's
+    exit code (0 done, 3 stopped for time: run again)."""
     working = working_dir()
     rpa = working / KIT / RPA
     if not ((working / RESTORED).exists() and rpa.is_dir()):
@@ -488,12 +630,17 @@ def cell_run(hours=11, extra="", dtype=None):
     if not script.exists():
         log(f"the kit has no {script.name}: make the kit again with the newest round3_kit.zip (PACK_FOR_KAGGLE.ps1)")
         return None
+    if quota_hours is not None:
+        sess = read_json(working / SESSION, {}) or {}
+        sess.setdefault("began", time.time())
+        sess["quota"] = float(quota_hours)
+        write_json(working / SESSION, sess)
     info = read_json(working / CHECK, {}) or {}
     dtype = dtype or info.get("dtype") or pick_dtype(None)
     wheels = info.get("wheels") if info.get("wheels") and Path(info["wheels"]).is_dir() else None
     left = session_hours_left(working)
     h = min(float(hours), left)
-    if h < 0.5:
+    if h < MIN_START_HOURS:
         log(f"only {max(left, 0):.1f} h of this session left: not starting; the save cell runs next")
         return None
     cmd = run_command(working, h, dtype, extra, wheels)
@@ -502,20 +649,40 @@ def cell_run(hours=11, extra="", dtype=None):
     env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", OOA_DTYPE=dtype)
     log("$ " + " ".join(shlex.quote(c) for c in cmd))
     t = time.time()
-    rc = None
+    deadline = t + h * 3600                           # round3_run keeps 10 min of it; this is the hard end
+    rc, killed = None, False
     try:
         with open(out / RUN_LOG, "a", encoding="utf-8") as fo:
             fo.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} Kaggle session: {' '.join(cmd)}\n")
             pr = subprocess.Popen(cmd, cwd=str(rpa), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, encoding="utf-8", errors="replace")
-            for line in pr.stdout:
-                print(line, end="", flush=True)
-                fo.write(line)
+                                  text=True, encoding="utf-8", errors="replace", start_new_session=True)
+
+            def follow():
+                for line in pr.stdout:
+                    print(line, end="", flush=True)
+                    fo.write(line)
+                    fo.flush()
+            th = threading.Thread(target=follow, daemon=True)
+            th.start()
+            while pr.poll() is None:
+                if time.time() >= deadline:
+                    log(f"\nHARD TIME LIMIT ({h:.2f} h): the run is stopped now so the save cell gets its time "
+                        "(what the running step saved is kept; the next session continues)")
+                    killed = True
+                    end_group(pr)
+                    break
+                time.sleep(WATCH_EVERY)
             rc = pr.wait()
+            th.join(10)
+            if killed:
+                left_over = kill_strays(rpa)          # steps in their own process groups
+                if left_over:
+                    log(f"processes still running in the folder: {left_over}")
+                rc = 3
     except Exception as e:                            # noqa: BLE001  (the save cell must still run)
         log(f"the run could not be started or followed: {type(e).__name__}: {e}")
     write_json(working / RUN_RC, {"rc": rc, "hours": round(h, 2), "minutes": round((time.time() - t) / 60, 1),
-                                  "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+                                  "killed": killed, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
     log(f"\nround3_run.py ended with exit code {rc} after {(time.time() - t) / 3600:.1f} h"
         + (" (stopped for the time budget: another session continues)" if rc == 3 else ""))
     return rc
@@ -523,13 +690,29 @@ def cell_run(hours=11, extra="", dtype=None):
 
 # ---------------------------------------------------------------------------------------------- cell 4: save
 def finished_runs(working):
-    """Run folders (local_run/refine*) whose training finished: their chunks were made into the stage's pack."""
+    """Run folders (local_run/refine*, never 3a's refine3jobs) whose training is done with: marked finished (eval_pc
+    took it), or their result was made into a stage's pack (round3_run's <stage>/<name>/trained.json names the
+    result, and the pack beside it is complete). Their chunks are no longer needed."""
     out = set()
-    lr = Path(working) / KIT / RPA / "local_run"
+    rpa = Path(working) / KIT / RPA
+    lr = rpa / "local_run"
     for st_f in lr.glob("refine*/state.json") if lr.is_dir() else []:
         st = read_json(st_f, {})
         if isinstance(st, dict) and st.get("finished") and not st_f.parent.name == "refine3jobs":
             out.add(st_f.parent.relative_to(working).as_posix() + "/")
+    def tail(p):                                     # a path from local_run on, as parts (any machine's path)
+        parts = [x for x in re.split(r"[\\/]+", str(p or "")) if x]
+        return parts[len(parts) - 1 - parts[::-1].index("local_run"):] if "local_run" in parts else []
+
+    for tj in (lr / "round3").glob("*/*/trained.json") if (lr / "round3").is_dir() else []:
+        t = read_json(tj, {}) or {}
+        model, pack = tail(t.get("model")), tail(t.get("pack"))
+        if t.get("no_result") or len(model) < 2 or not pack or not model[1].startswith("refine") or \
+                model[1] == "refine3jobs" or not (rpa.joinpath(*pack) / "pack.json").exists():
+            continue
+        st = read_json(lr / model[1] / "state.json", {}) or {}
+        if tail(st.get("result")) == model:          # still that run (a later run in the folder has no result yet)
+            out.add(f"{KIT}/{RPA}/local_run/{model[1]}/")
     return out
 
 
@@ -621,7 +804,10 @@ def save(working=None, budget_gb=BUDGET_GB):
         os.replace(w, working / (WORK + ".old"))
         old = {}
     moved = {rel: v for rel, v in (old.get("files") or {}).items()
-             if not (working / rel).exists() and (w / "files" / v[2]).exists()}       # a stopped save's moves
+             if not (working / rel).exists() and stored_exists(w, v)}                # a stopped save's moves
+    for f in w.glob("*.tmp") if w.is_dir() else []:   # a part a stopped save did not finish (its files are still here)
+        f.unlink()
+    attempt = int(old.get("attempt") or 0) + 1
     now = scan(working)
     changed = {rel: v for rel, v in now.items() if rel not in kit_files or not same(v, kit_files[rel])}
     # the zips first (they are made from the folders before the files move)
@@ -639,23 +825,35 @@ def save(working=None, budget_gb=BUDGET_GB):
     kept, dropped = plan_save(changed, budget, drop_rules(working))
     for rel, why in dropped:
         log(f"  over the budget, not saved: {rel} ({why})")
+    parts = plan_parts(kept, attempt)
     files = dict(moved)
-    files.update({rel: [v[0], v[1], stored_name(rel)] for rel, v in kept.items()})
+    files.update({rel: [v[0], v[1], stored_name(rel), parts[rel]] for rel, v in kept.items()})
     deleted = sorted(rel for rel in kit_files if rel not in now and rel not in files)
     deleted += sorted(rel for rel, _w in dropped if rel in kit_files)
     rc = read_json(working / RUN_RC, {}) or {}
     restored = read_json(working / RESTORED, {}) or {}
     state = {"complete": False, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "session": restored.get("session", 1),
+             "attempt": attempt,
              "kit_id": (read_json(working / KIT_COPY, {}) or {}).get("kit_id"), "files": files, "deleted": deleted,
              "dropped": [r for r, _w in dropped], "rc": rc.get("rc"), "finished": finished,
              "stages": {s: ({"lever": v.get("lever"), "time": v.get("time")} if v else None)
                         for s, v in stages.items()},
              "installed_step": installed_step(rpa)}
+    log_f = working / RESULTS / RUN_LOG              # the end of the run log, readable in the Output as it is
+    if log_f.exists():
+        w.mkdir(parents=True, exist_ok=True)
+        lines = log_f.read_text(encoding="utf-8", errors="replace").splitlines()[-3000:]
+        (w / LOG_TAIL).write_text("\n".join(lines) + "\n", encoding="utf-8")
     write_json(w / WORK_STATE, state)                 # first: a stopped save knows what it moved
-    for rel in kept:
-        dst = w / "files" / stored_name(rel)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(working / rel), str(dst))
+    by_part = {}
+    for rel in sorted(kept):
+        by_part.setdefault(parts[rel], []).append((rel, stored_name(rel)))
+    for part, items in sorted(by_part.items()):
+        write_part(w, part, items, working)
+    used = {v[3] for v in files.values() if len(v) > 3}
+    for f in w.glob("part_*.r3tar"):                  # a stopped save's part whose files were saved again
+        if f.name not in used:
+            f.unlink()
     state["complete"] = True
     write_json(w / WORK_STATE, state)
     for r in ROOTS:
@@ -669,7 +867,9 @@ def save(working=None, budget_gb=BUDGET_GB):
             (working / f).unlink()
     shutil.rmtree(working / (WORK + ".old"), ignore_errors=True)
     size = sum(v[0] for v in files.values())
-    log(f"saved {len(files)} files ({gb(size)}) in {w}; {len(deleted)} kit file(s) listed as deleted"
+    n_out = len(list(w.iterdir()))
+    log(f"saved {len(files)} files ({gb(size)}) in {w} as {n_out} Output file(s); {len(deleted)} kit file(s) listed "
+        "as deleted"
         + (f"; zips {gb(zips)}" if zips else ""))
     return state
 
@@ -687,14 +887,16 @@ def verdict(state, rc=None):
     elif rc not in (0, 3, None):
         lines += [f"THE RUN STOPPED WITH AN ERROR (exit code {rc}); its progress is saved.",
                   "Read the lines above the error. Often running again continues (same steps as 'run again' below);",
-                  f"if it stops at the same place again, download {RESULTS_ZIP} if there is one (or the log "
-                  f"{RESULTS}/{RUN_LOG} inside {WORK}) and send it."]
+                  f"if it stops at the same place again, download {RESULTS_ZIP} if there is one (or {WORK}/{LOG_TAIL},"
+                  " the end of the run log) and send it."]
     if not state.get("finished"):
         lines += ["NOT FINISHED: RUN AGAIN (a new session continues where this one stopped).",
                   "  1. Wait until this version shows 'Successful' (the Output is kept only then).",
                   "  2. Open the notebook (Edit). Right panel: Add Input (+) > Your Work > Notebooks > this notebook >",
                   "     Add (or, when it is already an input, pick its newest version). Keep the kit dataset as input.",
-                  "  3. Save Version > Save & Run All (Commit). About 30 GPU hours a week are free."]
+                  "  3. Cell 1: set GPU_HOURS_LEFT to the GPU hours Kaggle shows as left this week (about 30 a week",
+                  "     are free; below about 1.5 h wait for the weekly reset).",
+                  "  4. Save Version > Save & Run All (Commit)."]
     lines.append("=" * 100)
     log("\n".join(lines))
 
@@ -721,16 +923,17 @@ def main(argv=None):
     ap.add_argument("--work", default="", help="unpack: a downloaded round3_work folder")
     ap.add_argument("--kit", default="", help="unpack: the PC's v7 folder (holds 'rpa model')")
     ap.add_argument("--hours", type=float, default=11)
+    ap.add_argument("--quota", type=float, default=None, help="GPU hours left this week (as Kaggle shows them)")
     ap.add_argument("--extra", default="")
     ap.add_argument("--budget-gb", type=float, default=BUDGET_GB)
     ap.add_argument("--no-gpu", action="store_true", help="check: do not stop without a GPU")
     a = ap.parse_args(argv)
     if a.step == "check":
-        cell_check(a.hours, need_gpu=not a.no_gpu)
+        cell_check(a.hours, need_gpu=not a.no_gpu, quota_hours=a.quota)
     elif a.step == "restore":
         cell_restore()
     elif a.step == "run":
-        rc = cell_run(a.hours, a.extra)
+        rc = cell_run(a.hours, a.extra, quota_hours=a.quota)
         return 0 if rc in (0, 3) else 1
     elif a.step == "save":
         return 0 if cell_save(a.budget_gb) is not None else 1

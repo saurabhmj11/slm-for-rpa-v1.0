@@ -25,20 +25,24 @@ The PC's round-3 kit (`RUN_ROUND3.ps1`) on a free Kaggle GPU: `round3_run.py` ru
 last Kaggle session) stopped.
 
 **Before you start** (details in `READ_ME_KAGGLE.txt`)
-1. Right panel: **Session options > Accelerator > GPU P100** (or GPU T4 x2).
+1. Right panel: **Session options > Accelerator > GPU T4 x2** (or GPU P100). GPUs need a phone-verified account.
 2. **Add Input**: the dataset you uploaded from the PC (`PACK_FOR_KAGGLE.ps1` made it).
 3. Not the first session? **Add Input > Your Work**: this notebook (its newest version), so the saved state comes in.
-4. **Save Version > Save & Run All (Commit)**. Only a committed run keeps its Output.
+4. In cell 1 set **GPU_HOURS_LEFT** to the GPU hours Kaggle shows as left this week (every session).
+5. **Save Version > Save & Run All (Commit)**. Only a committed run keeps its Output.
 
-Each session runs up to about 11 hours and then saves. The last cell says **FINISHED** (download `round3_results.zip`
-from the Output tab and send it back) or **RUN AGAIN** (what to click). P100 / T4 have no bfloat16 and v7 overflows in
-float16, so everything runs in float32 here: slower than the PC's RTX 4060.
+Each session runs up to about 11 hours (less when the week's GPU hours run out first) and then saves. The last cell
+says **FINISHED** (download `round3_results.zip` from the Output tab and send it back) or **RUN AGAIN** (what to
+click). T4 / P100 have no bfloat16 and v7 overflows in float16, so everything runs in float32 here: slower than the
+PC's RTX 4060. The whole round takes several sessions over 2-4 weeks of the free GPU hours.
 """
 
 CELL1 = '''
 # 1. Find the kit and an earlier session's saved state; check the GPU and the disk
 import importlib, json, os, sys, zipfile
 HOURS = 11      # the run stops itself after this long (a Kaggle session ends at 12 h; the save needs a few minutes)
+GPU_HOURS_LEFT = None   # SET THIS every session: the GPU hours Kaggle shows as left this week, e.g. 18.5
+                        # (Kaggle stops a session when they run out, before the save cell; None: 12 h assumed)
 EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 3b")
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
@@ -82,7 +86,7 @@ if _d not in sys.path:
     sys.path.insert(0, _d)
 import kaggle_round3 as K
 K = importlib.reload(K)
-INFO = K.cell_check(HOURS)
+INFO = K.cell_check(HOURS, quota_hours=GPU_HOURS_LEFT)
 '''
 
 CELL2 = '''
@@ -91,8 +95,9 @@ K.cell_restore()
 '''
 
 CELL3 = '''
-# 3. Run round 3 (round3_run.py --root /kaggle/working/v7 --hours ... --dtype float32): it stops by itself in time
-RC = K.cell_run(HOURS, EXTRA)
+# 3. Run round 3 (round3_run.py --root /kaggle/working/v7 --hours ... --dtype float32): it stops by itself in time,
+#    and is stopped at the end of its hours if a step overruns, so cell 4 always gets to save
+RC = K.cell_run(HOURS, EXTRA, quota_hours=GPU_HOURS_LEFT)
 '''
 
 CELL4 = '''
@@ -107,7 +112,7 @@ def notebook():
     return {"cells": CELLS, "nbformat": 4, "nbformat_minor": 4,
             "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
                          "language_info": {"name": "python"},
-                         "kaggle": {"accelerator": "nvidiaTeslaP100", "isGpuEnabled": True,
+                         "kaggle": {"accelerator": "nvidiaTeslaT4", "isGpuEnabled": True,
                                     "isInternetEnabled": False, "language": "python", "sourceType": "notebook"}}}
 
 

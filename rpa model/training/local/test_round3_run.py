@@ -93,7 +93,7 @@ class Fake:
     the clock moved. levers: gate stage -> lever (or dict). real: round3_gate before / stage start and round3_suite
     pack / numbers run for real (in-process, pure Python)."""
 
-    def __init__(self, clock=None, levers=None, real=False, suite_need=None):
+    def __init__(self, clock=None, levers=None, real=False, suite_need=None, score_need=None):
         self.clock = clock or Clock()
         self.calls = []
         self.levers = {"start": "2e2", "probe": "go", "3b": "go", "step": "keep", "3c": {"lever": "keep",
@@ -101,6 +101,7 @@ class Fake:
         self.levers.update(levers or {})
         self.real = real
         self.suite_need = suite_need       # minutes a suite set needs (a lower --minutes leaves it unfinished)
+        self.score_need = score_need       # eval_pc / score_split: a lower --minutes answers part (and exits 0)
         self.n = 0
         self.envs = []
 
@@ -120,6 +121,20 @@ class Fake:
     def opt(argv, flag, n=1):
         i = argv.index(flag)
         return argv[i + 1] if n == 1 else argv[i + 1:i + 1 + n]
+
+    def scored(self, a, d, names):
+        """eval_pc's <name>.rows.json + <name>.json: every request answered, or (--minutes below score_need) one
+        of three, as the real tools leave it when their time limit ends them (exit 0)."""
+        d.mkdir(parents=True, exist_ok=True)
+        cut = self.score_need and float(self.opt(a, "--minutes")) < self.score_need
+        for n in names:
+            (d / f"{n}.rows.json").write_text(json.dumps([[0, "s", {}], [1, "s", {}], [2, "s", {}]]),
+                                              encoding="utf-8")
+            got = json.loads((d / f"{n}.json").read_text(encoding="utf-8")) if (d / f"{n}.json").exists() else {}
+            for i in ([0] if cut else [0, 1, 2]):
+                got[str(i)] = {"right": True}
+            (d / f"{n}.json").write_text(json.dumps(got), encoding="utf-8")
+        return cut
 
     def tool(self, a, rpa, watch):
         script = Path(a[0]).name
@@ -144,7 +159,8 @@ class Fake:
             st_f = rpa / self.opt(a, "--run-state")
             st = json.loads(st_f.read_text(encoding="utf-8"))
             st.update(finished="20261212_215426", installed=False)
-            if "--install" in a:                      # as eval_pc: the new model installed, the old one kept
+            ev = rpa / "local_run" / "eval"
+            if not self.scored(a, ev, ("new_model", "installed_model")) and "--install" in a:                      # as eval_pc: the new model installed, the old one kept
                 d8 = rpa / "nanochat_base" / "chatsft_checkpoints" / "d8"
                 old = R.installed_step(d8)
                 shutil.move(str(d8), str(rpa / "nanochat_base" / "old_model_20261212_215426"))
@@ -152,15 +168,13 @@ class Fake:
                 st["installed"] = str(d8 / f"model_{st['install_step']:06d}.pt")
                 assert old == st["start_step"]
             st_f.write_text(json.dumps(st), encoding="utf-8")
-            (rpa / "local_run" / "eval").mkdir(parents=True, exist_ok=True)
-            for f in ("new_model.json", "installed_model.json"):
-                (rpa / "local_run" / "eval" / f).write_text("{}", encoding="utf-8")
             return 0
         if script == "score_split.py":
             self.clock.add(MIN[script])
             out = rpa / self.opt(a, "--out")
             out.mkdir(parents=True, exist_ok=True)
             step = R.installed_step(rpa / "nanochat_base" / "chatsft_checkpoints" / "d8")
+            self.scored(a, out, ("split", "oracle") if "--oracle" in a else ("whole", "split"))
             (out / "summary.json").write_text(json.dumps({"step": step, "requests": 150}), encoding="utf-8")
             return 0
         if script == "reward_audit.py":
@@ -660,6 +674,187 @@ def test_budget_3c_sampling_is_split_over_sessions():
         rft = [c for c in fake2.calls if c[1:2] == ["run"]]
         assert rft[0][rft[0].index("--minutes") + 1] == "130"     # the rest of --rft-minutes 180
         assert stamps(root)["3c"]["lever"] == "keep"
+
+
+def test_budget_a_cut_oracle_diagnostic_is_not_taken_as_done():
+    """score_split exits 0 when its --minutes run out: a capped run that left requests unanswered is no result (its
+    summary would decide on part of the requests); the stage stops for the budget and the next session goes on."""
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _real_pc(t)
+        fake = Fake(real=True, levers={"start": None}, score_need=100)
+        rc, out = run(root, kit, fake, "--until", "3a", "--hours", "1.17")
+        sp = [c for c in fake.calls if c[0].endswith("score_split.py")]
+        assert len(sp) == 1 and "--oracle" in sp[0] and int(sp[0][sp[0].index("--minutes") + 1]) < 100
+        assert rc == 3 and "3a/oracle diagnostic" in out, out[-1500:]
+        assert not stamps(root)["3a"]
+        d = root / "rpa model" / "local_run" / "eval_split_oracle"
+        assert not (d / "summary.json").exists() and not (Path(t) / "round3_results/oracle_split/summary.json").exists()
+        assert R.scoring_left(d) == 4
+        fake2 = Fake(real=True, levers={"start": None}, score_need=100)
+        rc, out = run(root, kit, fake2, "--until", "3a")                   # no budget: the full 120 minutes
+        assert rc == 0 and stamps(root)["3a"]["earlier_kit"] is True, out[-1500:]
+        assert R.scoring_left(d) == 0 and (d / "summary.json").exists()
+
+
+def test_budget_a_cut_split_test_and_3a_scoring_never_install_or_stamp():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake(score_need=10000)
+        rc, out = run(root, kit, fake, "--until", "3a", "--hours", "5")
+        ev = [c for c in fake.calls if c[0].endswith("eval_pc.py")]
+        assert rc == 3 and "3a/scoring" in out, out[-1500:]
+        assert ev and all("--install" not in c for c in ev)                  # capped: never decides on a part
+        assert not (Path(t) / "round3_results/eval_round3/done.txt").exists() and not stamps(root)["3a"]
+        assert R.installed_step(root / "rpa model/nanochat_base/chatsft_checkpoints/d8") == 18000
+        fake2 = Fake(score_need=500)                       # the answers so far are kept (cache); 600 min are enough
+        rc, out = run(root, kit, fake2, "--until", "3a", "--hours", "100")
+        ev = [c for c in fake2.calls if c[0].endswith("eval_pc.py")]
+        assert [("--install" in c, c[c.index("--minutes") + 1]) for c in ev] == [(True, "600")], ev   # not capped
+        assert R.installed_step(root / "rpa model/nanochat_base/chatsft_checkpoints/d8") == 20000, out[-1500:]
+        assert (Path(t) / "round3_results/eval_round3/done.txt").exists()
+
+
+def test_budget_a_capped_3a_scoring_that_answered_everything_decides_on_all_of_it():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake(score_need=1)
+        rc, out = run(root, kit, fake, "--until", "3a", "--hours", "8")
+        ev = [c for c in fake.calls if c[0].endswith("eval_pc.py")]
+        assert rc == 0, out[-1500:]
+        assert [("--install" in c, int(c[c.index("--minutes") + 1]) < 600) for c in ev] == [(False, True),
+                                                                                            (True, False)], ev
+        assert R.installed_step(root / "rpa model/nanochat_base/chatsft_checkpoints/d8") == 20000
+        assert stamps(root)["3a"]
+
+
+def test_a_run_moved_between_the_pc_and_a_notebook_keeps_its_start_requests_and_dpo_resume():
+    """train_pc continues a run from state["start"], dpo_pc resumes on its model_sig, make_rft_data keeps its
+    requests on requests_meta.json: each holds paths of the machine that wrote it, so each is read here as the
+    same place in this machine's "rpa model"."""
+    import train_pc as TP
+    import eval_pc as EP
+    import make_rft_data as MR
+    import dpo_pc as DP
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t) / "v7" / "rpa model"
+        start = rpa / "local_run" / "round3" / "probe" / "pack_before" / "nanochat_base"
+        d8 = _model(start / "chatsft_checkpoints" / "d8", 18000, {"arch": "v7"})
+        for other in (r"C:\Users\owner\Documents\v7_kit\v7_laptop_kit\rpa model\local_run\round3\probe"
+                      r"\pack_before\nanochat_base",
+                      "/kaggle/working/v7/rpa model/local_run/round3/probe/pack_before/nanochat_base"):
+            assert TP.here_path(rpa, other) == start and EP.here_path(rpa, other) == start
+        assert TP.here_path(rpa, "/elsewhere/nanochat_base") == Path("/elsewhere/nanochat_base")
+        src = (HERE / "train_pc.py").read_text(encoding="utf-8")
+        assert 'src_root, src_step = here_path(rpa, state["start"]), state["start_step"]' in src
+        assert 'Path(state["start"])' not in src and 'Path(best["dir"])' not in src
+        rel = ["train_data/round3/4jobs/records/wired_jobs_records.jsonl"]
+        pc = [r"C:\Users\owner\Documents\v7\rpa model\train_data\round3\4jobs\records\wired_jobs_records.jsonl"]
+        meta = lambda recs, n=6000: json.dumps({"n": n, "seed": 1, "records": recs, "prompts": True})
+        assert MR.same_meta(meta(pc), meta(rel), rpa) and MR.same_meta(meta(rel), meta([str(rpa / rel[0])]), rpa)
+        assert not MR.same_meta(meta(pc), meta(rel, 100), rpa) and not MR.same_meta(meta(pc), meta(["x.jsonl"]), rpa)
+        sig = DP.model_sig(d8, 18000, rpa)
+        moved = Path(t) / "elsewhere" / "rpa model"
+        shutil.copytree(rpa, moved)
+        for f in (moved / d8.relative_to(rpa)).iterdir():                   # the restore keeps the file times
+            os.utime(f, ns=((d8 / f.name).stat().st_atime_ns, (d8 / f.name).stat().st_mtime_ns))
+        assert DP.model_sig(moved / d8.relative_to(rpa), 18000, moved) == sig
+
+
+def test_scoring_left_counts_unanswered_requests():
+    with tempfile.TemporaryDirectory() as t:
+        d = Path(t)
+        assert R.scoring_left(d) is None and R.scoring_left(d / "none") is None
+        (d / "whole.rows.json").write_text(json.dumps([[0, "a", {}], [5, "b", {}]]), encoding="utf-8")
+        assert R.scoring_left(d) == 2
+        (d / "whole.json").write_text(json.dumps({"5": {}}), encoding="utf-8")
+        assert R.scoring_left(d) == 1
+        (d / "whole.json").write_text(json.dumps({"0": {}, "5": {}}), encoding="utf-8")
+        assert R.scoring_left(d) == 0
+
+
+def test_p100_trains_without_torch_compile_and_t4_with_it():
+    assert R.needs_no_compile(True, (6, 0)) and not R.needs_no_compile(True, (7, 5))
+    assert not R.needs_no_compile(False, None) and not R.needs_no_compile(True, None)
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake()
+        assert run(root, kit, fake, "--until", "probe", gpu=GPU)[0] == 0
+        tr = [c for c in fake.calls if c[0].endswith("train_pc.py")]
+        assert tr and all("--no-compile" in c for c in tr)
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake()
+        assert run(root, kit, fake, "--until", "probe", gpu=(True, "Tesla T4", (7, 5)))[0] == 0
+        assert not any("--no-compile" in c for c in fake.calls)
+    assert "--no-compile" in (HERE / "train_pc.py").read_text(encoding="utf-8")
+
+
+def test_redo_3a_runs_the_split_test_again_even_with_its_copy_in_the_results():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _real_pc(t)
+        assert run(root, kit, Fake(real=True, levers={"start": None}), "--until", "3a")[0] == 0
+        assert (Path(t) / "round3_results/split_test/summary.json").exists()
+        fake = Fake(real=True, levers={"start": None})
+        rc, out = run(root, kit, fake, "--until", "3a", "--redo", "3a")
+        assert rc == 0, out[-1500:]
+        sp = [c for c in fake.calls if c[0].endswith("score_split.py")]
+        assert len(sp) == 2 and sum("--oracle" in c for c in sp) == 1, sp
+    ps1 = TK.PS1
+    i = ps1.index("if ($Redo -eq \"3a\")")
+    assert '"split_test\\summary.json", "oracle_split\\summary.json"' in ps1[i:i + 1500]
+
+
+def test_3c_minutes_spent_count_only_for_answers_still_there():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        assert run(root, kit, Fake(), "--until", "3b")[0] == 0
+        rft = root / "rpa model" / "train_data" / "rft"
+        rft.mkdir(parents=True, exist_ok=True)
+        (rft / "samples_stamp.json").write_text('["model a"]', encoding="utf-8")
+        rc, out = run(root, kit, Fake(), "--hours", "2")
+        assert rc == 3
+        prog_f = root / "rpa model" / "local_run" / "round3" / "3c" / "rft_progress.json"
+        assert R.read_json(prog_f)["spent"] == 50 and R.read_json(prog_f)["stamp"] == '["model a"]'
+        (rft / "samples_stamp.json").write_text('["model b"]', encoding="utf-8")    # started over elsewhere
+        fake = Fake()
+        assert run(root, kit, fake)[0] == 0
+        rft_calls = [c for c in fake.calls if c[1:2] == ["run"]]
+        assert rft_calls[0][rft_calls[0].index("--minutes") + 1] == "180"
+
+
+def test_a_sigterm_ends_the_running_step_and_stops_as_for_the_budget():
+    """The notebook's hard time limit sends SIGTERM to the runner: the step it runs (in its own process group, so it
+    would outlive the runner) is ended too, and the runner stops with exit code 3."""
+    if os.name != "posix":
+        return
+    import signal
+    import subprocess
+    import time
+    with tempfile.TemporaryDirectory() as t:
+        pid_f = Path(t) / "child.pid"
+        code = ("import sys, signal\nsys.path.insert(0, sys.argv[1])\nimport round3_run as R\n"
+                "signal.signal(signal.SIGTERM, R.on_sigterm)\n"
+                "child = 'import os, sys, time; open(sys.argv[1], \"w\").write(str(os.getpid())); time.sleep(120)'\n"
+                "try:\n    R.real_exec([sys.executable, '-c', child, sys.argv[2]], None, '.', None, None)\n"
+                "except R.BudgetStop as e:\n    print('STOPPED', e, flush=True)\n    sys.exit(e.code)\n")
+        pr = subprocess.Popen([sys.executable, "-c", code, str(HERE), str(pid_f)], cwd=t, stdout=subprocess.PIPE,
+                              text=True)
+        for _ in range(200):
+            if pid_f.exists() and pid_f.read_text():
+                break
+            time.sleep(0.05)
+        child = int(pid_f.read_text())
+        pr.send_signal(signal.SIGTERM)
+        out, _ = pr.communicate(timeout=90)
+        assert pr.returncode == 3 and "STOPPED stopped for the time budget at the hard time limit" in out, out
+        time.sleep(0.2)
+        try:
+            os.kill(child, 0)
+            alive = Path(f"/proc/{child}/status").exists() and \
+                "zombie" not in Path(f"/proc/{child}/status").read_text()
+        except OSError:
+            alive = False
+        assert not alive
 
 
 def test_real_exec_stops_a_child_only_at_its_safe_point():

@@ -13,13 +13,16 @@ Time budget (--hours H, for a 12 h notebook session): before every step the runn
 (per-step estimates, refined by the times it measured, local_run/round3/timings.json). When it does not, it stops
 cleanly with exit code 3: "stopped for the time budget at <stage/step>; run again to continue". Steps that can
 continue later get a cap instead: training stops between two saved chunks (never inside one), DPO right after a
-resume checkpoint, the eval suite / split test / 3a scoring get --minutes caps (their answers are kept), and the 3c
+resume checkpoint, the eval suite / split test / 3a scoring get --minutes caps (their answers are kept; eval_pc and
+score_split exit 0 at their limit, so a capped run counts only when every request was answered, and a capped 3a
+scoring never installs: the decision runs on all answers once they are in), and the 3c
 sampling (make_rft_data --minutes) is split over sessions (the minutes already spent are counted in
 local_run/round3/3c/rft_progress.json). Exit codes: 0 done (or stopped by --until), 1 stopped (see the message),
 3 the time budget.
 
 Precision: a GPU without bfloat16 (P100, T4) gets OOA_DTYPE / NANOCHAT_DTYPE = float32 (v7 overflows in float16);
---dtype sets it by hand. Without a GPU the run stops unless --allow-cpu (the PC kit's -CpuOnly).
+--dtype sets it by hand. A GPU below capability 7.5 (P100) trains with train_pc --no-compile. A SIGTERM (the
+notebook's hard time limit) ends the running step too and stops with exit code 3. Without a GPU the run stops unless --allow-cpu (the PC kit's -CpuOnly).
 Nothing here imports torch at module level, and no model, dataset or package is downloaded: the code comes from the
 kit (the folder that holds this file's "rpa model", copied into ROOT first as the PC kit does) and missing Python
 modules stop the run with a clear message (--wheels DIR installs them from wheel files without internet)."""

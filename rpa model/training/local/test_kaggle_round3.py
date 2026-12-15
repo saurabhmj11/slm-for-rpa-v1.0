@@ -324,29 +324,74 @@ def test_a_stopped_save_carries_on():
         K.restore(K.find_kit(), None, work)
         rpa = work / "v7" / "rpa model"
         for i in range(5):
-            _w(rpa / f"local_run/round3/probe/f{i}.json", f"{i}", time.time())
+            _w(rpa / f"local_run/round3/probe/f{i}.json", f"{i}" * 40, time.time())
         end = _times(work)
-        real, calls = shutil.move, []
+        real, calls = K.write_part, []
 
-        def broken(a, b):
-            calls.append(a)
+        def broken(w, part, items, working):
+            calls.append(part)
             if len(calls) > 2:
                 raise OSError("session ended")
-            return real(a, b)
-        K.shutil.move = broken
+            return real(w, part, items, working)
+        K.write_part, K.PART_BYTES = broken, 100
         try:
             K.save(work)
         except OSError:
             pass
         finally:
-            K.shutil.move = real
-        assert not K.read_json(work / K.WORK / K.WORK_STATE)["complete"]
+            K.write_part, K.PART_BYTES = real, 2 * 10 ** 9
+        st0 = K.read_json(work / K.WORK / K.WORK_STATE)
+        assert not st0["complete"] and len(calls) == 3
         st = K.save(work)
         assert st["complete"] and len([r for r in st["files"] if "/probe/f" in r]) == 5
+        assert st["attempt"] == 2 and {v[3][:7] for v in st["files"].values()} == {"part_01", "part_02"}
+        assert not list((work / K.WORK).glob("*.tmp"))
         work2 = Path(t) / "w2"
         os.environ["KAGGLE_WORKING_DIR"] = str(work2)
         K.restore(K.find_kit(), work / K.WORK, work2)
         assert _times(work2) == end
+
+
+def test_the_saved_state_is_a_few_tar_files_not_thousands():
+    """Kaggle keeps a limited number of Output files: the state goes into tar parts (plus work_state.json and the
+    end of the run log), whatever the number of files the run made."""
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "kit")
+        K.restore(K.find_kit(), None, work)
+        rpa = work / "v7" / "rpa model"
+        for i in range(1200):
+            _w(rpa / f"train_data/round3/4jobs/render/s{i % 7}/in_{i}.jsonl", "r" * (i % 50), time.time())
+        _w(work / "round3_results" / K.RUN_LOG, "\n".join(f"line {i}" for i in range(5000)), time.time())
+        end = _times(work)
+        st = K.save(work)
+        names = sorted(p.name for p in (work / K.WORK).iterdir())
+        assert len(names) <= 4 and K.WORK_STATE in names and K.LOG_TAIL in names, names
+        assert not (work / K.WORK / "files").exists()
+        assert (work / K.WORK / K.LOG_TAIL).read_text().splitlines()[-1] == "line 4999"
+        assert len(st["files"]) >= 1201
+        work2 = Path(t) / "w2"
+        os.environ["KAGGLE_WORKING_DIR"] = str(work2)
+        K.restore(K.find_kit(), work / K.WORK, work2)
+        assert _times(work2) == end
+        assert K.plan_parts({"a": [60, 0], "b": [60, 0], "c": [10, 0]}, 3, 100) == \
+            {"a": "part_03_000.r3tar", "b": "part_03_001.r3tar", "c": "part_03_001.r3tar"}
+
+
+def test_an_older_save_with_a_files_folder_is_still_restored():
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "kit")
+        K.restore(K.find_kit(), None, work)
+        old = Path(t) / "old_work"
+        rel = f"{R}/local_run/round3/3a/stage_done.json"
+        _w(old / "files" / K.stored_name(rel), '{"id": "x"}', OLD_TIME)
+        K.write_json(old / K.WORK_STATE, {"complete": True, "files": {rel: [11, int(OLD_TIME * 1e9),
+                                                                            K.stored_name(rel)]}, "deleted": []})
+        n, size, gone = K.apply_work(old, {r: work / r for r in K.ROOTS})
+        assert n == 1 and (work / rel).read_text() == '{"id": "x"}'
 
 
 def test_kit_as_one_zip_and_the_same_session_restoring_its_own_save():
@@ -394,6 +439,78 @@ def test_save_budget_drops_caches_first_and_kit_files_become_deleted():
         st = K.save(work, budget_gb=5000 / 1e9)
         assert f"{R}/local_run/refine4jobs/chunks/chunk_000/model.pt" in st["dropped"]
         assert f"{R}/local_run/round3/3b/stage_done.json" in st["files"]
+
+
+def test_finished_runs_are_those_whose_result_became_a_pack():
+    with tempfile.TemporaryDirectory() as t:
+        w = Path(t)
+        rpa = w / "v7" / "rpa model"
+        lr = rpa / "local_run"
+        K.write_json(lr / "refine4jobs/state.json", {"done": 4, "result": "C:\\Users\\owner\\v7\\rpa model\\"
+                     "local_run\\refine4jobs\\chunks\\chunk_003"})
+        K.write_json(lr / "round3/3b/train/trained.json", {"no_result": False, "pack": "local_run/round3/3b/train/pack",
+                     "model": "C:\\Users\\owner\\v7\\rpa model\\local_run\\refine4jobs\\chunks\\chunk_003"})
+        assert K.finished_runs(w) == set()                                     # no pack yet: the chunk is the model
+        K.write_json(lr / "round3/3b/train/pack/pack.json", {"model_id": "m"})
+        assert K.finished_runs(w) == {f"{R}/local_run/refine4jobs/"}
+        # probe: plain made its pack, lite trains now in the same run folder (a new run, no result yet)
+        K.write_json(lr / "refine4jobsprobe/state.json", {"done": 1})
+        K.write_json(lr / "round3/probe/plain/trained.json",
+                     {"no_result": False, "pack": "local_run/round3/probe/plain/pack",
+                      "model": "/kaggle/working/v7/rpa model/local_run/refine4jobsprobe/chunks/chunk_003"})
+        K.write_json(lr / "round3/probe/plain/pack/pack.json", {})
+        assert f"{R}/local_run/refine4jobsprobe/" not in K.finished_runs(w)
+        K.write_json(lr / "refine3jobs/state.json", {"result": "local_run/refine3jobs/chunks/chunk_003"})
+        K.write_json(lr / "round3/3a/x/trained.json", {"pack": "local_run/round3/3b/train/pack",
+                                                       "model": "local_run/refine3jobs/chunks/chunk_003"})
+        assert f"{R}/local_run/refine3jobs/" not in K.finished_runs(w)        # 3a's run is never dropped
+
+
+def test_run_cell_stops_the_run_at_its_hard_deadline_and_the_save_still_runs():
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "kit")
+        K.cell_check(need_gpu=False)
+        K.restore(K.find_kit(), None, work)
+        rpa = work / "v7/rpa model"
+        script = rpa / "training/local/round3_run.py"
+        # a run that overruns its own estimates, with a step in its own process group (as round3_run starts them)
+        script.write_text("import subprocess, sys, time\n"
+                          "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
+                          "start_new_session=True)\nprint('step started', flush=True)\ntime.sleep(120)\n")
+        old = (K.MIN_START_HOURS, K.WATCH_EVERY)
+        K.MIN_START_HOURS, K.WATCH_EVERY = 0, 0.2
+        t0 = time.time()
+        try:
+            rc = K.cell_run(3 / 3600)                                          # three seconds
+        finally:
+            K.MIN_START_HOURS, K.WATCH_EVERY = old
+        assert rc == 3 and time.time() - t0 < 60
+        r = K.read_json(work / K.RUN_RC)
+        assert r["killed"] is True and r["rc"] == 3
+        assert K.stray_processes(rpa) == []
+        assert "step started" in (work / "round3_results" / K.RUN_LOG).read_text()
+        assert K.save(work)["complete"]
+
+
+def test_the_weekly_quota_left_shortens_the_session():
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "kit")
+        K.cell_check(need_gpu=False)
+        assert 11.4 < K.session_hours_left(work) <= 11.5
+        K.cell_check(need_gpu=False, quota_hours=7.5)
+        assert 6.7 < K.session_hours_left(work) <= 6.75                          # 7.5 - 0.25 margin - 0.5 save
+        K.restore(K.find_kit(), None, work)
+        (work / "v7/rpa model/training/local/round3_run.py").write_text(
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\nsys.exit(3)\n")
+        assert K.cell_run(11, quota_hours=7.5) == 3
+        logged = (work / "round3_results" / K.RUN_LOG).read_text()
+        args = json.loads([ln for ln in logged.splitlines() if ln.startswith("[")][-1])
+        assert 6.7 < float(args[args.index("--hours") + 1]) <= 6.75
+        assert K.cell_run(11, quota_hours=1.0) is None                         # too little left: not started
 
 
 def test_run_cell_calls_round3_run_with_root_hours_dtype_and_never_raises():

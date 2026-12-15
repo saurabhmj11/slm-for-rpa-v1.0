@@ -6,18 +6,19 @@ stopped (stage 3a is done on the PC; Kaggle carries on from it). It is the same 
 stamps and folders, so it can also come back to the PC later. Nothing is downloaded on Kaggle: the code, the models,
 the data and the Python wheels all come from what you upload.
 
-Speed: Kaggle's P100 / T4 GPUs have no bfloat16 and the v7 model overflows in float16, so everything runs in float32
-there. That is slower than the PC's RTX 4060 (roughly 2-3 times for training). Expect about 2-4 sessions of up to
-12 hours each. Kaggle gives about 30 GPU hours a week; if the run needs more, it waits for next week's hours and
-continues where it stopped.
+Speed and how long it takes: Kaggle's T4 / P100 GPUs have no bfloat16 and the v7 model overflows in float16, so
+everything runs in float32 there: roughly 2-3 times slower than the PC's RTX 4060 for training, and the scoring has
+only 4 CPU cores. On the PC the stages after 3a take about 25-45 hours; on Kaggle plan for about 6-12 sessions of up
+to 12 hours. Kaggle gives about 30 GPU hours a WEEK, so that is about 2-4 weeks: run 2-3 sessions a week, then wait
+for the weekly reset; the run always continues where it stopped.
 
 You need: this kit folder (unzipped round3_kit.zip), the v7 folder on the PC, about 10 GB free disk beside it, and
 internet on the PC for the upload.
 
 1. Kaggle account
-   Go to kaggle.com and sign up (free). Phone verification is NOT needed for this notebook (it uses no internet).
-   Kaggle asks for it only if you want a GPU and it says your account needs it: then do it once
-   (Settings > Phone verification).
+   Go to kaggle.com and sign up (free). Then verify your phone number once (your profile > Settings > Phone
+   verification): Kaggle offers GPUs only to phone-verified accounts, and without a GPU the notebook stops at
+   cell 1 ("NO GPU"). The notebook itself needs no internet (it may stay off).
 
 2. Pack the files on the PC
    Stop RUN_ROUND3 first if it is running. Open PowerShell in this kit folder and run:
@@ -38,11 +39,17 @@ internet on the PC for the upload.
    kaggle.com > Create (+) > New Notebook. Then File > Import Notebook > choose round3_kaggle.ipynb from this kit
    folder > Import.
    Right panel (Session options):
-     - Accelerator: GPU P100 (or GPU T4 x2 if P100 is not offered)
+     - Accelerator: GPU T4 x2 (or GPU P100; if cell 1 says the P100 "DOES NOT RUN" with Kaggle's PyTorch,
+       take GPU T4 x2). The run uses one GPU.
      - Internet: may stay off
    Right panel > Add Input (+) > Your Datasets > round3-kit > Add.
 
 5. Run it as a committed version (only then the results are kept)
+   First, every session: look how many GPU hours you have left this week (Kaggle shows "GPU ... hours" used of
+   about 30 next to the Accelerator setting, or under your profile > Settings). In cell 1 set
+   GPU_HOURS_LEFT = <hours left>   for example GPU_HOURS_LEFT = 18.5
+   The run then stops and saves before those hours run out. (If they run out first, Kaggle stops the session
+   before it saves, and that session's work is lost.) Below about 1.5 hours left: wait for the weekly reset.
    Top right: Save Version > "Save & Run All (Commit)" > Save.
    You can close the browser; it runs on Kaggle. Open the notebook's page later and look at the version: it runs up
    to about 11.5 hours, then saves itself.
@@ -55,10 +62,11 @@ internet on the PC for the upload.
           the notebook is already an input; make sure it points to its NEWEST version - Kaggle shows a
           "new version available" button next to it; click it.)
           Keep the round3-kit dataset as an input too.
-       c. Save Version > Save & Run All (Commit) again.
+       c. Set GPU_HOURS_LEFT in cell 1 to the hours now left this week (see step 5).
+       d. Save Version > Save & Run All (Commit) again.
      Each session continues where the last one stopped (finished stages are never redone).
    - "THE RUN STOPPED WITH AN ERROR": its progress is saved. Run again once as above; if it stops at the same place,
-     download round3_results.zip from the Output tab (if there) and send it.
+     download round3_results.zip from the Output tab (if there) or round3_work/kaggle_run_log_tail.txt and send it.
 
 7. Results
    On the finished version: Output tab > download round3_results.zip and send it back (it holds the scores, gates and
@@ -79,8 +87,13 @@ If the notebook says a module is missing (the PC could not download the wheels)
 
 Good to know
    - Every cell can be run again; a session that already restored keeps its progress.
-   - The Output of each version holds only round3_work (the state for the next session; a few GB) and the zips.
+   - The Output of each version holds only round3_work (the state for the next session: work_state.json, a few
+     part_*.r3tar files (tar archives of about 2 GB), and kaggle_run_log_tail.txt, the end of the run log) and the zips.
+   - If a step runs longer than its estimate, the run is stopped at the end of the session's hours (HARD TIME
+     LIMIT in the log) so the save cell still runs; that step continues in the next session.
    - Kaggle's limits: a session stops after 12 hours; about 30 GPU hours a week; the Output must stay under about
      20 GB (the notebook keeps it under 18.5 GB).
-   - To move the run back to the PC: download round3_work from the newest version's Output and ask for the
-     PC steps (the folders and stamps are the same as on the PC).
+   - To move the run back to the PC: download round3_work from the newest version's Output, then on the PC (in the
+     kit folder):  python "rpa model\training\local\kaggle_round3.py" unpack --work <the round3_work folder>
+     --kit <the folder that holds rpa model>   and run RUN_ROUND3.ps1 (the folders and stamps are the same as on
+     the PC; a training run, the 3c sampling and DPO continue where Kaggle stopped).
