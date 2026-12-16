@@ -20,7 +20,8 @@ locally (test_sft_setup.py) and copied into the notebook like the other training
    scale is floored at SCALE_FLOOR (a collapsed scale made the unscale write nan into every weight unnoticed), (f) a
    NaN guard: the run stops (exit code NAN_EXIT, before anything is saved) after NAN_STEPS such steps in a row,
    SKIP_STOP skipped steps in a row, or a validation bpb that is not a number, saying whether the weights themselves
-   are finite, so a run that went unstable never saves a broken model over a good one.
+   are finite, so a run that went unstable never saves a broken model over a good one. (g) ddp_patch, only for a
+   script that runs on several GPUs: the patches above made rank-safe (see DDP_TIMEOUT below).
 3. nonfinite_tensors / check_model_dir: which tensors of a saved model or optimizer state hold nan / inf (torch is
    imported only there: Colab cells 7-8 and the PC scripts check a model before they train, test or install it).
 """

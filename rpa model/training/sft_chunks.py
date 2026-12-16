@@ -15,6 +15,11 @@ Shared by the PC (training/local/train_pc.py) and Colab cell 7 (colab_sft below)
     started before this kept seed + k per chunk with each chunk reading from the start: continued that way.)
   - a chunk whose loss / validation goes nan is never saved (chat_sft's guard, sft_setup; the watchdog in follow);
     the next try starts with a fresh optimizer state when the loaded one may be the cause (optimizer_choice).
+  - several GPUs (train_pc --gpus): chunk_command(world=N) launches torch.distributed.run with the same tokens per
+    step, write_script(world=N) adds sft_setup.ddp_patch, ddp_env the NCCL settings; the optimizer state (split per
+    GPU by nanochat) is loaded only on the number of GPUs it was saved on (saved_world, optimizer_choice); a chunk is
+    stopped with every process it started (stop_process), and one that ends before its first step names a
+    multi-GPU cause when its output has one (ddp_failure). world 1 is exactly the one-GPU command and script.
 
 Colab (colab_sft): the chunks and state.json live on Drive (NANOCHAT_BASE_DIR/sft_run), the training itself on the
 machine's disk. A new session runs cells 1 -> 2 -> 6 -> 6d -> 7 and cell 7 continues at the next chunk with the

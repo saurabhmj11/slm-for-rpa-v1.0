@@ -42,6 +42,17 @@ chunk trains, a step whose loss or gradients are not finite is skipped (sft_setu
 GradScaler scale at 1 or above) and its output is watched (follow): such steps for NAN_STEPS steps in a row
 (chat_sft's guard, sft_setup) or a validation bpb that is not a number stops the chunk; nothing of it is saved, the state notes it, and the
 next try of that chunk starts with a fresh optimizer state when the loaded one may be the cause.
+
+Several GPUs (--gpus N, or OOA_GPUS=N with the default --gpus auto; Kaggle's two T4s): each chunk runs as
+"python -m torch.distributed.run --standalone --nproc_per_node=N -m scripts.chat_sft_ooa ..." with the same tokens per
+step (device batch per GPU, micro-batches per GPU = tokens per step / (window x device batch x N)); the script gets
+sft_setup.ddp_patch (gradients averaged before the step guard, losses / views / data cursor over every rank, meta
+"ooa_world", NCCL timeout, v7 slot rows shared). nanochat keeps the optimizer state split per GPU, so a chunk loads it
+only when it was saved on the same number of GPUs with every rank file there (sft_chunks.optimizer_choice; the state
+records each chunk's GPUs in "chunk_world"), else it starts with a fresh one and says so: a run moves between a
+one-GPU PC and a two-GPU notebook either way. A chunk that fails on several GPUs before its first step is trained
+again on ONE GPU and the run stays on one (state "gpus_fallback"; dropped again if one GPU fails the same way). One GPU
+(the default everywhere) runs exactly the command, script and environment it ran before.
 """
 import argparse
 import json
@@ -988,7 +999,7 @@ def main(argv=None):
             retried_on_one = True
             continue
         fb = state.get("gpus_fallback")
-        if fb and not fb.get("confirmed") and retried_on_one and world_k == 1:
+        if fb and not fb.get("confirmed") and fb.get("chunk") == k and world_k == 1:
             if watch.get("steps") or rc == 0:
                 fb["confirmed"] = True                 # one GPU got past the start where several did not
                 write_state(state_f, state)
