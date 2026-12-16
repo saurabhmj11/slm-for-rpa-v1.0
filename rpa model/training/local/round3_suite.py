@@ -44,6 +44,14 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         The install: settings.selfcheck true in the installed render_report.json (and the scored pair table copied
         beside it, sft/self_check_pairs.json) only when the gate said "on", the table is still the one scored (sha)
         and the installed model is the pack's; else settings.selfcheck false. Exit 0 either way (2: gate unreadable).
+    python training/local/round3_suite.py score ... --only composed [--eval-mode ultra]
+        Set "composed" (asked by name only, never in the default list): the 150 composed requests of the 289 set
+        alone, job by job (OOA_SPLIT=1), written as the composed_* numbers (composed_split / composed_n, composed_loops,
+        composed_verified, composed_p90_seconds, actions_per_needed). --eval-mode (OOA_EVAL_MODE for every set the
+        server answers; default the app's auto): "ultra" forces every request and every job of a split request into
+        ultra (critic + best-of-4): the retry idea's config-only probe (notes/RECURSIVE_PLAN.md idea 2, probe 1),
+        compared by selfcheck_offline.py --ultra against the same set in auto. The mode goes into the stamp and
+        numbers.json ("eval_mode"), so its answers never mix with auto ones.
 
 No AI model writes anything here: scores come from the checker, reward_v4 and the eval sets made by code."""
 import argparse
@@ -66,6 +74,7 @@ COMPOSED = "composed"            # eval_pc's label of the composed set
 PASS = {"3b": ("go",), "3c": ("keep",), "3d": ("keep",)}    # gate levers that pass a stage
 SHORT_FLOOR = 2                  # keep-best: short set at most this below the best of the passing stages
 EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_eval.jsonl")   # make_round3_data
+EVAL_MODES = ("auto", "fast", "smart", "ultra", "none")   # eval_pc OOA_EVAL_MODE (serving MODE_NAMES; none: no mode)
 GEN_BATCH = 8                    # held-out rows answered together (greedy)
 
 
@@ -266,6 +275,17 @@ def numbers_of(res, ids=None):
             need += int(r["needed"])
     if need:
         out["actions_per_needed"] = round(got / need, 3)
+    return out
+
+
+def composed_numbers(n):
+    """numbers_of over the composed rows alone, as the composed_* keys (set "composed": the 289 set's keys would
+    read as a whole 289 score)."""
+    out = {k: v for k, v in n.items() if k.startswith("composed") or k == "actions_per_needed"}
+    for k in ("loops", "cut", "median_seconds", "p90_seconds"):
+        if k in n:
+            out[f"composed_{k}"] = n[k]
+    out["composed_verified"] = n.get("s289_verified", 0)
     return out
 
 
@@ -482,6 +502,9 @@ def score_main(a):
             print("NO SELF-CHECK TABLE: build it first (training/build_selfcheck_pairs.py)")
             return 2
         key += ["selfcheck on", sc_sha]
+    em = getattr(a, "eval_mode", None)
+    if em and em != "auto":                # another serving mode (the jobs-forced-to-ultra probe): its own answers
+        key.append(f"eval mode {em}")
     stamp = read_json(out / "suite_stamp.json")
     if stamp != key:                       # answers of another checkpoint are never reused
         if out.exists():
@@ -494,6 +517,8 @@ def score_main(a):
     steady = {"OOA_STEADY": "1", "OOA_SEED_OFFSET": str(seed)}
     if sc in ("on", "off"):                # every set the server answers (score_set and the oracle's env)
         steady["OOA_SELFCHECK"] = "1" if sc == "on" else "0"
+    if em and em != "auto":                # eval_pc reads it in its scoring process (MODE; part of its cache key)
+        steady["OOA_EVAL_MODE"] = em
     rows, comp, wc = suite_rows(rpa, a.eval_dir)
     print(f"== round 3 eval suite: {a.pack} (step {info.get('step')}), out {out}", flush=True)
     nums, unfinished = {"pack": str(a.pack), "step": info.get("step"), "recipe": info.get("recipe")}, []
@@ -503,6 +528,8 @@ def score_main(a):
         nums["selfcheck"] = sc
         if sc_sha:
             nums["selfcheck_table"] = sc_sha
+    if em and em != "auto":
+        nums["eval_mode"] = em
     sets = a.only or ["289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests"]
 
     if "289" in sets:
@@ -511,6 +538,15 @@ def score_main(a):
                             dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
         nums.update(numbers_of(with_needed(res, rows), [r[0] for r in rows]))
         unfinished += [] if ok else ["289"]
+    if "composed" in sets and "289" in sets:
+        print("\n== composed alone: in the 289 set already (not scored again)")
+    elif "composed" in sets:
+        print(f"\n== composed set alone ({len(comp)} requests, job by job"
+              f"{'; mode ' + em if em and em != 'auto' else ''})", flush=True)
+        res, ok = score_set(E, rpa, "suite composed", a.pack, comp, out / "composed.json", a.minutes, a.retries,
+                            a.threads, dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
+        nums.update(composed_numbers(numbers_of(with_needed(res, comp), [r[0] for r in comp])))
+        unfinished += [] if ok else ["composed"]
     if "step" in sets and info.get("step_task"):
         print(f"\n== composed by the step path alone ({len(comp)} requests)", flush=True)
         # OOA_STEP_ONLY: a request the step path does not answer is wrong (no split path, no whole answer after it);
@@ -530,7 +566,7 @@ def score_main(a):
             write_json(jobs_f, table)
             root, d8, cat, ex = pack_paths(a.pack)
             old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP",
-                                                  "OOA_SELFCHECK")}
+                                                  "OOA_SELFCHECK", "OOA_EVAL_MODE")}
             os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
             try:
                 res = SS.run_oracle_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context",
@@ -859,6 +895,9 @@ def build_parser():
                                                                "run of a passing checkpoint with other seeds (plan D)")
     p.add_argument("--selfcheck", choices=("on", "off"), default=None,
                    help="the serving self-check (OOA_SELFCHECK) on / off in the sets the server answers")
+    p.add_argument("--eval-mode", choices=EVAL_MODES, default=None,
+                   help="OOA_EVAL_MODE for the sets the server answers (default auto, the app's own); ultra: every "
+                        "request and every job of a split one in ultra (critic + best-of-4)")
     p = sub.add_parser("numbers")
     p.add_argument("--scores", nargs="+", required=True)
     p.add_argument("--out", required=True)

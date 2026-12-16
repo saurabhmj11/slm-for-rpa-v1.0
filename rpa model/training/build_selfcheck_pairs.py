@@ -48,7 +48,8 @@ GENERIC = {"one", "you", "need", "more", "when", "first", "how", "there", "same"
            "files", "data", "name", "row", "rows", "value", "values", "list", "item", "items", "session", "path",
            "folder", "each", "every", "all", "any", "from", "into", "with", "the", "and", "for", "its", "new_"}
 DEFAULT_OUT = RPA / "data" / "self_check_pairs.json"
-DEFAULT_RECORDS = ("train_data/dataflow_big/train_records.jsonl", "train_data/round3/*/records/jobs_records.jsonl",
+DEFAULT_RECORDS = ("train_data/dataflow_big/train_records.jsonl", "train_data/round3/records/jobs_records.jsonl",
+                   "train_data/round3/*/records/jobs_records.jsonl",
                    "train_data/round3/*/records/wired_jobs_records.jsonl", "data/extra_sft/*_train.jsonl")
 DEFAULT_SAMPLES = ("train_data/rft/samples.jsonl",)
 
@@ -198,10 +199,12 @@ def record_actions(r):
 
 def cues_for(a, b, cat, rows, min_count):
     """(cue words of a against b, source). Name / id words need the training requests' backing (RATIO, MAX_OTHER);
-    a description word also needs to be said by at least DESC_MIN of a's requests. Too few requests on either side
+    a description word (not one of b's name / id words) also needs to be said by at least DESC_MIN of a's requests. Too few requests on either side
     (under min_count): the name / id words alone ("catalog")."""
     base = own_words(cat[a], full=False) - own_words(cat[b], full=False) - GENERIC
-    desc = own_words(cat[a]) - own_words(cat[b]) - base - GENERIC
+    # description words: only the partner's name / id words are taken out (a partner description that mentions the
+    # word, e.g. excel/open's "or create a new one", does not veto it); the training requests decide below
+    desc = own_words(cat[a]) - own_words(cat[b], full=False) - base - GENERIC
     ra = [w for w, acts in rows if a in acts and b not in acts]
     rb = [w for w, acts in rows if b in acts and a not in acts]
     if len(ra) < min_count or len(rb) < min_count:

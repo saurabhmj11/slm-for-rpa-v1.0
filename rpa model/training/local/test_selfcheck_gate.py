@@ -171,6 +171,11 @@ def test_builder_pairs_cues_and_leak_rule():
         "ooa.excel/save -> ooa.excel/close": 3}
     assert "create" in t["cues"]["ooa.excel/create_workbook"] and "open" in t["cues"]["ooa.excel/open"]
     assert t["counts"]["records_dropped_eval"] == 1 and t["cue_source"]["ooa.excel/open"] == "mined"
+    # a partner description that says the word ("or create a new one") does not veto a cue the requests back
+    cat2 = dict(CAT, **{"ooa.excel/open": dict(CAT["ooa.excel/open"],
+                                               description="Open a workbook, or create a new one.")})
+    t2 = B.build(cat2, recs, [], min_count=3)
+    assert "new" in t2["cues"]["ooa.excel/create_workbook"] and "new" not in t2["cues"]["ooa.excel/open"]
     assert B.is_eval_path(Path("train_data/round3/4jobs/records/eval/wired_heldout_jobs.jsonl"))
     assert B.is_eval_path(Path("x/jobs_val_records.jsonl")) and not B.is_eval_path(Path("x/jobs_records.jsonl"))
     d = Path(tempfile.mkdtemp())

@@ -80,7 +80,12 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                     "training/local/dpo_pc.py", "training/local/round3_gate.py", "training/local/round3_suite.py",
                     "training/local/make_big_dataflow.py", "training/dataflow_families/glue_drills.py",
                     "training/local/round3_run.py",
-                    "training/local/kaggle_round3.py", "training/local/pack_for_kaggle.py"],
+                    "training/local/kaggle_round3.py", "training/local/pack_for_kaggle.py",
+                    # the recursive plan (notes/RECURSIVE_PLAN.md): second-job pair drills (4jobs data), the probes
+                    # stage (retry offline probe, its probe pair table, the G0 logit lens and the action probe)
+                    "training/pair2_drills.py", "training/local/selfcheck_offline.py",
+                    "training/build_selfcheck_pairs.py", "training/local/loop_probe.py",
+                    "training/local/action_tf_probe.py", "training/retrieval.py"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 

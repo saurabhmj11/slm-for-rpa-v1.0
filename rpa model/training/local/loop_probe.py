@@ -97,7 +97,8 @@ def g0_summary(recs, n_layer, margin_nat=A.MARGIN_NAT, close_share=G0_CLOSE_SHAR
            "right_settle_last4_share": round(sum(1 for s in settles if s >= n_layer - last) / len(settles), 4)
            if settles else None,
            "pairs": {"tokens": len(pairs), "wrong": len(pw), "partner_picked": sum(1 for r in pw if r.get("partner_picked")),
-                     "close": sum(1 for r in pw if r.get("gold_rank") == 2 and (r.get("gap") or 99) < margin_nat)},
+                     "close": sum(1 for r in pw if r.get("gold_rank") == 2 and
+                                (r.get("gap") if r.get("gap") is not None else 99) < margin_nat)},
            "n_layer": n_layer, "margin_nat": margin_nat}
     if not wrong:
         out.update(verdict="kill", why="no wrong action token: nothing for more depth to fix")
