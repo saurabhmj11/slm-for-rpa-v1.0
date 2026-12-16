@@ -498,6 +498,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
             parts += ["pairs_env", content_id(os.environ["OOA_SELFCHECK_PAIRS"])]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
+    if os.environ.get("OOA_LOOKUP", "") not in ("", "0"):     # copy decoding (assistant/constrained.py): kept apart
+        parts += ["lookup", os.environ.get("OOA_LOOKUP"), os.environ.get("OOA_LOOKUP_K", "")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
         parts += ["mode", MODE, content_id(Path(rpa) / "serving" / "step_builder.py")]
     # the decoding code (catalog / name lock, guards): a changed lock changes every answer
