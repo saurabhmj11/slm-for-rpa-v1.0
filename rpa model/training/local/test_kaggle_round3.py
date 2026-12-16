@@ -225,6 +225,30 @@ def test_upload_keeps_pc_times_names_without_spaces_and_no_user_folder_name():
         assert (out / K.stored_name(f"{R}/sft/catalog.jsonl")).read_text() == "sft/catalog.jsonl\n"
 
 
+
+def test_names_kaggle_refuses_are_encoded_and_restored():
+    """eval_pc names the second scoring run 'new_model_#2.json'; Kaggle refuses '#' (and other characters) in a
+    dataset's file names. The upload stores only letters, digits and . _ / -, and restore gives the real names back."""
+    assert K.stored_name("round3_results/eval_round3/new_model_#2.json") == \
+        "round3_results/eval_round3/new_model__x23_2.json"
+    assert K.stored_name("v7/rpa model/a.txt") == "v7/rpa_sp_model/a.txt"                    # as before
+    with tempfile.TemporaryDirectory() as t:
+        kit, code, results = _pc(t)
+        for n in ("new_model_#2.json", "installed_model_#2.rows.json"):
+            _w(results / "eval_round3" / n, '{"x": 1}', OLD_TIME)
+        files, notes, before = P.select(kit, code, results, kit.parent / K.BACKUP, code.parent / K.MINE)
+        out = Path(t) / "kaggle_upload.zip"
+        man = P.write(files, out, True, P.scrubber(P.user_names(kit)))
+        names = zipfile.ZipFile(out).namelist()
+        bad = [n for n in names if re.search(r"[^A-Za-z0-9._/\-]", n)]
+        assert not bad, bad
+        inp, work = _env(t)
+        shutil.copy2(out, inp / "kaggle_upload.zip")
+        K.restore(K.find_kit(), None, work)
+        for n in ("new_model_#2.json", "installed_model_#2.rows.json"):
+            assert (work / "round3_results" / "eval_round3" / n).read_text() == '{"x": 1}'
+
+
 def test_scrubber_replaces_only_the_user_folder_name():
     s = P.scrubber({"testuser"})
     assert s('"C:\\\\Users\\\\testuser\\\\Documents"') == '"C:\\\\Users\\\\owner\\\\Documents"'
