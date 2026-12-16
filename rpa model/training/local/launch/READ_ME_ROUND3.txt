@@ -41,7 +41,7 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
           it is retrained for one epoch: kept answers 40%, fix rows 20%, 4jobs replay 40% (recipe 4rft; about 3-4
           hours in all), then the eval suite and the 3c gate.
   3c2     one more 3c round, only when 3c's own answers show room for it (checked by code, no GPU) and the 3c model
-          beats 3b on 500 fixed probe prompts (about 1 hour of sampling): fresh prompts, retrained from 3b on the
+          beats 3b on 500 fixed probe prompts (about 1.5 hours of sampling per model; only a whole probe counts): fresh prompts, retrained from 3b on the
           kept answers of every round, then its gate (about 4-6 hours a round). -RftIters 0: never; -RftIters 2: a
           second extra round, only when the first gained 3 probe points. The best round gets the full suite.
   3d      only if loops or overlong answers persist after the best 3c round and reward check (b) passed: DPO on
@@ -49,6 +49,7 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
   selfcheck  the assistant's self-check (it checks its own answer by code and fixes a suspect step) on the model
           final installs: off and on, 2 seeds each (about 4-5 hours). It is turned on only when it gains 6 or more
           composed requests without losing on the 289 set or slowing answers by over 20 s. -SkipSelfCheck: off.
+          (Answers built block by block by the step path are not self-checked.)
   final   the best model that passed its gate is installed with "split": true ("step" only when the step-path gate
           passed; "selfcheck" only when the selfcheck gate passed on it). A stage the gate killed is never installed. If none passed, the model from 3a (or before) stays.
           With -NoInstall the pick is only shown and final is not stamped: run again without -NoInstall to install.

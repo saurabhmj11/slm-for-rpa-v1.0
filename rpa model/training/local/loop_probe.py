@@ -221,6 +221,7 @@ def main(argv=None):
     if missing:
         raise SystemExit(f"no held-out rows: {', '.join(missing)} (give --heldout or --data)")
     rows = [(f"{f.name}:{i + 1}", r) for f in files for i, r in enumerate(A.load_rows(f))]
+    rows_from = [f.relative_to(rpa).as_posix() if f.is_relative_to(rpa) else str(f) for f in files]
     rows = A.even_pick([x for x in rows if A.flow_targets(A.answer_of(x[1]) or "")], a.rows)
     loop = None if a.no_loop else tuple(int(x) for x in a.loop.split(":"))
     out_f = Path(a.out) if a.out else rpa / "local_run" / "round3" / "probes" / "g0_loop_probe.json"
@@ -250,7 +251,7 @@ def main(argv=None):
     if not ok:
         g0.update(verdict="invalid", why="the lens does not reproduce the model's forward: fix lens_forward first")
     rep = {"time": time.strftime("%Y%m%d_%H%M%S"), "model": label, "d8": str(d8), "step": step, "device": device,
-           "rows": len(prep), "skipped": skipped, "files": [str(f) for f in files], "lens_matches_forward": ok,
+           "rows": len(prep), "skipped": skipped, "files": rows_from, "lens_matches_forward": ok,
            "g0": g0, "loop": lp, "seconds": round(time.time() - t0, 1),
            "wrong_examples": [r for r in recs if not r["right"]][:a.show]}
     out_f.write_text(json.dumps(rep, indent=1, ensure_ascii=False), encoding="utf-8")

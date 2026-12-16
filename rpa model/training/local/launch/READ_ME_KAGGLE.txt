@@ -12,9 +12,11 @@ everything runs in float32 there: roughly 2-3 times slower than the PC's RTX 406
 only 4 CPU cores. On the PC the stages after 3a take about 35-70 hours; on Kaggle plan for about 9-16 sessions of up
 to 12 hours. Kaggle gives about 30 GPU hours a WEEK, so that is about 4-6 weeks: run 2-3 sessions a week, then wait
 for the weekly reset; the run always continues where it stopped.
-The newer stages: probes (diagnostics, about 1 h, plus about 8 h for the jobs-forced-to-ultra scoring), 3c2 (at most
-2 more 3c rounds, about 8-10 h each, only when the loop's gates say go) and selfcheck (the self-check scored off and
-on, 2 seeds, about 8-10 h; final turns it on only when it passed). To save GPU hours, set in cell 1
+The newer stages: probes (diagnostics, about 1 h, plus about 8 h for the jobs-forced-to-ultra scoring), 3c2 (when
+3c's own answers pass the code gates: a 500-prompt probe of the 3b and the 3c model, about 3.5-4 h each, a cut probe
+continues next session; then at most 2 more 3c rounds, about 8-10 h each plus its own probe, only when the gates say
+go) and selfcheck (the self-check scored off and on, 2 seeds, about 8-10 h; final turns it on only when it passed;
+round3_model.zip then carries the setting and its table even when no new model was installed). To save GPU hours, set in cell 1
 EXTRA = "--skip-ultra" (no ultra scoring), and/or add "--rft-iters 0" (no extra 3c rounds) or "--skip-selfcheck".
 
 You need: this kit folder (unzipped round3_kit.zip), the v7 folder on the PC, about 10 GB free disk beside it, and

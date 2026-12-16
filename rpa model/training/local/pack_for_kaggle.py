@@ -13,7 +13,8 @@ What goes in (upload layout = /kaggle/working layout; kaggle_kit.json lists ever
                   optimizer), the model before round 3 (2e2) ONLY, found as round3_gate.py "before" finds it
                   (nanochat_base/old_model_<time>, or d8_backup_before_round3 beside KIT), topup_history.jsonl
                   sft (the installed pack's catalog / examples / render settings)
-                  train_data: sft_render (the files in it, planfull_backup when there; not ctxv1_backup, not
+                  train_data: sft_render (the files in it, planfull_backup when there; of ctxv1_backup only
+                  val_compose.jsonl (the probes' held-out rows, as on the PC); not
                   synth_train.jsonl, which no stage after 3a reads; --full-sft keeps it), the records the round-3 data
                   steps read (dataflow_big train/val, and the earlier rounds' records make_round3_data's refresh
                   renders again), train_data/round3 and train_data/rft as they are, the base model's newest step
@@ -51,6 +52,9 @@ NANOCHAT_SKIP = SKIP_DIRS | {"dev"}
 CODE_MAX = 200e6                 # a code folder's file bigger than this is not code (left out, listed)
 NANOCHAT_MAX = 50e6
 SFT_RENDER_KEEP_DIRS = ("planfull_backup",)       # base files while plan-lite copies are in place (make_round3_data)
+# the held-out family rows as the checkpoint was trained on them (the refresh's original): loop_probe G0 and
+# action_tf_probe read it when it is there, so the PC and Kaggle probes measure the same rows (small)
+SFT_RENDER_KEEP_FILES = ("ctxv1_backup/val_compose.jsonl",)
 SFT_RENDER_DROP = ("synth_train.jsonl",)          # sft_setup.REFINE4_DROP: no round-3 stage after 3a reads it
 # records make_round3_data.py reads (its source, held-out records and the REFRESH list)
 RECORDS = ("dataflow_big/train_records.jsonl", "dataflow_big/val_records.jsonl", "compose/records.jsonl",
@@ -189,6 +193,9 @@ def select(kit, code=None, results=None, backup=None, mine=None, full_sft=False)
     for d in SFT_RENDER_KEEP_DIRS:
         for f in walk(sr / d):
             put(f"{R}/{f.relative_to(rpa).as_posix()}", f)
+    for rel in SFT_RENDER_KEEP_FILES:
+        if (sr / rel).is_file():
+            put(f"{R}/train_data/sft_render/{rel}", sr / rel)
     for rel in RECORDS:
         if (td / rel).exists():
             put(f"{R}/train_data/{rel}", td / rel)

@@ -103,6 +103,7 @@ class Fake:
         self.real = real
         self.suite_need = suite_need       # minutes a suite set needs (a lower --minutes leaves it unfinished)
         self.score_need = score_need       # eval_pc / score_split: a lower --minutes answers part (and exits 0)
+        self.probe_need = None             # the loop's probe: a lower --minutes leaves it cut (exit 4)
         self.n = 0
         self.envs = []
 
@@ -267,9 +268,13 @@ class Fake:
             rft = rpa / (self.opt(a, "--work") if "--work" in a else "train_data/rft")
             rft.mkdir(parents=True, exist_ok=True)
             if "--probe" in a:                 # the loop's probe: scored only, its report alone
+                if self.probe_need and m < self.probe_need:   # cut by --minutes: part answered, exit 4
+                    (rft / "report.json").write_text(json.dumps({"probe": True, "probe_pass1_pct": 10,
+                                                                 "complete": False}), encoding="utf-8")
+                    return 4
                 self.n += 1
-                (rft / "report.json").write_text(json.dumps({"probe": True, "probe_pass1_pct": 40 + self.n}),
-                                                 encoding="utf-8")
+                (rft / "report.json").write_text(json.dumps({"probe": True, "probe_pass1_pct": 40 + self.n,
+                                                             "complete": True}), encoding="utf-8")
                 return 0
             with open(rft / "samples.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"minutes": m}) + "\n")
@@ -629,6 +634,29 @@ def test_the_loop_and_the_selfcheck_stages():
         assert any(c[1] == "selfcheck-install" for c in fake.calls if c[0].endswith("round3_suite.py"))
         rc, out = run(root, kit, Fake(), "--rft-iters", "2")
         assert rc == 0
+
+
+def test_a_cut_loop_probe_is_never_used_and_continues():
+    """The loop's probe counts only whole: cut by the budget it stops the run (exit 3), cut by its own minutes it
+    stops with "run again"; the next run probes again and the gate reads the whole one."""
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        lv = {"loop": ["probe", "stop"]}
+        assert run(root, kit, Fake(levers=lv), "--until", "3c")[0] == 0
+        fake = Fake(levers=lv)
+        fake.probe_need = 1000
+        rc, out = run(root, kit, fake, "--hours", "3")
+        assert rc == 3 and "3c2/probe 3b" in out, out[-1500:]
+        pr = [c for c in fake.calls if "--probe" in c]
+        assert pr and float(pr[0][pr[0].index("--minutes") + 1]) < R.PROBE_MINUTES
+        d = root / "rpa model" / "local_run" / "round3" / "3c2"
+        assert not (d / "probe_3b" / "probe_done.json").exists() and not stamps(root)["3c2"]
+        fake2 = Fake(levers=lv)
+        fake2.probe_need = 1000
+        rc, out = run(root, kit, fake2)
+        assert rc == 1 and "did not answer all 500 prompts" in out and not stamps(root)["3c2"]
+        rc, out = run(root, kit, Fake(levers=lv))
+        assert rc == 0 and (d / "probe_3b" / "probe_done.json").exists() and stamps(root)["3c2"]["lever"] == "stop"
 
 
 def test_skips_ultra_and_selfcheck():
