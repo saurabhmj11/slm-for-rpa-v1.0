@@ -11,8 +11,9 @@ How a sharded scoring runs (run_sharded):
   - the requests not answered yet (in the answer file) are dealt round-robin over the workers in the rows' order
     (deterministic: the same answered set gives the same shards), at most one worker per request;
   - worker k runs the same scorer command with CUDA_VISIBLE_DEVICES=<k-th GPU>, its share of the CPU threads
-    (--threads / N, or the CPU count / N when --threads is 0) and the same --minutes; it writes its answers to
-    <out>.shards/answers_<k>.json as it goes (its requests in <out>.shards/rows_<k>.json);
+    (the larger of --threads and the CPU count, / N) and the same --minutes; it writes its answers to
+    <out>.shards/answers_<k>.json as it goes, each time replacing the file in one step (eval_pc.save_answers), so a
+    worker killed mid-write leaves its last whole file (its requests in <out>.shards/rows_<k>.json);
   - at the end (or when the parent stops: exception, Ctrl+C) every worker's answers are folded into <out> in the
     rows' order after the answers it already held: the file a single process writes when it answers the same
     requests (same keys, same order, json indent 1). The shard folder is then removed.
@@ -103,9 +104,12 @@ def plan(gpus=None, environ=None, smi=nvidia_smi, log=print):
 
 
 def split_threads(threads, n, cpus=None):
-    """Each worker's --threads: the total (threads, or the CPU count when 0) shared over n workers, at least 1."""
-    total = int(threads) if threads and int(threads) > 0 else (cpus if cpus is not None else (os.cpu_count() or 4))
-    return max(1, int(total) // max(1, n))
+    """Each worker's --threads: the larger of the total asked for (threads; 0: none) and the CPU count, shared over
+    n workers, at least 1. The runners pass a small --threads (round3_run: max(2, --workers)) meant for ONE process;
+    sharing only that would leave cores idle (Kaggle: 4 cores, --threads 2 -> 1 thread per worker)."""
+    c = int(cpus if cpus is not None else (os.cpu_count() or 4))
+    total = max(int(threads) if threads and int(threads) > 0 else 0, c)
+    return max(1, total // max(1, n))
 
 
 def todo_ids(rows, done):
@@ -184,11 +188,20 @@ def fold(out, rows, sig, log=print):
         log(f"  {sd.name}: answers of another scoring (model, switches): not used")
         shutil.rmtree(sd, ignore_errors=True)
         return done
-    answers = [_read(f, {}) for f in sorted(sd.glob("answers_*.json"))]
-    merged, added = merge(done, rows, [a if isinstance(a, dict) else {} for a in answers])
+    answers, bad = [], []
+    for f in sorted(sd.glob("answers_*.json")):
+        a = _read(f, None)
+        if not isinstance(a, dict):
+            bad.append(f.name)
+            a = {}
+        answers.append(a)
+    merged, added = merge(done, rows, answers)
     if added:
         write_answers(out, merged)
         log(f"  {Path(out).name}: {added} answer(s) of the GPU workers kept")
+    if bad:                          # cut off mid-write (worker files are written atomically: should not happen)
+        log(f"  {sd.name}: {', '.join(bad)} could not be read (a worker cut off while writing?): their requests are "
+            "scored again")
     shutil.rmtree(sd, ignore_errors=True)
     return merged
 

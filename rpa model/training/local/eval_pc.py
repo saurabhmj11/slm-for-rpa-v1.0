@@ -127,6 +127,25 @@ def content_id(p):
 
 
 # ---------------------------------------------------------------------------------- scoring (one model per process)
+def save_answers(path, out):
+    """The answer file (json, indent 1; the same text as before), replaced in one step: a scorer killed while writing
+    (a time-budget stop, a notebook's hard limit) leaves its last whole file, never a cut one (gpu_shards.fold would
+    read a cut worker file as empty). Where the rename is refused (Windows: the file held open by another program),
+    written in place as before."""
+    path = Path(path)
+    text = json.dumps(out, indent=1)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        path.write_text(text, encoding="utf-8")
+
+
 def score_main(a):
     """Load one model, run the rows through the full assistant, write {id: result} to --out as it goes."""
     rpa = Path(a.rpa)
@@ -176,7 +195,7 @@ def score_main(a):
                     "stops": [str(t.get("stop")) for t in res.get("attempts") or [] if isinstance(t, dict) and t.get("stop")],
                     "question": (res.get("question") or "")[:120],
                     "split": len(res.get("split") or [])}        # jobs the request was answered as (0: whole)
-        Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        save_answers(a.out, out)
         print(f"  {a.name}: {'OK   ' if right else ('VALID' if res.get('verified') else 'FAIL ')} {out[rid]['seconds']:>6}s "
               f"{label:8s} {row['prompt'][:60]}", flush=True)
     return 0

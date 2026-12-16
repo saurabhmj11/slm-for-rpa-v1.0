@@ -10,7 +10,8 @@ Pieces:
   NameConstraint   catalog names + "which tokens are allowed right now?" (prefix check with bisect)
   FlowGate         finds where the flow JSON starts (at once, or after "Flow:" when the reply opens with a plan)
   generate()       nanochat decode loop (same sampling as nanochat's Engine) that applies the mask when a name is
-                   being written. When no name is being written the logits are untouched.
+                   being written. When no name is being written the logits are untouched. Optional copy decoding
+                   (PromptLookup, OOA_LOOKUP=1): drafts checked in one pass, the same tokens as step by step.
 Pure Python + torch; no change to nanochat itself.
 """
 import bisect
@@ -263,63 +264,335 @@ class FlowGate:
         return ""
 
 
+# ---------------------------------------------------------------------------------------------- prompt lookup
+# Copy (prompt-lookup) decoding: an answer copies long spans of its request (file names, paths, URLs, column names) and
+# repeats its own JSON structure ('","args":{', '"$steps.'), so the next tokens can often be guessed by finding the
+# last few tokens earlier in prompt + answer and reading on. The guesses (drafts) are checked in ONE forward pass over
+# [token, draft 1, ..., draft k] with the KV cache; the decoder then samples position by position exactly as it would
+# step by step (same mask, same generator, same guards, in the same order) and keeps a draft only while it equals the
+# token actually sampled. The first token that differs is kept too (it was sampled from the right logits), the cache
+# positions of the rejected drafts are dropped (the position pointer moves back; later writes overwrite them), and
+# decoding goes on. So the answer is the step-by-step answer for the same logits.
+# The one caveat: a forward over k + 1 tokens and k + 1 one-token forwards do the same math in a different order, so
+# the float logits can differ in the last bits; when two tokens are within that difference (a near tie) the choice can
+# flip. That is rare and is measured, not assumed: assistant/bench_decode.py compares answers with lookup on and off.
+# With dynamic int8 (OOA_INT8) the difference is much larger (one activation scale per pass): see lookup_k.
+# Switch: OOA_LOOKUP=1 (off by default until that benchmark has been run on the PC), OOA_LOOKUP_K drafts (default 8).
+
+LOOKUP_K = 8              # draft tokens per check when OOA_LOOKUP is on
+LOOKUP_MAX_N = 3          # longest n-gram matched (then shorter ones down to 1)
+LOOKUP_DEFAULT = False    # OOA_LOOKUP unset: off (turn on here once bench_decode.py shows the same answers on the PC)
+
+
+def lookup_k(device_type="cpu", int8=False):
+    """Draft length for this process: 0 = copy decoding off. OOA_LOOKUP=1 / 0 switches it (unset: LOOKUP_DEFAULT on
+    a float CPU model, off elsewhere), OOA_LOOKUP_K sets the drafts per check (default LOOKUP_K; 0 = off). CPU only:
+    on any other device it is 0 even with OOA_LOOKUP=1.
+    int8 (OOA_INT8): never on by default. Dynamic int8 quantizes a layer's input with ONE scale per pass, so a pass
+    over token + drafts uses other scales than one-token steps: the logits differ by far more than float rounding
+    (about 10% of the logit spread on a tiny test model, against 1e-6 in float), and answers change more often.
+    OOA_LOOKUP=1 still turns it on with int8, to measure."""
+    import os
+    if device_type != "cpu":
+        # CUDA / MPS: bf16 and a different attention kernel for the check pass than for one-token steps, so the logits
+        # differ far more than float32 rounding and answers change: never on there, whatever OOA_LOOKUP says
+        return 0
+    on = os.environ.get("OOA_LOOKUP", "").strip()
+    if on == "":
+        on = LOOKUP_DEFAULT and not int8
+    else:
+        on = on not in ("0", "false", "no", "off")
+    if not on:
+        return 0
+    try:
+        k = int(os.environ.get("OOA_LOOKUP_K", "") or LOOKUP_K)
+    except ValueError:
+        k = LOOKUP_K
+    return max(0, k)
+
+
+class PromptLookup:
+    """Drafts by copying: the last n tokens (n = max_n .. 1) of everything seen so far (prompt + answer) are looked
+    up at their latest earlier place, and the tokens that followed there are the draft. Incremental: add() is O(max_n),
+    draft() is O(max_n + k)."""
+
+    def __init__(self, ids=(), max_n=LOOKUP_MAX_N):
+        self.max_n = max_n
+        self.ctx = []
+        self.last = [None] + [{} for _ in range(max_n)]   # n -> {n-gram: end index of its latest occurrence}
+        self.prev = [None] * (max_n + 1)                  # n -> end index of the current suffix's previous occurrence
+        for t in ids:
+            self.add(t)
+
+    def add(self, t):
+        self.ctx.append(t)
+        e = len(self.ctx)
+        for n in range(1, self.max_n + 1):
+            if e < n:
+                self.prev[n] = None
+                continue
+            ng = tuple(self.ctx[e - n:e])
+            d = self.last[n]
+            self.prev[n] = d.get(ng)
+            d[ng] = e
+
+    def draft(self, k):
+        """Up to k tokens that followed the longest matched suffix last time ([] when nothing matches)."""
+        if k <= 0:
+            return []
+        for n in range(self.max_n, 0, -1):
+            p = self.prev[n]
+            if p is not None:
+                return self.ctx[p:p + k]
+        return []
+
+
+class _TorchSteps:
+    """The tensor side of generate() for one prompt on a nanochat KVCache: prefill, one-token step, a multi-token check
+    (verify) with rollback, and the sampling ops. The one-token path is the code generate() always ran
+    (model.forward with the cache, nanochat's sample_next_token), so with copy decoding off nothing changes."""
+
+    def __init__(self, model, prompt_ids, max_tokens, temperature, top_k, seed):
+        import torch
+        from nanochat.engine import KVCache, sample_next_token
+        from nanochat.common import COMPUTE_DTYPE
+        self.torch, self.sample_next_token = torch, sample_next_token
+        self.model, self.prompt = model, prompt_ids
+        self.device = model.get_device()
+        m = model.config
+        self.cache = KVCache(batch_size=1, seq_len=len(prompt_ids) + max_tokens + 1, device=self.device,
+                             dtype=COMPUTE_DTYPE, num_heads=m.n_kv_head, head_dim=m.n_embd // m.n_head,
+                             num_layers=m.n_layer)
+        self.rng = torch.Generator(device=self.device)
+        self.rng.manual_seed(seed)
+        self.temperature, self.top_k = temperature, top_k
+        self._emb = None          # normalized embeddings of the last verify chunk (1, n, C), for rollback
+
+    def prefill(self):
+        torch = self.torch
+        return self.model.forward(torch.tensor([self.prompt], dtype=torch.long, device=self.device),
+                                  kv_cache=self.cache)[:, -1, :]
+
+    def step(self, tok):
+        torch = self.torch
+        return self.model.forward(torch.tensor([[tok]], dtype=torch.long, device=self.device),
+                                  kv_cache=self.cache)[:, -1, :]
+
+    def verify(self, toks):
+        """Run toks (the token just sampled + drafts) in one pass at the cache's position: returns the logits after
+        each of them (a list of (1, vocab)). nanochat's own forward cannot be used here: with more than one token it
+        treats the chunk as a fresh prompt and skips the smear from the previous token, so _prefill_from (the same
+        computation as one-token steps, explicit causal / window mask) runs on the cache's own tensors."""
+        torch = self.torch
+        c = self.cache
+        start = c.get_pos()
+        idx = torch.tensor([toks], dtype=torch.long, device=self.device)
+        self._emb = _norm(self.model.transformer.wte(idx).to(self.model.cos.dtype))
+        lg = _forward_chunk(self.model, list(toks), start, c.k_cache, c.v_cache, c.prev_embedding)
+        c.cache_seqlens.fill_(start + len(toks))
+        c.prev_embedding = self._emb[:, -1:, :]
+        return [lg[i:i + 1] for i in range(len(toks))]
+
+    def rollback(self, n):
+        """Drop the last n positions of the latest verify chunk (rejected drafts): the position pointer moves back
+        and the smear input becomes the last kept token's embedding. The dropped keys / values stay in the tensors
+        but are never read (attention reads up to the position) and are overwritten by the next write."""
+        if n <= 0:
+            return
+        c = self.cache
+        keep = self._emb.size(1) - n
+        c.cache_seqlens.fill_(c.get_pos() - n)
+        c.prev_embedding = self._emb[:, keep - 1:keep, :]
+
+    # sampling ops (the exact calls generate() always made)
+    def vocab(self, logits):
+        return logits.size(-1)
+
+    def topk(self, logits, k):
+        return self.torch.topk(logits[0], min(k, logits.size(-1))).indices.tolist()
+
+    def argmax(self, logits):
+        return int(self.torch.argmax(logits[0]))
+
+    def masked(self, logits, allowed):
+        torch = self.torch
+        mask = torch.full_like(logits, float("-inf"))
+        idx = torch.tensor(allowed, device=self.device)
+        mask[0, idx] = logits[0, idx]
+        return mask
+
+    def sample(self, logits):
+        return int(self.sample_next_token(logits, self.rng, self.temperature, self.top_k)[0, 0])
+
+
+def decode_loop(steps, prompt_ids, constraint, max_tokens, stop_ids, decode, guard=None, first_k=256, flow=False,
+                prefix="", deadline=None, lookup=0, on_token=None, stats=None, engine_order=False, tools=None,
+                flow_decode=None):
+    """The decoding loop of generate(), on a steps object (_TorchSteps, or a stand-in in tests): returns (ids,
+    stop_reason, n_constrained_steps, n_changed). lookup: drafts per check (copy decoding, see above; 0 = off).
+    stats: a dict that gets "drafted", "accepted", "checks" (copy decoding counters) added to it.
+    Every sampled token goes through the same steps in the same order with or without drafts: deadline check, catalog
+    lock mask, sample, stop token, tracker / flow gate, "not a flow", guard.
+    engine_order=True (the plain path, no catalog lock: NanochatLocal._run with copy decoding): the order of
+    NanochatLocal's loop over nanochat's Engine.generate instead, so the stop reason is the same as with lookup off:
+    sample, stop token, keep the token, deadline (after keeping it: a "time" stop keeps that token), on_token, guard,
+    tracker, "not a flow". tools: a ToolState (Engine.generate's calculator: after <|python_start|> expr
+    <|python_end|> it forces <|output_start|> result <|output_end|>); a forced token replaces the sampled one (the
+    sample is still drawn, so the random stream stays in step with Engine's). flow_decode: the decode "not a flow" uses
+    (default: decode)."""
+    import time
+    tracker, gate = JsonTracker(), FlowGate()
+    out, reason, n_con, n_changed = [], "max_tokens", 0, 0
+    look = PromptLookup(prompt_ids) if lookup > 0 else None
+    drafted = accepted = checks = 0
+    queue = []            # [(draft token, logits after it)] from the latest check, still to be compared, in order
+    fdecode = flow_decode or decode
+    logits = steps.prefill()
+    n = 0                 # tokens sampled
+    while n < max_tokens:
+        if not engine_order and deadline is not None and time.time() >= deadline:
+            reason = "time"
+            break
+        slot = tracker.name_slot() if constraint is not None else None
+        lg = logits
+        if slot is not None:
+            top = steps.topk(lg, first_k)
+            allowed = constraint.allowed(slot, top)
+            if allowed == []:
+                allowed = constraint.allowed(slot, range(steps.vocab(lg)))
+            if allowed:                         # None = this slot is not constrained; [] = nothing fits, leave it
+                n_con += 1
+                if steps.argmax(lg) not in allowed:
+                    n_changed += 1
+                lg = steps.masked(lg, allowed)
+        nxt = steps.sample(lg)
+        if tools is not None and tools.forced:
+            nxt = tools.forced.pop(0)            # Engine.generate: a forced token replaces the sample
+        n += 1
+        matched = False
+        if queue:
+            d, after = queue.pop(0)
+            if nxt == d:
+                matched, logits = True, after
+                accepted += 1
+            else:                               # the drafts from here on are wrong: drop their cache positions
+                steps.rollback(len(queue) + 1)
+                queue = []
+        if nxt in stop_ids:
+            reason = "end"
+            break
+        out.append(nxt)
+        if look is not None:
+            look.add(nxt)
+        if tools is not None:
+            tools.feed(nxt)
+        if engine_order:
+            stop = _engine_checks(nxt, out, deadline, on_token, guard, tracker, gate, decode, fdecode, flow, prefix)
+        else:
+            stop = _lock_checks(nxt, out, on_token, guard, tracker, gate, decode, fdecode, flow, prefix)
+        if stop:
+            reason = stop
+            break
+        if matched:
+            continue
+        if look is None:
+            logits = steps.step(nxt)
+            continue
+        if n >= max_tokens:         # no token is sampled after this one: no forward needed
+            break
+        draft = look.draft(min(lookup, max_tokens - n))
+        if not draft:
+            logits = steps.step(nxt)
+            continue
+        lgs = steps.verify([nxt] + draft)
+        checks += 1
+        drafted += len(draft)
+        logits = lgs[0]
+        queue = list(zip(draft, lgs[1:]))
+    if stats is not None:
+        stats["drafted"] = stats.get("drafted", 0) + drafted
+        stats["accepted"] = stats.get("accepted", 0) + accepted
+        stats["checks"] = stats.get("checks", 0) + checks
+    return out, reason, n_con, n_changed
+
+
+def _lock_checks(nxt, out, on_token, guard, tracker, gate, decode, fdecode, flow, prefix):
+    """decode_loop's checks of a kept token (catalog path order): the stop reason, or None to go on."""
+    if on_token is not None:
+        on_token(nxt)
+    tracker.feed(gate.feed(decode(nxt)))
+    if tracker.closed:          # the flow JSON is complete: whatever the model writes next is thrown away
+        return "end"
+    if flow and not_a_flow(out, fdecode, prefix):
+        return "not a flow"
+    if guard is not None and guard.push(nxt):
+        return "loop: " + guard.reason
+    return None
+
+
+def _engine_checks(nxt, out, deadline, on_token, guard, tracker, gate, decode, fdecode, flow, prefix):
+    """The same checks in the order of NanochatLocal's loop over Engine.generate (engine_order): deadline, on_token,
+    guard, tracker, "not a flow"."""
+    import time
+    if deadline is not None and time.time() >= deadline:
+        return "time"
+    if on_token is not None:
+        on_token(nxt)
+    if guard is not None and guard.push(nxt):
+        return "loop: " + guard.reason
+    tracker.feed(gate.feed(decode(nxt)))
+    if tracker.closed:
+        return "end"
+    if flow and not_a_flow(out, fdecode, prefix):
+        return "not a flow"
+    return None
+
+
+class ToolState:
+    """nanochat Engine.generate's tool state machine for one row: tokens between <|python_start|> and <|python_end|>
+    are an expression; at <|python_end|> calculator(expr) runs and, when it gives a result, <|output_start|> result
+    tokens <|output_end|> are queued in .forced (the decoder uses them instead of sampling). Ids that are None (a
+    tokenizer without these specials) switch it off."""
+
+    def __init__(self, python_start, python_end, output_start, output_end, encode, decode, calculator):
+        self.ps, self.pe, self.os_, self.oe = python_start, python_end, output_start, output_end
+        self.encode, self.decode, self.calculator = encode, decode, calculator
+        self.forced, self.in_block, self.expr = [], False, []
+
+    def feed(self, tok):
+        if self.ps is None or self.pe is None:
+            return
+        if tok == self.ps:
+            self.in_block, self.expr = True, []
+        elif tok == self.pe and self.in_block:
+            self.in_block = False
+            if self.expr:
+                result = self.calculator(self.decode(self.expr))
+                if result is not None:
+                    self.forced += [self.os_] + list(self.encode(str(result))) + [self.oe]
+            self.expr = []
+        elif self.in_block:
+            self.expr.append(tok)
+
+
 def generate(model, prompt_ids, constraint, max_tokens, temperature, top_k, seed, stop_ids, decode, guard=None,
-             first_k=256, flow=False, prefix="", deadline=None):
+             first_k=256, flow=False, prefix="", deadline=None, lookup=0, on_token=None, stats=None,
+             engine_order=False, tools=None, flow_decode=None):
     """Decode one reply with the catalog lock. Returns (ids, stop_reason, n_constrained_steps, n_changed).
     deadline: time.time() after which decoding stops (reason "time"), as in generate_batch; None: no clock.
     decode(token_id) -> text (used to keep the JSON tracker in step). Sampling matches nanochat's Engine.
     flow=True: stop at once (reason "not a flow") when the reply opens with none of REPLY_STARTS (a request it read as
     chat). The first token is NOT forced to '{': that makes the model invent an unrelated flow for a non-task.
-    The lock applies inside the flow JSON only (FlowGate): a plan before "Flow:" is written freely."""
-    import time
+    The lock applies inside the flow JSON only (FlowGate): a plan before "Flow:" is written freely.
+    constraint None: no lock (the plain path). lookup: copy-decoding drafts per check (0 = off, see lookup_k);
+    on_token(id): called for every kept token; stats: dict that gets the copy-decoding counters; engine_order, tools,
+    flow_decode: see decode_loop (the plain path's Engine order and calculator)."""
     import torch
-    from nanochat.engine import KVCache, sample_next_token
-    from nanochat.common import COMPUTE_DTYPE
-    device = model.get_device()
-    m = model.config
-    cache = KVCache(batch_size=1, seq_len=len(prompt_ids) + max_tokens + 1, device=device, dtype=COMPUTE_DTYPE,
-                    num_heads=m.n_kv_head, head_dim=m.n_embd // m.n_head, num_layers=m.n_layer)
-    rng = torch.Generator(device=device)
-    rng.manual_seed(seed)
-    tracker, gate = JsonTracker(), FlowGate()
-    out, reason, n_con, n_changed = [], "max_tokens", 0, 0
     with torch.inference_mode():
-        logits = model.forward(torch.tensor([prompt_ids], dtype=torch.long, device=device), kv_cache=cache)[:, -1, :]
-        for _ in range(max_tokens):
-            if deadline is not None and time.time() >= deadline:
-                reason = "time"
-                break
-            slot = tracker.name_slot() if constraint is not None else None
-            if slot is not None:
-                top = torch.topk(logits[0], min(first_k, logits.size(-1))).indices.tolist()
-                allowed = constraint.allowed(slot, top)
-                if allowed == []:
-                    allowed = constraint.allowed(slot, range(logits.size(-1)))
-                if allowed:                         # None = this slot is not constrained; [] = nothing fits, leave it
-                    n_con += 1
-                    mask = torch.full_like(logits, float("-inf"))
-                    idx = torch.tensor(allowed, device=device)
-                    mask[0, idx] = logits[0, idx]
-                    if int(torch.argmax(logits[0])) not in allowed:
-                        n_changed += 1
-                    logits = mask
-            nxt = int(sample_next_token(logits, rng, temperature, top_k)[0, 0])
-            if nxt in stop_ids:
-                reason = "end"
-                break
-            out.append(nxt)
-            tracker.feed(gate.feed(decode(nxt)))
-            if tracker.closed:          # the flow JSON is complete: whatever the model writes next is thrown away
-                reason = "end"
-                break
-            if flow and not_a_flow(out, decode, prefix):
-                reason = "not a flow"
-                break
-            if guard is not None and guard.push(nxt):
-                reason = "loop: " + guard.reason
-                break
-            logits = model.forward(torch.tensor([[nxt]], dtype=torch.long, device=device), kv_cache=cache)[:, -1, :]
-    return out, reason, n_con, n_changed
+        steps = _TorchSteps(model, prompt_ids, max_tokens, temperature, top_k, seed)
+        return decode_loop(steps, prompt_ids, constraint, max_tokens, stop_ids, decode, guard=guard, first_k=first_k,
+                           flow=flow, prefix=prefix, deadline=deadline, lookup=lookup, on_token=on_token, stats=stats,
+                           engine_order=engine_order, tools=tools, flow_decode=flow_decode)
 
 
 # ---------------------------------------------------------------------------------------------- batched decoding
@@ -411,10 +684,55 @@ def _prefill_from(model, ids, start, K1, V1, prev):
     A v7 model runs its own prefill_from."""
     if hasattr(model, "prefill_from"):
         return model.prefill_from(ids, start, K1, V1, prev)
+    return _chunk_plain(model, list(ids[start:]), start, K1, V1, prev, all_logits=False)
+
+
+def _forward_chunk(model, toks, start, K1, V1, prev):
+    """toks run at positions start.. over a cache K1 / V1 (n_layer, 1, T, H, D) that holds the first start positions;
+    prev (1, 1, C): the normalized embedding of token start - 1 (smear). Writes the chunk's keys / values and returns
+    the logits after EVERY chunk token (n, vocab): the copy-decoding check. Same computation as _prefill_from (v7:
+    GPTv7.prefill_from's, through its _trunk), only the logits of all positions are kept."""
+    if hasattr(model, "forward_chunk"):
+        return model.forward_chunk(toks, start, K1, V1, prev)
+    if hasattr(model, "_trunk") and hasattr(model, "_logits"):
+        return _chunk_v7(model, toks, start, K1, V1, prev)
+    return _chunk_plain(model, toks, start, K1, V1, prev, all_logits=True)[0]
+
+
+def _chunk_v7(model, toks, start, K1, V1, prev):
+    """GPTv7.prefill_from with the logits of every position (training/v7/model.py; same smear, rotary, NoPE layers,
+    output gate, mask and logits through its own helpers)."""
+    import torch
+    dev = K1.device
+    idx = torch.tensor([toks], dtype=torch.long, device=dev)
+    Tn = idx.size(1)
+    end = start + Tn
+    x = _norm(model.transformer.wte(idx).to(model.cos.dtype))
+    shifted = torch.cat([prev.to(x.dtype), x[:, :-1]], 1)
+    gate = model.smear_lambda.to(x.dtype) * torch.sigmoid(model.smear_gate(x[:, :, :24]))
+    x = x + gate * shifted
+    cos, sin = model.cos[:, start:end], model.sin[:, start:end]
+    rowp = torch.arange(start, end, device=dev).view(Tn, 1)
+    cols = torch.arange(end, device=dev).view(1, end)
+    causal = cols <= rowp
+    masks = {}
+
+    def write(i, k, v):
+        K1[i, :, start:end] = k
+        V1[i, :, start:end] = v
+
+    x = model._trunk(x, idx, cos, sin, 1, Tn, write, lambda i: (K1[i, :, :end], V1[i, :, :end]),
+                     lambda w: model._mask(masks, w, causal, rowp - cols, end, (1, 1, Tn, end)))
+    return model._logits(_norm(x))[0]
+
+
+def _chunk_plain(model, toks, start, K1, V1, prev, all_logits):
+    """nanochat GPT (commit 92d63d4) over a chunk at positions start..: returns (logits, normalized embedding of the
+    chunk's last token (1, 1, C)); logits (1, vocab) of the last token, or (n, vocab) of every token (all_logits)."""
     import torch
     import torch.nn.functional as TF
     dev = K1.device
-    idx = torch.tensor([ids[start:]], dtype=torch.long, device=dev)
+    idx = torch.tensor([toks], dtype=torch.long, device=dev)
     Tn = idx.size(1)
     end = start + Tn
     x = _norm(model.transformer.wte(idx).to(model.cos.dtype))
@@ -459,9 +777,10 @@ def _prefill_from(model, ids, start, K1, V1, prev):
             x_back = x
     if x_back is not None:
         x = x - model.backout_lambda.to(x.dtype) * x_back
-    x = _norm(x[:, -1:, :])
+    x = _norm(x if all_logits else x[:, -1:, :])
     logits = model.lm_head(x)[..., :model.config.vocab_size].float()
-    return (15 * torch.tanh(logits / 15))[:, -1, :], new_prev
+    logits = 15 * torch.tanh(logits / 15)
+    return (logits[0] if all_logits else logits[:, -1, :]), new_prev
 
 
 def _common_prefix(a, b):

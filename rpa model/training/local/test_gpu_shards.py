@@ -160,8 +160,10 @@ def test_the_gpus_used():
     assert G.plan(None, {"OOA_GPUS": "2", "CUDA_VISIBLE_DEVICES": "0"}, smi=smi, log=log.append) is None
     assert G.plan(None, {"OOA_GPUS": "2", "CUDA_VISIBLE_DEVICES": ""}, smi=smi, log=log.append) is None
     assert G.plan(None, {"OOA_GPUS": "two"}, smi=smi, log=log.append) is None
-    assert G.split_threads(4, 2) == 2 and G.split_threads(0, 2, cpus=4) == 2 and G.split_threads(1, 2) == 1
-    assert G.split_threads(2, 2) == 1 and G.split_threads(0, 3, cpus=4) == 1
+    assert G.split_threads(4, 2, cpus=4) == 2 and G.split_threads(0, 2, cpus=4) == 2
+    assert G.split_threads(1, 2, cpus=1) == 1 and G.split_threads(0, 3, cpus=4) == 1
+    assert G.split_threads(2, 2, cpus=4) == 2          # Kaggle: round3_run's --threads 2, 4 cores -> 2 per worker
+    assert G.split_threads(8, 2, cpus=4) == 4          # a larger --threads is kept
 
 
 def test_merge_keeps_the_held_answers_first_then_the_rows_order():
@@ -280,6 +282,27 @@ def test_a_session_cut_mid_score_keeps_the_workers_answers_for_any_n():
             assert out.read_bytes() == ref and not sd.exists() and len(res) == 11
             ran = [json.loads(l) for l in log.read_text().splitlines()]
             assert sum(r["n"] for r in ran) == 5                        # only the 5 never answered were left to answer
+
+
+def test_a_worker_file_cut_mid_write_is_reported_and_the_answer_file_is_atomic():
+    rows = _rows(4)
+    ids = [r[0] for r in rows]
+    with tempfile.TemporaryDirectory() as t:
+        out = Path(t) / "s.json"
+        sig = {"mode": "score"}
+        sd = G.shard_dir(out)
+        sd.mkdir()
+        (sd / G.SIG_FILE).write_text(json.dumps(sig), encoding="utf-8")
+        (sd / "answers_0.json").write_text(json.dumps({ids[0]: {"x": 0}, ids[2]: {"x": 2}}, indent=1)[:-5],
+                                           encoding="utf-8")
+        (sd / "answers_1.json").write_text(json.dumps({ids[1]: {"x": 1}}, indent=1), encoding="utf-8")
+        log = []
+        res = G.fold(out, rows, sig, log=log.append)
+        assert list(res) == [ids[1]] and any("answers_0.json could not be read" in m for m in log)
+        # eval_pc's scorer replaces its answer file in one step (same text as before), no temp file left behind
+        E.save_answers(out, {"a": {"x": 1}})
+        assert out.read_text(encoding="utf-8") == json.dumps({"a": {"x": 1}}, indent=1)
+        assert sorted(p.name for p in Path(t).iterdir()) == ["s.json"]
 
 
 def test_answers_of_another_scoring_are_not_folded():

@@ -20,6 +20,15 @@ sampling (make_rft_data --minutes) is split over sessions (the minutes already s
 local_run/round3/3c/rft_progress.json). Exit codes: 0 done (or stopped by --until), 1 stopped (see the message),
 3 the time budget.
 
+Two GPUs (Kaggle's T4 x2; --gpus auto|N, default auto): auto uses every GPU that runs a small computation, at most 2
+(a check in a child process); the run then sets OOA_GPUS=N for its steps, so train_pc trains each chunk on N GPUs
+(torch.distributed.run) and eval_pc / round3_suite / score_split score with one process per GPU. One GPU found (or
+--gpus 1, a CPU, Windows): OOA_GPUS is not set and every step runs exactly as on the PC. train_pc and the scorers fall
+back to one GPU by themselves when several fail (a training run that went back to one GPU, train_pc state
+"gpus_fallback", is then budgeted at one GPU's chunk time: train_gpus). With N GPUs a step that uses them all (training chunks, eval_pc /
+split / suite scoring) is estimated at its one-GPU time / GPU_SPEEDUP until it was measured on N GPUs; timings.json
+keeps such times under "<step>@<N>gpus" (with "gpus": N), so one-GPU and N-GPU times never mix.
+
 Precision: a GPU without bfloat16 (P100, T4) gets OOA_DTYPE / NANOCHAT_DTYPE = float32 (v7 overflows in float16);
 --dtype sets it by hand. A GPU below capability 7.5 (P100) trains with train_pc --no-compile. A SIGTERM (the
 notebook's hard time limit) ends the running step too and stops with exit code 3. Without a GPU the run stops unless --allow-cpu (the PC kit's -CpuOnly).
@@ -71,7 +80,22 @@ LOOP_SEED = 2026                   # make_rft_data --seed of 3c-1; round n sampl
 LOOP_CURRICULUM = {2: "1:0.5,2:0.5", 3: "1:0.4,2:0.4,3:0.2"}   # the plan's easy-to-hard prompt mix per round
 MAX_EXTRA_ROUNDS = 2
 L = "training/local/"
-CLEAN_ENV = ("OOA_INT8", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP")
+CLEAN_ENV = ("OOA_INT8", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP", "OOA_GPUS")   # OOA_GPUS: set by setup()
+GPU_SPEEDUP = 1.7                  # assumed speed-up of a step on 2+ GPUs until it was measured on them
+AUTO_GPUS = 2                      # --gpus auto: at most this many
+GPU_CHECK_MARK = "OOA_GPU_CHECK "
+
+
+def parallel_step(key):
+    """Steps that use every GPU (OOA_GPUS): training chunks and the eval_pc.run_scoring scorings (3a's eval_pc,
+    the split test, the eval suite). The oracle diagnostic (score_split --oracle) scores on one GPU."""
+    k = str(key)
+    return k == "train_chunk" or k.startswith("train_chunk:") or k in ("eval3a", "split", "suite")
+
+
+def gpu_key(key, gpus):
+    """timings.json key of a step's measured time: the key itself on one GPU, "<key>@<n>gpus" on n."""
+    return key if gpus <= 1 or not parallel_step(key) else f"{key}@{gpus}gpus"
 
 
 class Stop(Exception):
@@ -390,8 +414,9 @@ class Budget:
     """--hours: the session's end. need() stops before a step that does not fit; record() keeps measured minutes
     (timings.json, a running mean) so the next estimate of that step is the PC's or the notebook's own."""
 
-    def __init__(self, hours, reserve, path, clock=time.time):
+    def __init__(self, hours, reserve, path, clock=time.time, gpus=1):
         self.clock = clock
+        self.gpus = int(gpus)
         self.end = clock() + float(hours) * 3600 if hours else None
         self.reserve = float(reserve)
         self.path = Path(path)
@@ -405,26 +430,57 @@ class Budget:
         """Minutes left for work (the reserve kept back); a large number without a budget."""
         return 1e9 if self.end is None else (self.end - self.clock()) / 60 - self.reserve
 
-    def est(self, key, default=None):
+    def measured(self, key):
         t = self.t.get(key)
         if isinstance(t, dict) and isinstance(t.get("minutes"), (int, float)):
             return float(t["minutes"])
-        return float(EST.get(key, 5) if default is None else default)
+        return None
+
+    def est1(self, key, default=None):
+        """The one-GPU estimate: measured on one GPU, else default, else EST."""
+        m = self.measured(key)
+        return m if m is not None else float(EST.get(key, 5) if default is None else default)
+
+    def est(self, key, default=None, gpus=None):
+        """Minutes a step is expected to take here. On several GPUs a step that uses them (parallel_step): its time
+        measured on as many GPUs, else the one-GPU estimate / GPU_SPEEDUP. gpus: the GPUs the step will really use
+        (default: the run's; 1 for training chunks after train_pc went back to one GPU)."""
+        g = self.gpus if gpus is None else int(gpus)
+        if g > 1 and parallel_step(key):
+            m = self.measured(gpu_key(key, g))
+            return m if m is not None else self.est1(key, default) / GPU_SPEEDUP
+        return self.est1(key, default)
 
     def need(self, where, minutes):
         if self.end is not None and self.room() < minutes:
             raise BudgetStop(where)
 
-    def record(self, key, minutes):
+    def record(self, key, minutes, gpus=None):
+        """gpus: the GPUs the step ran on (default: the run's); a parallel step's time on several GPUs is kept apart
+        (gpu_key, with "gpus")."""
+        g = self.gpus if gpus is None else int(gpus)
+        key = gpu_key(key, g)
         t = self.t.get(key) if isinstance(self.t.get(key), dict) else {}
         n = min(int(t.get("n") or 0), 4)
         m = float(t.get("minutes") or 0)
         self.t[key] = {"minutes": round((m * n + float(minutes)) / (n + 1), 2), "n": n + 1,
                        "last": round(float(minutes), 2), "time": now_s()}
+        if key.endswith("gpus"):
+            self.t[key]["gpus"] = g
         try:
             write_json(self.path, self.t)
         except OSError:
             pass
+
+
+def train_gpus(gpus, run_dir, argv=()):
+    """The GPUs train_pc's next chunk will use: the run's, except 1 when the run's state (run_dir/state.json) says it
+    went back to one GPU (train_pc state "gpus_fallback": it stays on one GPU, in later sessions too). A --restart
+    starts a fresh state (no fallback)."""
+    if int(gpus) <= 1 or "--restart" in list(argv):
+        return int(gpus)
+    st = read_json(Path(run_dir) / "state.json")
+    return 1 if isinstance(st, dict) and st.get("gpus_fallback") else int(gpus)
 
 
 class Watch:
@@ -439,17 +495,25 @@ class Watch:
 
 
 class TrainWatch(Watch):
-    """train_pc: measured chunk times; a stop only in the pause between two saved chunks (OOA_CHUNK_PAUSE)."""
+    """train_pc: measured chunk times (kept under the GPUs the chunk trained on: its header ends with " on N GPUs"
+    when several); a stop only in the pause between two saved chunks (OOA_CHUNK_PAUSE), when the next chunk, on the
+    GPUs the last one used (one after train_pc went back to one GPU: it stays there), would not fit.
+    world: the GPUs expected before the first chunk header (train(): the run's, 1 after a fallback)."""
 
-    def __init__(self, budget, key):
+    def __init__(self, budget, key, world=None):
         self.b, self.key = budget, key
+        self.world = budget.gpus if world is None else int(world)
 
     def on_line(self, line):
+        h = re.match(r"\s*== chunk \d+/\d+:", line)
+        if h:
+            w = re.search(r" on (\d+) GPUs\s*$", line)
+            self.world = int(w.group(1)) if w else 1
         m = re.search(r"chunk \d+ saved \((\d+) min\)", line)
         if m:
-            self.b.record(self.key, max(1.0, float(m.group(1))))
+            self.b.record(self.key, max(1.0, float(m.group(1))), gpus=self.world)
         if "cooling down" in line and "before the next chunk" in line:
-            return self.b.on and self.b.room() < self.b.est(self.key, EST["train_chunk"]) + EST["pack"]
+            return self.b.on and self.b.room() < self.b.est(self.key, EST["train_chunk"], gpus=self.world) + EST["pack"]
         return False
 
 
@@ -521,8 +585,47 @@ def real_exec(cmd, env, cwd, log_path, watch):
             fo.close()
 
 
+def descendants(pid):
+    """Processes started below pid (Linux /proc; [] elsewhere). torch.distributed.run starts each GPU's process in a
+    session of its own, so ending a step's process group alone could leave them running."""
+    kids = {}
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return []
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text(encoding="utf-8", errors="replace")
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(d.name))
+    out, todo = [], list(kids.get(pid, []))
+    while todo:
+        q = todo.pop(0)
+        if q not in out:
+            out.append(q)
+            todo += kids.get(q, [])
+    return out
+
+
 def _end(pr):
+    """End a step: SIGTERM to its process group (SIGKILL after 60 s), then SIGKILL to whatever of its process tree
+    (taken first: ranks / scoring workers in sessions of their own) still runs."""
     import signal
+    tree = descendants(pr.pid) if os.name == "posix" else []
+    try:
+        _end_group(pr, signal)
+    finally:
+        for q in tree:
+            try:
+                os.kill(q, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _end_group(pr, signal):
     try:
         if os.name == "posix":
             os.killpg(pr.pid, signal.SIGTERM)
@@ -555,6 +658,92 @@ def gpu_info():
         name = r.stdout.strip().splitlines()[0] if r.returncode == 0 and r.stdout.strip() else ""
         return bool(name), name, None
     return False, "", None
+
+
+GPU_CHECK = r"""
+import json
+out = {"count": 0, "ok": [], "bad": {}}
+try:
+    import torch
+    out["count"] = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    for i in range(out["count"]):
+        try:
+            x = torch.arange(64, dtype=torch.float32, device="cuda:%d" % i)
+            float((x @ x).item())
+            out["ok"].append(i)
+        except Exception as e:
+            out["bad"][str(i)] = "%s: %s" % (type(e).__name__, (str(e).strip().splitlines() or [""])[0][:160])
+except Exception as e:
+    out["error"] = "%s: %s" % (type(e).__name__, str(e)[:160])
+print("OOA_GPU_CHECK " + json.dumps(out), flush=True)
+"""
+
+
+def parse_gpu_check(text):
+    """The GPU check's result ({"count", "ok": [working indices], "bad": {index: error}}) from its output, or None."""
+    for line in reversed((text or "").splitlines()):
+        if line.startswith(GPU_CHECK_MARK):
+            try:
+                r = json.loads(line[len(GPU_CHECK_MARK):])
+            except ValueError:
+                return None
+            return r if isinstance(r, dict) and isinstance(r.get("ok"), list) else None
+    return None
+
+
+def check_gpus(py=None, timeout=180):
+    """The CUDA GPUs here and which of them run a small computation. One GPU or none (torch here, in this process,
+    where gpu_info already imported it): no child process. Several: each is tried in a child process (this one keeps
+    no CUDA memory on them). -> the result dict, or None when the check could not run."""
+    try:
+        import torch
+        n = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if n < 2:
+            return {"count": n, "ok": list(range(n)), "bad": {}}
+    except Exception:                                  # noqa: BLE001  (the child process tells)
+        pass
+    try:
+        r = subprocess.run([py or sys.executable, "-c", GPU_CHECK], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_gpu_check(r.stdout)
+
+
+def gpus_arg(v):
+    v = str(v).strip().lower()
+    if v == "auto":
+        return v
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"auto or a number of GPUs, not {v!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"at least 1, not {n}")
+    return n
+
+
+def plan_gpus(flag, has_gpu, check, windows=(os.name == "nt")):
+    """--gpus -> (GPUs the run's steps use, why only one). auto: every GPU that works, at most AUTO_GPUS; N: at most
+    N of them. One when asked for one, without a GPU, on Windows (training needs NCCL), or when the check finds fewer
+    than 2 working GPUs (or cannot run)."""
+    want = AUTO_GPUS if flag in (None, "auto") else int(flag)
+    if want <= 1:
+        return 1, "--gpus 1"
+    if not has_gpu:
+        return 1, "no GPU"
+    if windows:
+        return 1, "Windows: one GPU"
+    r = check()
+    if not r:
+        return 1, "the GPU check could not run"
+    ok = [i for i in r.get("ok") or [] if isinstance(i, int)]
+    if len(ok) < 2:
+        bad = "; ".join(f"GPU {k}: {v}" for k, v in sorted((r.get("bad") or {}).items()))
+        why = f"{int(r.get('count') or 0)} GPU(s) here, {len(ok)} working" + (f" ({bad})" if bad else "")
+        return 1, why + (f"; {r['error']}" if r.get("error") else "")
+    if ok != list(range(len(ok))):          # the steps use the first GPUs (CUDA order): a gap means a broken one first
+        return 1, f"GPU(s) {sorted(set(range(int(r.get('count') or 0))) - set(ok))} do not work: one GPU"
+    return min(want, len(ok)), ""
 
 
 def pick_dtype(flag, has_gpu, cap):
@@ -626,7 +815,7 @@ def busy_processes():
 class Run:
     """RUN_ROUND3.ps1's stage logic. exec_fn(cmd, env, cwd, log_path, watch) runs one python step (tests stub it)."""
 
-    def __init__(self, a, exec_fn=real_exec, clock=time.time, gpu=None, here=None):
+    def __init__(self, a, exec_fn=real_exec, clock=time.time, gpu=None, here=None, gpu_check=None):
         self.a = a
         self.exec_fn = exec_fn
         self.root = Path(a.root).resolve()
@@ -645,6 +834,8 @@ class Run:
         self.py = a.python or sys.executable
         self.budget = Budget(a.hours, a.reserve_minutes, self.r3 / "timings.json", clock)
         self.gpu = gpu
+        self.gpu_check = gpu_check or (lambda: check_gpus(self.py))
+        self.gpus = 1
         self.has_gpu = False
         self.env = {}
         if a.my_requests:
@@ -812,12 +1003,13 @@ class Run:
         """One train_pc run (its check came before). Under a budget it starts only when a chunk fits, and stops
         in the pause after a saved chunk when the next one would not fit. -> exit code."""
         key = f"train_chunk:{recipe}"
-        est = self.budget.est(key, self.budget.est("train_chunk"))
+        world = train_gpus(self.budget.gpus, run_dir, argv)
+        est = self.budget.est(key, self.budget.est1("train_chunk"), gpus=world)
         self.budget.need(where, est + EST["pack"])
         env = {}
         if self.budget.on and not float(self.env.get("OOA_CHUNK_PAUSE") or 0):
             env["OOA_CHUNK_PAUSE"] = "15"              # the pause between chunks is the safe point to stop
-        rc = self.py_run(log_name, argv, env=env, watch=TrainWatch(self.budget, key))
+        rc = self.py_run(log_name, argv, env=env, watch=TrainWatch(self.budget, key, world))
         if rc == KILLED:
             raise BudgetStop(where)
         return rc
@@ -939,6 +1131,13 @@ class Run:
         log(f"GPU: {name} (capability {cap})" if self.has_gpu else
             f"CPU only ({os.cpu_count()} CPU threads): data about 1-2 h, training about 1-3 DAYS, scoring 6-10 h.")
         log(f"precision: {dtype or 'the tools choose (bfloat16 on this GPU, float32 on a CPU)'}")
+        self.gpus, why = plan_gpus(getattr(a, "gpus", "auto"), self.has_gpu, self.gpu_check)
+        self.budget.gpus = self.gpus
+        if self.gpus > 1:
+            log(f"GPUs: {self.gpus} (training and scoring use {'both' if self.gpus == 2 else 'all of them'}; "
+                f"OOA_GPUS={self.gpus}; estimates of not yet measured steps on them: one-GPU time / {GPU_SPEEDUP})")
+        elif self.has_gpu:
+            log(f"GPUs: 1 ({why})")
         log(f"folder: {rpa}")
         log(f"your own requests (my_requests.jsonl, scored only, never trained on): {self.mine or 'none'}")
         if self.budget.on:
@@ -957,9 +1156,13 @@ class Run:
             f.write(f"== {now_s()} (round3_run.py, {sys.platform})\n")
             f.write(f"GPU: {name} capability {cap}\n" if self.has_gpu else f"no GPU: CPU only ({os.cpu_count()})\n")
             f.write(f"dtype: {dtype or 'auto'}; hours: {a.hours}\n")
+            if self.gpus > 1:
+                f.write(f"GPUs: {self.gpus}\n")
         self.env = {"PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1", "OOA_REFINE": "1", "OOA_HINTS": "1",
                     "OOA_GRAPH": "1", "OOA_EVAL_MODE": "auto", "OOA_STEADY": "1",
                     "OOA_CHUNK_PAUSE": "120" if (a.cool and self.has_gpu) else "0"}
+        if self.gpus > 1:
+            self.env["OOA_GPUS"] = str(self.gpus)      # train_pc --gpus auto and eval_pc.run_scoring read it
         if dtype:
             self.env["OOA_DTYPE"] = dtype
             self.env["NANOCHAT_DTYPE"] = dtype
@@ -1982,6 +2185,8 @@ def build_parser():
                     help="OOA_DTYPE / NANOCHAT_DTYPE for the steps (auto: float32 on a GPU without bfloat16)")
     ap.add_argument("--hours", type=float, default=None, help="time budget of this session (exit 3 when it ends)")
     ap.add_argument("--reserve-minutes", type=float, default=10, help="kept back from --hours (packing, saving)")
+    ap.add_argument("--gpus", default="auto", type=gpus_arg,
+                    help="GPUs the steps use: auto (every working GPU, at most 2) or N; one: exactly as on the PC")
     ap.add_argument("--cool", action="store_true", help="the PC kit's safe-mode cool-down pauses (off here)")
     ap.add_argument("--wheels", default="", help="a folder of wheel files: missing modules are installed from it "
                     "(pip --no-index)")
@@ -2030,14 +2235,14 @@ def ensure_modules(rpa, wheels, py=None):
                    "them.")
 
 
-def main(argv=None, exec_fn=real_exec, clock=time.time, gpu=None, here=None, check_modules=True):
+def main(argv=None, exec_fn=real_exec, clock=time.time, gpu=None, here=None, check_modules=True, gpu_check=None):
     a = build_parser().parse_args(argv)
     if exec_fn is real_exec and os.name == "posix" and threading.current_thread() is threading.main_thread():
         import signal
         signal.signal(signal.SIGTERM, on_sigterm)
     r = None
     try:
-        r = Run(a, exec_fn=exec_fn, clock=clock, gpu=gpu, here=here)
+        r = Run(a, exec_fn=exec_fn, clock=clock, gpu=gpu, here=here, gpu_check=gpu_check)
         if check_modules:
             ensure_modules(r.rpa, a.wheels, a.python or None)
         return r.run()

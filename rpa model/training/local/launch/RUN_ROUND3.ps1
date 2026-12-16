@@ -54,7 +54,8 @@ param(
     [switch]$SkipSelfCheck,      # no self-check install gate (the self-check stays off)
     [switch]$ForceSelfCheck,     # run the self-check install gate even when the probes stage's retry probe said kill
     [switch]$FullSpeed,          # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
-    [switch]$CpuOnly             # a PC without an NVIDIA GPU: everything on the CPU (training takes 1-3 days, not 2 h)
+    [switch]$CpuOnly,            # a PC without an NVIDIA GPU: everything on the CPU (training takes 1-3 days, not 2 h)
+    [int]$Gpus = 1               # 2+: the scoring runs one process per GPU (training stays on one GPU: Windows has no NCCL)
 )
 $ErrorActionPreference = "Continue"
 $Stages = @("3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final")
@@ -454,6 +455,8 @@ $env:OOA_REFINE = "1"; $env:OOA_HINTS = "1"; $env:OOA_GRAPH = "1"
 $env:OOA_EVAL_MODE = "auto"          # score exactly what the app does (plan + step builder on long requests)
 Remove-Item Env:OOA_INT8, Env:OOA_SEED_OFFSET, Env:OOA_SPLIT, Env:OOA_STEP -ErrorAction SilentlyContinue
 $env:OOA_STEADY = "1"                # every scoring in this kit without wall-clock limits
+# -Gpus N: OOA_GPUS for the steps (eval_pc / round3_suite / score_split split the scoring over the GPUs); 1: as before
+if ($Gpus -gt 1 -and $script:HasGpu) { $env:OOA_GPUS = "$Gpus" } else { Remove-Item Env:OOA_GPUS -ErrorAction SilentlyContinue }
 # steady double scoring: no wall-clock limits, two runs with other seeds, a margin in both
 function Eval-Args([string]$state) {
     $a = @("training\local\eval_pc.py", "--run-state", $state, "--per-set", "0", "--minutes", $Minutes,

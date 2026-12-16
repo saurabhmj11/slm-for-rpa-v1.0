@@ -1091,6 +1091,185 @@ def test_the_runner_is_in_the_kit():
     assert "drive.google" not in src.lower() and "/Users/" not in src.replace("C:\\Users\\owner", "")
 
 
+# ------------------------------------------------------------------------------------------------ two GPUs
+TWO = {"count": 2, "ok": [0, 1], "bad": {}}
+
+
+def test_plan_gpus_auto_n_and_every_reason_for_one():
+    called = []
+
+    def chk(r):
+        return lambda: called.append(1) or r
+    assert R.plan_gpus("auto", True, chk(TWO), windows=False) == (2, "")
+    assert R.plan_gpus(2, True, chk(TWO), windows=False) == (2, "")
+    assert R.plan_gpus("auto", True, chk({"count": 4, "ok": [0, 1, 2, 3], "bad": {}}), windows=False)[0] == 2
+    assert R.plan_gpus(3, True, chk({"count": 4, "ok": [0, 1, 2, 3], "bad": {}}), windows=False)[0] == 3
+    called.clear()
+    assert R.plan_gpus(1, True, chk(TWO), windows=False)[0] == 1 and not called     # --gpus 1: never checked
+    assert R.plan_gpus("auto", False, chk(TWO), windows=False)[0] == 1 and not called
+    assert R.plan_gpus("auto", True, chk(TWO), windows=True)[0] == 1 and not called
+    n, why = R.plan_gpus("auto", True, chk({"count": 2, "ok": [0], "bad": {"1": "RuntimeError: no kernel"}}),
+                         windows=False)
+    assert n == 1 and "1 working" in why and "no kernel" in why
+    assert R.plan_gpus("auto", True, chk({"count": 1, "ok": [0], "bad": {}}), windows=False) == \
+        (1, "1 GPU(s) here, 1 working")
+    assert R.plan_gpus("auto", True, chk(None), windows=False) == (1, "the GPU check could not run")
+    assert R.plan_gpus("auto", True, chk({"count": 3, "ok": [1, 2], "bad": {"0": "x"}}), windows=False)[0] == 1
+    assert R.gpus_arg("AUTO") == "auto" and R.gpus_arg("2") == 2
+    for bad in ("0", "two"):
+        try:
+            R.gpus_arg(bad)
+            raise AssertionError(bad)
+        except R.argparse.ArgumentTypeError:
+            pass
+    assert R.build_parser().parse_args(["--root", "x"]).gpus == "auto"
+    assert R.build_parser().parse_args(["--root", "x", "--gpus", "2"]).gpus == 2
+
+
+def test_the_gpu_check_child_and_its_output():
+    assert R.parse_gpu_check("noise\nOOA_GPU_CHECK " + json.dumps(TWO) + "\n") == TWO
+    assert R.parse_gpu_check("OOA_GPU_CHECK {bad") is None and R.parse_gpu_check("") is None
+    r = R.check_gpus(sys.executable, timeout=120)          # no torch / no GPU here: a result all the same
+    assert r is not None and isinstance(r["ok"], list)
+    compile(R.GPU_CHECK, "gpu_check", "exec")
+
+
+def _envs_by_call(fake):
+    return [(Path(c[0]).name, e) for c, e in zip(fake.calls, fake.envs)]
+
+
+def test_two_gpus_set_ooa_gpus_for_every_step_and_the_calls_stay_the_same():
+    """--gpus auto on a 2-GPU machine: OOA_GPUS=2 in every step's environment (train_pc and every scorer read it),
+    the argv of every call exactly as on one GPU; one working GPU, --gpus 1 or an OOA_GPUS from outside on one GPU:
+    no OOA_GPUS at all (the PC's steps)."""
+    old = os.environ.get("OOA_GPUS")
+    os.environ["OOA_GPUS"] = "2"               # from outside: the runner owns it
+    try:
+        runs = {}
+        for name, args, chk in (("two", (), lambda: TWO), ("one", (), lambda: {"count": 2, "ok": [0], "bad": {}}),
+                                ("flag1", ("--gpus", "1"), None)):
+            with tempfile.TemporaryDirectory() as t:
+                root, kit = fresh_pc(t)
+                fake = Fake()
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = R.main(["--root", str(root)] + list(args), exec_fn=fake, clock=fake.clock, gpu=GPU,
+                                here=kit, check_modules=False,
+                                gpu_check=chk or (lambda: (_ for _ in ()).throw(AssertionError("checked"))))
+                out = buf.getvalue()
+                assert rc == 0, out[-2000:]
+                calls = [[c.replace(t, "<T>") for c in call] for call in fake.calls]
+                runs[name] = (fake, out, R.read_text(Path(t) / "round3_results" / "system_info.txt"), calls)
+        f2, out2, si2, c2 = runs["two"]
+        assert "GPUs: 2 (training and scoring use both" in out2 and "GPUs: 2" in si2
+        assert all(e.get("OOA_GPUS") == "2" for _n, e in _envs_by_call(f2))
+        names = {n for n, _e in _envs_by_call(f2)}
+        assert {"train_pc.py", "eval_pc.py", "score_split.py", "round3_suite.py"} <= names
+        for name in ("one", "flag1"):
+            f1, out1, si1, c1 = runs[name]
+            assert all("OOA_GPUS" not in e for _n, e in _envs_by_call(f1)), name
+            assert c1 == c2, name                               # the same steps with the same argv
+            assert "GPUs: 2" not in si1
+        assert "GPUs: 1 (2 GPU(s) here, 1 working)" in runs["one"][1]
+        assert "GPUs: 1 (--gpus 1)" in runs["flag1"][1]
+    finally:
+        if old is None:
+            os.environ.pop("OOA_GPUS", None)
+        else:
+            os.environ["OOA_GPUS"] = old
+
+
+def test_two_gpu_estimates_are_scaled_and_their_times_kept_apart():
+    with tempfile.TemporaryDirectory() as t:
+        tf = Path(t) / "timings.json"
+        b1 = R.Budget(1, 0, tf)
+        b1.record("train_chunk:4jobs", 100)
+        b1.record("dpo", 60)
+        tim = R.read_json(tf)
+        assert set(tim) == {"train_chunk:4jobs", "dpo"} and "gpus" not in tim["train_chunk:4jobs"]   # one GPU: as before
+        b2 = R.Budget(1, 0, tf, gpus=2)
+        assert abs(b2.est("train_chunk:4jobs") - 100 / R.GPU_SPEEDUP) < 1e-9      # one-GPU time / 1.7
+        assert abs(b2.est("suite") - 5 / R.GPU_SPEEDUP) < 1e-9                    # no EST: 5 min
+        assert abs(b2.est("eval3a") - R.EST["eval3a"] / R.GPU_SPEEDUP) < 1e-9
+        assert b2.est("dpo") == 60 and b2.est("oracle") == R.EST["oracle"] and b2.est("rft_probe") == R.EST["rft_probe"]
+        assert abs(b2.est("train_chunk:new", b2.est1("train_chunk")) - R.EST["train_chunk"] / R.GPU_SPEEDUP) < 1e-9
+        b2.record("train_chunk:4jobs", 50)
+        b2.record("dpo", 60)
+        tim = R.read_json(tf)
+        assert tim["train_chunk:4jobs"]["minutes"] == 100 and tim["train_chunk:4jobs@2gpus"]["gpus"] == 2
+        assert tim["train_chunk:4jobs@2gpus"]["minutes"] == 50 and tim["dpo"]["n"] == 2
+        assert b2.est("train_chunk:4jobs") == 50 and R.Budget(1, 0, tf).est("train_chunk:4jobs") == 100
+        # train_pc's chunk header names the GPUs the chunk trained on (a fallback to one GPU is kept as one GPU's)
+        w = R.TrainWatch(b2, "train_chunk:3jobs")
+        w.on_line("== chunk 1/4: 500 steps, lr 0.020 -> 0.010 (10:00) on 2 GPUs\n")
+        w.on_line("   chunk 1 saved (40 min); about 2.0 h to go\n")
+        w.on_line("== chunk 2/4: 500 steps, lr 0.020 -> 0.010 (10:40)\n")
+        w.on_line("   chunk 2 saved (70 min); about 1.2 h to go\n")
+        tim = R.read_json(tf)
+        assert tim["train_chunk:3jobs@2gpus"]["minutes"] == 40 and tim["train_chunk:3jobs"]["minutes"] == 70
+
+
+def test_after_a_fallback_to_one_gpu_training_is_budgeted_at_one_gpus_time():
+    """train_pc went back to one GPU (state "gpus_fallback"): the start check and the stop between chunks use the
+    one-GPU chunk time, never the 2-GPU estimate (else a chunk starts without room and is cut unsaved)."""
+    with tempfile.TemporaryDirectory() as t:
+        tf, run = Path(t) / "timings.json", Path(t) / "run"
+        clock = [0.0]
+        b = R.Budget(10, 10, tf, clock=lambda: clock[0], gpus=2)
+        w = R.TrainWatch(b, "train_chunk:3jobs", R.train_gpus(2, run))
+        assert w.world == 2 and R.train_gpus(1, run) == 1
+        w.on_line("== chunk 3/6: 250 steps, lr 0.800 -> 0.080 (10:00)\n")        # a fallback chunk: no "on N GPUs"
+        w.on_line("   chunk 3 saved (60 min); about 3.0 h to go\n")
+        assert R.read_json(tf) == {"train_chunk:3jobs": R.read_json(tf)["train_chunk:3jobs"]}
+        assert b.est("train_chunk:3jobs", R.EST["train_chunk"]) < 40               # the 2-GPU guess (60 / 1.7)
+        assert b.est("train_chunk:3jobs", R.EST["train_chunk"], gpus=1) == 60
+        clock[0] = (10 * 60 - 10 - 50) * 60                    # 50 min of room: a 2-GPU guess fits, 60 min do not
+        assert w.on_line("   cooling down 15 s before the next chunk\n") is True
+        # the next session: train() reads the run's state and starts at one GPU's time
+        run.mkdir()
+        R.write_json(run / "state.json", {"done": 3, "gpus_fallback": {"chunk": 2, "gpus": 2, "confirmed": True}})
+        assert R.train_gpus(2, run) == 1 and R.train_gpus(2, run, ["--restart"]) == 2
+        w2 = R.TrainWatch(b, "train_chunk:3jobs", R.train_gpus(2, run))
+        assert w2.world == 1 and w2.on_line("   cooling down 15 s before the next chunk\n") is True
+        R.write_json(run / "state.json", {"done": 3})
+        assert R.train_gpus(2, run) == 2
+        # a 2-GPU chunk keeps the 2-GPU estimate
+        w3 = R.TrainWatch(b, "train_chunk:3jobs")
+        w3.on_line("== chunk 4/6: 250 steps, lr 0.800 -> 0.080 (11:00) on 2 GPUs\n")
+        assert w3.world == 2 and w3.on_line("   cooling down 15 s before the next chunk\n") is False
+
+
+def test_a_stopped_step_ends_its_ranks_in_sessions_of_their_own():
+    """_end (the budget's stop, a SIGTERM): the step's process group and every process below it, also one in a
+    session of its own (as torch.distributed.run starts each GPU's process)."""
+    if os.name != "posix":
+        return
+    with tempfile.TemporaryDirectory() as t:
+        pidf = Path(t) / "rank.pid"
+        child = ("import subprocess, sys, time\n"
+                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)\n"
+                 f"open({str(pidf)!r}, 'w').write(str(p.pid))\n"
+                 "time.sleep(120)\n")
+        import subprocess
+        pr = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
+        import time
+        for _ in range(100):
+            if pidf.exists() and pidf.read_text():
+                break
+            time.sleep(0.1)
+        rank = int(pidf.read_text())
+        assert rank in R.descendants(pr.pid)
+        R._end(pr)
+        time.sleep(0.5)
+        try:
+            os.waitpid(rank, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        alive = Path(f"/proc/{rank}").exists() and "Z" not in \
+            (Path(f"/proc/{rank}/stat").read_text().split(")")[-1].split()[0] if Path(f"/proc/{rank}").exists() else "Z")
+        assert not alive and pr.poll() is not None
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

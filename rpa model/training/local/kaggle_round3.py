@@ -21,6 +21,11 @@ data steps and the score caches compare sizes and times (file_sig), and a lost t
 Time: a session ends at 12 h, or earlier when the week's GPU quota runs out (cell 1's GPU_HOURS_LEFT); the run gets
 that time minus the save's half hour, and the run cell stops it at the end of it even if a step overruns.
 
+Two GPUs (GPU T4 x2): cell 1 tries a small computation on each GPU and records how many work (at most 2); the run
+cell passes that as round3_run.py --gpus (training and scoring then use both; round3_run checks again, and its steps
+fall back to one GPU by themselves). The hard stop ends the run's process group and then every process still
+running in the v7 folder (stray_processes: the GPUs' training processes and the scoring workers included).
+
     python kaggle_round3.py check [--quota Q] | restore | run [--hours H] [--quota Q] [--extra "..."] | save | status
     python kaggle_round3.py unpack --work round3_work --kit V7     (on the PC: a Kaggle state over the v7 folder)
 Test overrides: KAGGLE_INPUT_DIR, KAGGLE_WORKING_DIR (the /kaggle paths), OOA_KAGGLE_SESSION_HOURS."""
@@ -401,16 +406,33 @@ def gpu_info():
     return torch.cuda.get_device_name(0), tuple(torch.cuda.get_device_capability(0)), torch.cuda.device_count()
 
 
-def gpu_works():
-    """None when a small computation runs on the GPU, else the error: a PyTorch build without kernels for this GPU
-    (newer builds dropped the P100's capability 6.0) fails here, not hours later in training."""
+def gpu_works(device="cuda"):
+    """None when a small computation runs on the GPU (device: "cuda" or "cuda:<k>"), else the error: a PyTorch build
+    without kernels for this GPU (newer builds dropped the P100's capability 6.0) fails here, not hours later."""
     try:
         import torch
-        x = torch.arange(64, dtype=torch.float32, device="cuda")
+        x = torch.arange(64, dtype=torch.float32, device=device)
         float((x @ x).item())
         return None
     except Exception as e:                            # noqa: BLE001
         return f"{type(e).__name__}: {str(e).strip().splitlines()[0][:200] if str(e).strip() else ''}"
+
+
+MAX_GPUS = 2                         # the run uses at most this many (Kaggle's T4 x2)
+
+
+def gpus_to_use(count, works):
+    """(GPUs the run uses, what to say): every GPU that works, at most MAX_GPUS, counted from the first (the steps
+    use the first GPUs). works(k) -> None when GPU k runs a small computation, else the error."""
+    if count < 2:
+        return 1, "the run uses one" + ("; GPU T4 x2 gives it a second GPU, about 1.7x faster" if count == 1 else "")
+    n = 0
+    while n < min(count, MAX_GPUS):
+        bad = works(n)
+        if bad:
+            return max(1, n), f"the run uses one: GPU {n} does not run ({bad})"
+        n += 1
+    return n, "the run uses both: training and scoring" if n == 2 else f"the run uses {n}"
 
 
 def pick_dtype(cap):
@@ -463,8 +485,9 @@ def cell_check(hours=11, need_gpu=True, quota_hours=None):
             raise RuntimeError(msg)
         log(msg)
     dtype = pick_dtype(g[1] if g else None)
+    gpus, use = gpus_to_use(g[2], lambda k: bad if k == 0 else gpu_works(f"cuda:{k}")) if g else (1, "")
     if g:
-        log(f"GPU: {g[0]} (capability {g[1][0]}.{g[1][1]}, {g[2]} GPU(s); the run uses one) -> {dtype}"
+        log(f"GPU: {g[0]} (capability {g[1][0]}.{g[1][1]}, {g[2]} GPU(s); {use}) -> {dtype}"
             + (" (no bfloat16, and v7 overflows in float16)" if dtype == "float32" else ""))
     free = shutil.disk_usage(working).free
     log(f"free disk in {working}: {gb(free)}; the kit needs {gb(kit.size())} plus about 5-8 GB as the run goes")
@@ -480,7 +503,7 @@ def cell_check(hours=11, need_gpu=True, quota_hours=None):
     elif left < MIN_START_HOURS:
         log("WARNING: too few GPU hours left this week to start: wait for the weekly reset (see READ_ME_KAGGLE.txt)")
     info = {"kit": str(kit.path), "kit_zip": kit.is_zip, "kit_id": kit.id, "previous": str(prev) if prev else None,
-            "gpu": g[0] if g else None, "dtype": dtype, "free": free}
+            "gpu": g[0] if g else None, "gpus": gpus, "dtype": dtype, "free": free}
     write_json(working / CHECK, info)
     return info
 
@@ -630,11 +653,20 @@ def cell_restore():
 
 
 # ---------------------------------------------------------------------------------------------- cell 3: run
-def run_command(working, hours, dtype, extra="", wheels=None):
+def run_command(working, hours, dtype, extra="", wheels=None, gpus=None):
+    """round3_run.py's command. gpus: --gpus (cell 1's count of working GPUs; None: round3_run's own auto)."""
     rpa = Path(working) / KIT / RPA
     return [sys.executable, str(rpa / "training" / "local" / "round3_run.py"), "--root", str(Path(working) / KIT),
             "--hours", f"{hours:.2f}", "--dtype", dtype] + (["--wheels", str(wheels)] if wheels else []) \
-        + shlex.split(extra or "")
+        + (["--gpus", str(gpus)] if gpus is not None else []) + shlex.split(extra or "")
+
+
+def takes_gpus(script):
+    """True when this round3_run.py has --gpus (a kit made before two-GPU support has not)."""
+    try:
+        return '"--gpus"' in Path(script).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
 
 
 def end_group(pr, wait=90):
@@ -652,7 +684,9 @@ def end_group(pr, wait=90):
 
 def stray_processes(top):
     """Processes (not this one) whose working folder is inside top: the run's steps run in "rpa model", each in its
-    own process group, so they are found by where they run."""
+    own process group, so they are found by where they run. With two GPUs this also finds each GPU's training process
+    (torch.distributed.run starts them in sessions of their own, in "rpa model/nanochat") and the scoring workers
+    (one per GPU, in "rpa model")."""
     out = []
     proc, top = Path("/proc"), os.path.realpath(top)
     if not proc.is_dir():
@@ -710,7 +744,8 @@ def cell_run(hours=11, extra="", dtype=None, quota_hours=None):
     if h < MIN_START_HOURS:
         log(f"only {max(left, 0):.1f} h of this session left: not starting; the save cell runs next")
         return None
-    cmd = run_command(working, h, dtype, extra, wheels)
+    gpus = info.get("gpus") if isinstance(info.get("gpus"), int) and takes_gpus(script) else None
+    cmd = run_command(working, h, dtype, extra, wheels, gpus)
     out = working / RESULTS
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", OOA_DTYPE=dtype)

@@ -5,6 +5,7 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
     python training/local/launch/build_kit.py OUT_DIR --round 2e round2e_kit.zip (RUN_ROUND2E.ps1, READ_ME_2E.txt)
     python training/local/launch/build_kit.py OUT_DIR --round 2e2 round2e2_kit.zip (RUN_ROUND2E2.ps1, READ_ME_2E2.txt)
     python training/local/launch/build_kit.py OUT_DIR --round split split_kit.zip (RUN_SPLIT.ps1, READ_ME_SPLIT.txt)
+    python training/local/launch/build_kit.py OUT_DIR --round speed  speed_kit.zip (RUN_SPEED.ps1, READ_ME_SPEED.txt)
     python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt;
                                                                  Kaggle: PACK_FOR_KAGGLE.ps1, READ_ME_KAGGLE.txt,
                                                                  round3_kaggle.ipynb)
@@ -49,7 +50,9 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "split": ("split_kit", ("RUN_SPLIT.ps1", "READ_ME_SPLIT.txt")),
         # round 3 on the PC, or on Kaggle (PACK_FOR_KAGGLE.ps1 packs the v7 folder; the notebook runs round3_run.py)
         "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1", "PACK_FOR_KAGGLE.ps1",
-                                  "READ_ME_KAGGLE.txt", "round3_kaggle.ipynb"))}
+                                  "READ_ME_KAGGLE.txt", "round3_kaggle.ipynb")),
+        # CPU speed test: baseline / threads / int8 / lookup / all, same-answer share, optional 289 score
+        "speed": ("speed_kit", ("RUN_SPEED.ps1", "READ_ME_SPEED.txt"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
@@ -87,7 +90,13 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                     "training/build_selfcheck_pairs.py", "training/local/loop_probe.py",
                     "training/local/action_tf_probe.py", "training/retrieval.py",
                     # the loop (stage 3c2: loop stats, the probe set) and the self-check (stage selfcheck, final)
-                    "training/local/rft_loop.py", "serving/self_check.py"],
+                    "training/local/rft_loop.py", "serving/self_check.py",
+                    # two GPUs (Kaggle T4 x2): train_pc's chunk launcher / optimizer choice, the scorers' sharding
+                    "training/sft_chunks.py", "training/local/gpu_shards.py"],
+         "speed": ["training/local/bench_speed.py", "training/local/eval_pc.py", "training/local/gpu_shards.py",
+                   "serving/ooa_server.py", "serving/request_split.py", "serving/step_builder.py",
+                   "assistant/model_backend.py", "assistant/constrained.py", "assistant/quantize.py",
+                   "eval/beginner_score.py", "eval/compose_requests.jsonl"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 

@@ -19,6 +19,13 @@ go) and selfcheck (the self-check scored off and on, 2 seeds, about 8-10 h; fina
 round3_model.zip then carries the setting and its table even when no new model was installed). To save GPU hours, set in cell 1
 EXTRA = "--skip-ultra" (no ultra scoring), and/or add "--rft-iters 0" (no extra 3c rounds) or "--skip-selfcheck".
 
+Two GPUs: choose GPU T4 x2 (step 4). Kaggle counts the session's hours, not the GPUs, so the second T4 is free speed:
+training and scoring both use both GPUs (about 1.7 times faster than one T4, a guess until it is measured). Cell 1
+says "2 GPU(s); the run uses both", and the run log says "GPUs: 2 (training and scoring use both ...)". If a log
+line says it fell back to one GPU (for example "GPUs: 1 (...)", or "trained again on ONE GPU"), there is nothing to
+do: the run carries on, on one GPU, and nothing is lost. A run can move between the PC (one GPU) and Kaggle (two)
+at any time, either way.
+
 NEW CODE WITHOUT A NEW UPLOAD (ooa_code.zip). When a newer kit comes and your big dataset is already on Kaggle, do
 not upload it again. Upload only ooa_code.zip (about 2 MB; made by: python training/local/pack_for_kaggle.py
 --code-only), as a second small dataset:
@@ -57,7 +64,7 @@ internet on the PC for the upload.
    folder > Import.
    Right panel (Session options):
      - Accelerator: GPU T4 x2 (or GPU P100; if cell 1 says the P100 "DOES NOT RUN" with Kaggle's PyTorch,
-       take GPU T4 x2). The run uses one GPU.
+       take GPU T4 x2). GPU T4 x2 is the best choice: the run uses both GPUs (see "Two GPUs" below).
      - Internet: may stay off
    Right panel > Add Input (+) > Your Datasets > round3-kit > Add.
 

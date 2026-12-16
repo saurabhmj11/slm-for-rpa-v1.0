@@ -2,6 +2,8 @@
 and the helper's restore / run / save (kaggle_round3.py) on fake /kaggle trees (temp folders; KAGGLE_INPUT_DIR and
 KAGGLE_WORKING_DIR point the helper at them). No GPU, no torch, no model.
 Run: python training/local/test_kaggle_round3.py   or   python -m pytest training/local/test_kaggle_round3.py"""
+import contextlib
+import io
 import json
 import os
 import re
@@ -734,6 +736,87 @@ def test_code_update_lays_new_code_over_an_old_kit_and_the_notebook_loads_its_he
         assert (work / R / "serving/self_check.py").is_file()
         assert K.read_json(work / K.CODE_APPLIED)["code_id"] == cm["kit_id"]
         assert K.apply_code(code, work) == n                                       # again: the same
+
+
+# ---------------------------------------------------------------------------------------------- two GPUs
+def test_cell_check_counts_the_gpus_that_work_and_the_run_gets_them():
+    ok = lambda k: None                                                         # noqa: E731
+    assert K.gpus_to_use(2, ok) == (2, "the run uses both: training and scoring")
+    assert K.gpus_to_use(4, ok)[0] == 2                                          # at most two
+    n, msg = K.gpus_to_use(2, lambda k: "RuntimeError: no kernel image" if k == 1 else None)
+    assert n == 1 and "GPU 1 does not run" in msg and "no kernel" in msg
+    assert K.gpus_to_use(1, ok)[0] == 1 and "T4 x2" in K.gpus_to_use(1, ok)[1]
+    assert K.gpus_to_use(0, ok)[0] == 1
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "kit")
+        old = (K.gpu_info, K.gpu_works)
+        tried = []
+        K.gpu_info = lambda: ("Tesla T4", (7, 5), 2)
+        K.gpu_works = lambda device="cuda": tried.append(device)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                info = K.cell_check()
+        finally:
+            K.gpu_info, K.gpu_works = old
+        assert info["gpus"] == 2 and info["dtype"] == "float32" and tried == ["cuda", "cuda:1"]
+        assert "2 GPU(s); the run uses both" in buf.getvalue()
+        assert K.read_json(work / K.CHECK)["gpus"] == 2
+        K.restore(K.find_kit(), None, work)
+        script = work / "v7/rpa model/training/local/round3_run.py"
+        # a round3_run.py with --gpus gets cell 1's count; an older one (no --gpus) gets no such flag
+        for has, want in ((True, ["--gpus", "2"]), (False, None)):
+            script.write_text("import json, sys\n" + ("# '--gpus'\nGPUS = \"--gpus\"\n" if has else "") +
+                              "print(json.dumps(sys.argv[1:]))\nsys.exit(3)\n")
+            assert K.cell_run(11, "--until 3b") == 3
+            logged = (work / "round3_results" / K.RUN_LOG).read_text()
+            args = json.loads([ln for ln in logged.splitlines() if ln.startswith("[")][-1])
+            assert ("--gpus" in args) == has and args[-2:] == ["--until", "3b"]
+            if want:
+                assert args[args.index("--gpus"):args.index("--gpus") + 2] == want
+
+
+def test_run_command_gpus_flag_is_accepted_by_round3_run():
+    cmd = K.run_command("/kaggle/working", 10.5, "float32", "", None, 2)
+    assert cmd[-2:] == ["--gpus", "2"] and "--gpus" not in K.run_command("/kaggle/working", 10.5, "float32")
+    if not (HERE / "round3_run.py").exists():
+        return
+    import round3_run as RR
+    assert RR.build_parser().parse_args(cmd[2:]).gpus == 2
+    assert K.takes_gpus(HERE / "round3_run.py") and not K.takes_gpus(HERE / "no_such_file.py")
+
+
+def test_the_hard_stop_ends_the_gpus_training_processes_and_scoring_workers():
+    """A launcher whose ranks run in sessions of their own, in "rpa model/nanochat" (torch.distributed.run), and a
+    scoring worker in "rpa model": once the run's group is ended, stray_processes finds them and kill_strays ends
+    them."""
+    if not Path("/proc").is_dir():
+        return
+    import subprocess
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t) / "v7" / "rpa model"
+        (rpa / "nanochat").mkdir(parents=True)
+        rank = ("import subprocess, sys, time\n"
+                "for _ in range(2):\n"
+                "    subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], cwd='nanochat', "
+                "start_new_session=True)\n"
+                "time.sleep(120)\n")
+        launcher = subprocess.Popen([sys.executable, "-c", rank], cwd=str(rpa), start_new_session=True)
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], cwd=str(rpa))
+        found = []
+        for _ in range(100):
+            found = K.stray_processes(rpa)
+            if len(found) >= 4:
+                break
+            time.sleep(0.1)
+        assert launcher.pid in found and worker.pid in found and len(found) >= 4, found
+        os.killpg(launcher.pid, 9)                                             # the run's group ended hard
+        launcher.wait()
+        left = K.kill_strays(rpa)
+        worker.wait(10)
+        assert left == [] and K.stray_processes(rpa) == []
 
 
 if __name__ == "__main__":

@@ -377,6 +377,44 @@ def test_batched_decode_shared_prefill_and_finish_order():
     assert float((pe2 - c.prev_embedding).abs().max()) == 0.0
 
 
+def test_copy_decoding_on_tiny_model():
+    """Copy decoding (constrained.PromptLookup, OOA_LOOKUP): the one-pass check over token + drafts gives the logits
+    of one-token steps (up to float rounding), and generate() gives the same answers with drafts on and off, greedy
+    and sampled, with a sliding window shorter than the prompts (tiny random nanochat model; needs torch and
+    OOA_NANOCHAT_DIR). The torch-free checks of the loop itself are in tests/test_lookup.py."""
+    model = _tiny_model()
+    import torch
+    import constrained as C
+    from nanochat.engine import KVCache
+    m = model.config
+    hd = m.n_embd // m.n_head
+    p = [1 + (i * 7) % 90 for i in range(150)]
+    chunk = [11, 12, 13, 14, 15]
+    with torch.inference_mode():
+        mk = lambda: KVCache(batch_size=1, seq_len=len(p) + 10, device="cpu", dtype=model.cos.dtype,
+                             num_heads=m.n_kv_head, head_dim=hd, num_layers=m.n_layer)
+        a = mk()
+        model.forward(torch.tensor([p]), kv_cache=a)
+        one = [model.forward(torch.tensor([[t]]), kv_cache=a)[:, -1, :] for t in chunk]
+        b = mk()
+        model.forward(torch.tensor([p]), kv_cache=b)
+        lg = C._forward_chunk(model, chunk, b.get_pos(), b.k_cache, b.v_cache, b.prev_embedding)
+    for i in range(len(chunk)):
+        assert float((lg[i:i + 1] - one[i]).abs().max()) < 1e-4, i
+    n = len(p) + len(chunk)
+    assert float((b.k_cache[:, :, :n] - a.k_cache[:, :, :n]).abs().max()) < 1e-4
+    prompts = [[3, 4, 5, 6] * 40, p, [2 + (i * 5) % 90 for i in range(60)] * 2]
+    acc = 0
+    for temp, seed in ((0.0, 1), (0.8, 5), (0.2, 9)):
+        for k, q in enumerate(prompts):
+            off = C.generate(model, q, None, 40, temp, 50, seed + k, set(), lambda t: "x")
+            st = {}
+            on = C.generate(model, q, None, 40, temp, 50, seed + k, set(), lambda t: "x", lookup=8, stats=st)
+            assert on == off, (temp, k, on, off)
+            acc += st.get("accepted", 0)
+    assert acc > 0
+
+
 def test_plan_guard_is_shorter_when_plans_are_built_in_parts():
     """A plan-first answer whose caller builds long plans in parts (on_plan: smart / ultra) is stopped as a runaway
     past PARTS_PLAN_LINES plan lines; without on_plan (fast) the limit stays PLAN_LINES."""

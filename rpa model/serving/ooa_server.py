@@ -16,6 +16,9 @@
    POST /v1/feedback           {"request","flow","verdict": inserted|discarded|edited,"edited_flow"} (or the older
                                {"prompt","flow","accepted"}) -> feedback.jsonl (only if the policy allows)
    GET  /health
+   Answer cache: a request asked again with the same words, mode, model, catalog and settings gets its earlier
+   verified answer at once (AnswerCache; OOA_CACHE_SIZE, default 256, 0 off; OOA_CACHE_FILE keeps it over restarts);
+   feedback that rejects or edits an answer drops it.
 
 Run:  python ooa_server.py --catalog catalog.jsonl --platform PLATFORM_REPO --policy policy.json [--local nanochat]
                            [--examples examples.jsonl] [--prompt-format auto|plain|context] [--port 8080]
@@ -457,6 +460,7 @@ class Router:
         settings, without the agent team, as before modes existed)."""
         os.environ["OOA_CATALOG"] = catalog
         self.catalog_path = catalog
+        self.platform_path = platform           # the answer cache's stamp covers its schema and rules (cache_stamp)
         os.environ["OOA_SCHEMA"] = str(Path(platform) / "contracts/flow-schema/flow.v1.json")
         R.configure()
         self.cat = {}
@@ -484,7 +488,8 @@ class Router:
         self.step_setting = self._step_setting(examples) if self.examples is not None else False
         self.selfcheck_setting = self._selfcheck_setting(examples) if self.examples is not None else False
         # the self-check's frozen pair / cue table (training/build_selfcheck_pairs.py): beside the examples, else data/
-        self.check_table = SC.load_table(SC.find_table(examples if self.examples is not None else None), self.cat)
+        self.check_table_path = SC.find_table(examples if self.examples is not None else None)
+        self.check_table = SC.load_table(self.check_table_path, self.cat)
         self.trained_context_version = self._trained_context_version(examples) if self.examples is not None else None
         self._trace = None           # per moded request: the graph trace the team graph adds its hops to
         self._agents = None          # per request (a copy of the router runs each moded request): the agents that ran
@@ -1922,7 +1927,9 @@ class Router:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     def feedback(self, body):
-        """POST /v1/feedback. Stored only when the policy allows logs; the request text is masked."""
+        """POST /v1/feedback. Stored only when the policy allows logs; the request text is masked. A rejected or
+        edited answer leaves the answer cache either way (forget_feedback)."""
+        forget_feedback(self, body)
         if not self.policy.store_logs:
             return {"stored": False, "reason": "policy: store_logs is off"}
         try:
@@ -2138,6 +2145,292 @@ def quick_reply(body, count_tokens=None, version=None):
     return None
 
 
+# ---------------------------------------------------------------------------------------------- answer cache
+# The same request asked again (same words, same mode, same model, catalog, settings and code) gets the answer it got
+# before at once, instead of 10+ s of decoding: answers are deterministic (fixed sampling seeds), so the model would
+# write the same flow again. Only /v1/chat/completions (chat_completion) uses it; Router.run (scoring, benchmarks)
+# never does.
+#   OOA_CACHE_SIZE  answers kept in memory, least recently used dropped first (default 256; 0: no cache)
+#   OOA_CACHE_FILE  optional JSONL file the cache is kept in too, so a restart keeps it (default: memory only); rows
+#                   are keyed by hashes, but the answers themselves (a flow's description, its plan) can echo the
+#                   request's words: keep the file where the request logs would be allowed
+# Only verified flows are kept: never an error, a question, a request that ran out of time (a generation stopped by
+# the clock, a split job "out of time") or anything the model did not finish. Feedback that rejects or edits an answer
+# (POST /v1/feedback: Router.feedback; the PC app calls forget_feedback) drops every cached answer to that request.
+CACHE_SIZE_ENV, CACHE_FILE_ENV = "OOA_CACHE_SIZE", "OOA_CACHE_FILE"
+CACHE_SIZE_DEFAULT = 256
+# OOA_* switches that never change an answer (or are secrets / paths the key already covers by content)
+CACHE_ENV_SKIP = {CACHE_SIZE_ENV, CACHE_FILE_ENV, "OOA_API_KEY",
+                  "OOA_THREADS", "OOA_CATALOG", "OOA_SCHEMA", "OOA_STEP_LOG", "OOA_PLATFORM", "OOA_EVAL_MODE"}
+# policy fields that change where things are stored, not the answer
+CACHE_POLICY_SKIP = {"store_logs", "allow_training_on_data", "log_dir"}
+# the model's own description that changes its answers (model_backend.NanochatLocal.info)
+CACHE_MODEL_KEYS = ("arch", "shape", "options", "registry_version", "registry_sha256", "catalog_sha256", "version",
+                    "step", "source", "catalog_lock", "int8", "prompt_format", "context_version", "sequence_len",
+                    "trained_window", "device")
+_CACHE_LOCK = threading.Lock()
+
+
+def norm_text(text):
+    """Request text as the cache compares it: ends stripped, every run of white space one space. Case is kept (names
+    and paths can depend on it)."""
+    return " ".join(str(text or "").split())
+
+
+def _sha(obj):
+    import hashlib
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def request_hash(request):
+    return _sha(["request", norm_text(request)])[:32]
+
+
+def _stat_ids(paths):
+    out = []
+    for p in sorted(set(paths)):
+        try:
+            st = p.stat()
+            out.append([p.as_posix(), st.st_size, st.st_mtime_ns])
+        except OSError:
+            continue
+    return out
+
+
+def _content_ids(paths):
+    """[path, sha256] of each readable file (small data files whose content the answers depend on)."""
+    import hashlib
+    out = []
+    for p in sorted({Path(p) for p in paths if p}):
+        try:
+            out.append([p.as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()])
+        except OSError:
+            continue
+    return out
+
+
+def cache_stamp(router):
+    """What the answers depend on that does not change while the server runs: the code (serving/ and assistant/ .py
+    files, training/ .py files at every depth: the v7 model code, dataflow families ...; the nanochat engine that is
+    loaded), the catalog's content, the model pack's files beside the catalog (examples, settings), the data files the
+    router falls back to (data/action_graph.json, the self-check table it loaded, OOA_SELFCHECK_PAIRS), the platform's
+    flow schema and rules (docs/llms.txt) and the model's checkpoint files (NANOCHAT_BASE_DIR). Read once per cache; a
+    restart after a new install misses."""
+    import hashlib
+    rpa = HERE.parent
+    code = [p for d in ("serving", "assistant") for p in (rpa / d).glob("*.py")]
+    code += [p for p in (rpa / "training").rglob("*.py") if "__pycache__" not in p.parts]
+    for name in ("nanochat.engine", "nanochat.gpt"):        # the nanochat package actually loaded (if any)
+        mod = sys.modules.get(name)
+        if getattr(mod, "__file__", None):
+            code += list(Path(mod.__file__).resolve().parent.glob("*.py"))
+            break
+    cat = Path(getattr(router, "catalog_path", "") or "")
+    try:
+        cat_sha = hashlib.sha256(cat.read_bytes()).hexdigest()
+    except OSError:
+        cat_sha = "-"
+    pack = [p for pat in ("*.json", "*.jsonl", "VERSION") for p in cat.parent.glob(pat)] if cat.name else []
+    plat = getattr(router, "platform_path", None)
+    data = [rpa / "data" / "action_graph.json", rpa / "data" / "self_check_pairs.json",
+            getattr(router, "check_table_path", None), os.environ.get("OOA_SELFCHECK_PAIRS") or None,
+            os.environ.get("OOA_SCHEMA") or None]
+    if plat:
+        data += [Path(plat) / "contracts/flow-schema/flow.v1.json", Path(plat) / "docs/llms.txt"]
+    base = os.environ.get("NANOCHAT_BASE_DIR")
+    ckpt = list(Path(base).glob("*_checkpoints/*/model_*.pt")) if base else []
+    return _sha([_stat_ids(code), cat_sha, _stat_ids(p for p in pack if p != cat), _content_ids(data),
+                 _stat_ids(ckpt)])
+
+
+def cache_key(router, stamp, request, system, assistant, existing, full_user, mode, version=None):
+    """The cache key of one chat request: the request (norm_text), the rest of the user's message and the system
+    message (normalized the same way), Studio's message shape, the open agent's variables, the mode asked and the
+    router's default, the model (CACHE_MODEL_KEYS of its info), the policy settings that change answers, the OOA_*
+    switches (int8, lookup decoding, split, step, self-check ...: all but CACHE_ENV_SKIP), the caller's version (the
+    PC app: pack version, model step, catalog sha) and the stamp (cache_stamp)."""
+    info = getattr(router.local, "info", None) or {}
+    try:
+        pol = {k: v for k, v in asdict(router.policy).items() if k not in CACHE_POLICY_SKIP}
+    except TypeError:
+        pol = repr(router.policy)
+    env = {k: v for k, v in os.environ.items() if k.startswith("OOA_") and k not in CACHE_ENV_SKIP
+           and not any(s in k for s in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
+    return _sha(["answer/1", stamp, norm_text(request), norm_text(system), norm_text(full_user), bool(assistant),
+                 existing or [], mode, router.default_mode, router.format() if router.local is not None else None,
+                 {k: info.get(k) for k in CACHE_MODEL_KEYS if isinstance(info, dict) and k in info}, pol,
+                 sorted(env.items()), version or {}, type(router.local).__name__])
+
+
+def _ran_out(obj):
+    """True when a result shows the clock cut something: a generation stopped by its deadline (stop "time"), a split
+    job or call "out of time", a self-check the clock stopped (self_check "stopped": "out of time"), or the
+    out-of-time note."""
+    if isinstance(obj, dict):
+        if obj.get("stop") == "time" or any(obj.get(k) == "out of time" for k in ("why", "ended", "stopped")):
+            return True
+        return any(_ran_out(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return any(_ran_out(v) for v in obj)
+    return isinstance(obj, str) and obj == OUT_OF_TIME
+
+
+def cacheable(code, ooa):
+    """Only a finished, verified flow is kept: not an error, a question, a failure or an answer the clock cut.
+    ooa: the response's "ooa" field (the router's result without the flow text, and "result")."""
+    if code != 200 or not isinstance(ooa, dict):
+        return False
+    result = ooa.get("result") if isinstance(ooa.get("result"), dict) else {}
+    return (ooa.get("verified") is True and result.get("status") == "flow" and not ooa.get("error")
+            and not ooa.get("question") and not _ran_out(ooa))
+
+
+class AnswerCache:
+    """Bounded LRU of chat responses (key -> response), optionally mirrored to a JSONL file:
+    {"k": key, "r": request hash, "v": response} adds, {"drop": request hash} removes every answer to that request.
+    The file is replayed on start and rewritten compactly when it grows past twice the cache size. A broken file or
+    a failed write never fails a request: the cache just keeps less."""
+
+    def __init__(self, size=CACHE_SIZE_DEFAULT, path=None):
+        from collections import OrderedDict
+        self.size, self.path = max(0, int(size)), (Path(path) if path else None)
+        self.items = OrderedDict()           # key -> (request hash, response)
+        self.lock = threading.Lock()
+        self.hits = self.misses = self.lines = 0
+        if self.path is not None:
+            self._load()
+
+    @classmethod
+    def from_env(cls):
+        """OOA_CACHE_SIZE / OOA_CACHE_FILE -> a cache, or None when the size is 0."""
+        try:
+            size = int(os.environ.get(CACHE_SIZE_ENV, CACHE_SIZE_DEFAULT))
+        except ValueError:
+            size = CACHE_SIZE_DEFAULT
+        return cls(size, os.environ.get(CACHE_FILE_ENV) or None) if size > 0 else None
+
+    def _load(self):
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines() if self.path.exists() else []
+        except OSError:
+            return
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            if "drop" in row:
+                self._drop(row["drop"])
+            elif isinstance(row.get("k"), str) and isinstance(row.get("v"), dict):
+                self._put(row["k"], row.get("r"), row["v"])
+        self.lines = len(lines)
+
+    def _put(self, key, rhash, value):
+        self.items[key] = (rhash, value)
+        self.items.move_to_end(key)
+        while len(self.items) > self.size:
+            self.items.popitem(last=False)
+
+    def _drop(self, rhash):
+        gone = [k for k, (r, _v) in self.items.items() if r == rhash]
+        for k in gone:
+            del self.items[k]
+        return len(gone)
+
+    def _append(self, row):
+        if self.path is None:
+            return
+        try:
+            if self.lines + 1 > 2 * self.size + 16:          # compact: the live entries only
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    for k, (r, v) in self.items.items():
+                        f.write(json.dumps({"k": k, "r": r, "v": v}, ensure_ascii=False) + "\n")
+                os.replace(tmp, self.path)
+                self.lines = len(self.items)
+                if "drop" in row:
+                    return                                    # already left out of the rewrite
+                if row.get("k") in self.items:
+                    return                                    # already written by the rewrite
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self.lines += 1
+        except OSError:
+            pass
+
+    def get(self, key):
+        """A copy of the cached response, or None."""
+        with self.lock:
+            got = self.items.get(key)
+            if got is None:
+                self.misses += 1
+                return None
+            self.items.move_to_end(key)
+            self.hits += 1
+            return copy.deepcopy(got[1])
+
+    def put(self, key, request, value):
+        rhash = request_hash(request)
+        with self.lock:
+            self._put(key, rhash, copy.deepcopy(value))
+            self._append({"k": key, "r": rhash, "v": value})
+
+    def forget(self, request):
+        """Drop every cached answer to this request (any mode or setting): the user rejected or edited it."""
+        rhash = request_hash(request)
+        with self.lock:
+            n = self._drop(rhash)
+            self._append({"drop": rhash})
+        return n
+
+    def stats(self):
+        return {"size": len(self.items), "max": self.size, "hits": self.hits, "misses": self.misses,
+                "file": str(self.path) if self.path else None}
+
+
+def answer_cache(router):
+    """The router's answer cache, made from OOA_CACHE_SIZE / OOA_CACHE_FILE on first use (None: off). A test or a
+    caller sets router.answer_cache itself (None turns it off)."""
+    if "answer_cache" in vars(router):
+        return router.answer_cache
+    with _CACHE_LOCK:
+        if "answer_cache" not in vars(router):
+            router.answer_cache = AnswerCache.from_env()
+            router._cache_stamp = None
+    return router.answer_cache
+
+
+def _cached_stamp(router):
+    if getattr(router, "_cache_stamp", None) is None:
+        router._cache_stamp = cache_stamp(router)
+    return router._cache_stamp
+
+
+def forget_feedback(router, body):
+    """Feedback that rejects or edits an answer drops the cached answers to that request, so the next ask runs the
+    model again. body: Studio's {request, verdict: discarded|edited} or the page's {request, verdict: reject|edit}
+    (also the older {prompt, accepted: false}). Returns how many answers were dropped (0: none, or no cache)."""
+    if not isinstance(body, dict):
+        return 0
+    request = body.get("request", body.get("prompt"))
+    verdict = body.get("verdict")
+    if verdict is None and "accepted" in body:
+        verdict = "accept" if body.get("accepted") is True else "reject"
+    if not isinstance(request, str) or VERDICTS.get(verdict) not in ("reject", "edit"):
+        return 0
+    cache = answer_cache(router)
+    if cache is None:
+        return 0
+    try:
+        return cache.forget(request)
+    except Exception:
+        return 0
+
+
 def chat_completion(router, body, count_tokens=None, version=None, deadline=None, mode_header=None):
     """OpenAI-style /v1/chat/completions on the router: (http_status, response). Used by this server and by the
     PC assistant (assistant/app.py), so One Agent Studio's Assistant can use the model as an OpenAI-compatible
@@ -2155,6 +2448,34 @@ def chat_completion(router, body, count_tokens=None, version=None, deadline=None
         return 400, openai_error(err)
     msgs = [m for m in body["messages"] if isinstance(m, dict)]
     request, system, assistant, existing, full_user = parse_messages(msgs)
+    cache, key = answer_cache(router), None
+    if cache is not None:                  # the answer cache (AnswerCache): never fails the request
+        try:
+            key = cache_key(router, _cached_stamp(router), request, system, assistant, existing, full_user, mode,
+                            version)
+            hit = cache.get(key)
+        except Exception:
+            key = hit = None
+        if hit is not None:
+            name = body.get("model") if isinstance(body.get("model"), str) and body.get("model") in ECHOED_NAMES \
+                else MODEL_ID
+            hit.update(id="ooa-" + str(int(time.time() * 1000)), created=int(time.time()), model=name)
+            if isinstance(hit.get("ooa"), dict):
+                hit["ooa"]["cached"] = True
+            return 200, hit
+    code, out = _chat_answer(router, body, msgs, request, system, assistant, existing, full_user, mode, count_tokens,
+                             version, deadline)
+    if key is not None and cacheable(code, out.get("ooa")):
+        try:
+            cache.put(key, request, out)
+        except Exception:
+            pass
+    return code, out
+
+
+def _chat_answer(router, body, msgs, request, system, assistant, existing, full_user, mode, count_tokens, version,
+                 deadline):
+    """chat_completion's model run: router.run and the reply built from its result."""
     res = router.run(request, system, assistant, existing, full_user, deadline=deadline, mode=mode)
     tail = (" " + res["report"]) if res.get("report") else ""
     if res["verified"]:

@@ -4,6 +4,11 @@ NanochatLocal runs our trained nanochat checkpoint on this PC (CPU is enough). I
 Engine.generate so it can stop early: at <|assistant_end|> / bos, at max_tokens, or when the RepetitionGuard sees the
 output looping (the main failure today; a loop used to run all the way to max_tokens).
 
+Speed on a CPU (no retraining): torch threads (opt-in: OOA_THREADS=<n> or auto = physical cores, and 1 inter-op
+thread; quantize.set_cpu_threads), int8 weights (OOA_INT8=1), copy decoding (OOA_LOOKUP=1, constrained.PromptLookup: drafts from
+the request checked in one pass, same tokens as one-by-one decoding). info: threads, threads_from, interop_threads,
+lookup_k, int8; last_stats / lookup_totals: drafted, accepted, checks. Measure with assistant/bench_decode.py.
+
 FakeModel is a tiny stand-in for tests: canned valid flows for known prompts (as flow JSON only, or plan + flow, or
 a clarifying question), garbage otherwise.
 
@@ -356,6 +361,16 @@ class NanochatLocal:
         _calculator_without_alarm()
         torch.set_grad_enabled(False)
         self.device = torch.device(dev_type)
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.append(here)
+        import constrained as C
+        threads = None
+        if dev_type == "cpu":
+            import quantize as Q                 # assistant/quantize.py: CPU threads (and OOA_INT8 below)
+            # opt-in (OOA_THREADS): unset, the caller's thread count (eval_pc --threads, PyTorch's default) is kept,
+            # so answers and timings are what they were. Before the model loads: inter-op threads only set early.
+            threads = Q.set_cpu_threads(torch)
         # training/v7/load.load_model_any: a checkpoint whose meta says "arch": "ooa-v7" loads as GPTv7 + V7Tokenizer
         # (registry checked against the pack's tokenizer folder, training-only MTP dropped); every other checkpoint is
         # handed to nanochat's load_model exactly as before
@@ -367,9 +382,6 @@ class NanochatLocal:
         params = sum(p.numel() for p in self.model.parameters())     # before int8 (packed weights are not parameters)
         int8 = None
         if dev_type == "cpu":
-            here = str(Path(__file__).resolve().parent)
-            if here not in sys.path:
-                sys.path.append(here)
             import quantize as Q                 # assistant/quantize.py: OOA_INT8=1, int8 weights on a CPU
             if Q.wanted():
                 self.model, int8 = Q.int8_linear(self.model)
@@ -386,6 +398,15 @@ class NanochatLocal:
         self.info.update(arch_info(meta))
         if int8:
             self.info["int8"] = int8
+        if threads:
+            self.info.update(threads)
+        # copy decoding (constrained.PromptLookup): drafts per check, 0 = off (OOA_LOOKUP / OOA_LOOKUP_K)
+        self.lookup_k = C.lookup_k(dev_type, int8=bool(int8))
+        self.info["lookup_k"] = self.lookup_k
+        if self.lookup_k and int8:
+            self.info["lookup_note"] = ("int8 + copy decoding: drafts are checked with other activation scales than "
+                                        "one-token steps, so answers can differ from lookup off; measure first")
+        self.lookup_totals = {"drafted": 0, "accepted": 0, "checks": 0}
         # the window the model trained with vs the one it is served with (see window_check)
         trained, warning = window_check(meta, base_window(model_dir))
         self.info["trained_window"] = trained
@@ -396,7 +417,6 @@ class NanochatLocal:
         # catalog lock (constrained.py): action ids and input/output names can only be real catalog names
         self.constraint = None
         if catalog:
-            import constrained as C
             entries = [json.loads(l) for l in open(catalog, encoding="utf-8") if l.strip()]
             self._tok_text = C.token_strings(self.tok, self.model.config.vocab_size)
             # attempt 0 locks action ids AND input/output names; the retry locks only action ids and leaves names to
@@ -443,17 +463,37 @@ class NanochatLocal:
         max_tokens = self.token_budget(prompt, max_tokens)
         seed = seed + seed_offset()
         out, reason, t0 = [], "max_tokens", time.time()
+        look = getattr(self, "lookup_k", 0)
         if self.constraint is not None and on_token is None:
             import constrained as C
             con = self.constraints[attempt % len(self.constraints)]
+            ls = {}
             ids, reason, ncon, nch = C.generate(
                 self.model, prompt, con, max_tokens, temperature, 50, seed,
                 {self.assistant_end, self.bos}, lambda t: self._tok_text[t] or self.tok.decode([t]), g, flow=flow,
-                prefix=prefix, deadline=deadline)
+                prefix=prefix, deadline=deadline, lookup=look, stats=ls)
             if reason.startswith("loop: ") and g is not None and g.kind == "plan":
                 reason = "plan: " + g.reason
             self.last_stats = {"tokens": len(ids), "stop": reason, "seconds": round(time.time() - t0, 2), "ids": ids,
                                "names_locked": ncon, "names_corrected": nch, "max_tokens": max_tokens}
+            self._count_lookup(ls)
+            return prefix + self.tok.decode(ids)
+        if look:
+            # copy decoding on the plain path: constrained.generate without a lock gives the tokens Engine.generate
+            # gives (same forward, same sampler and seed). engine_order runs the checks in the order of the loop
+            # below (deadline after keeping the token, on_token, guard, tracker, "not a flow") so the stop reason is
+            # the same too, and the ToolState is Engine.generate's calculator (forced output tokens).
+            import constrained as C
+            ls = {}
+            ids, reason, _, _ = C.generate(
+                self.model, prompt, None, max_tokens, temperature, 50, seed, {self.assistant_end, self.bos},
+                self._decode1, g, flow=flow, prefix=prefix, deadline=deadline, lookup=look, on_token=on_token,
+                stats=ls, engine_order=True, tools=self._tool_state(), flow_decode=lambda t: self.tok.decode([t]))
+            if reason.startswith("loop: ") and g is not None and g.kind == "plan":
+                reason = "plan: " + g.reason
+            self.last_stats = {"tokens": len(ids), "stop": reason, "seconds": round(time.time() - t0, 2), "ids": ids,
+                               "max_tokens": max_tokens}
+            self._count_lookup(ls)
             return prefix + self.tok.decode(ids)
         stream = self.engine.generate(prompt, num_samples=1, max_tokens=max_tokens,
                                       temperature=temperature, top_k=50, seed=seed)
@@ -485,6 +525,33 @@ class NanochatLocal:
         self.last_stats = {"tokens": len(out), "stop": reason, "seconds": round(time.time() - t0, 2), "ids": out,
                            "max_tokens": max_tokens}
         return prefix + self.tok.decode(out)
+
+    def _tool_state(self):
+        """Engine.generate's calculator tool for the copy-decoding plain path (constrained.ToolState), or None when
+        this tokenizer has no <|python_start|> / <|python_end|> specials."""
+        import constrained as C
+
+        def special(name):
+            try:
+                return self.tok.encode_special(name)
+            except Exception:
+                return None
+        ids = [special(n) for n in ("<|python_start|>", "<|python_end|>", "<|output_start|>", "<|output_end|>")]
+        if any(i is None for i in ids):
+            return None
+        try:
+            from nanochat.engine import use_calculator      # after _calculator_without_alarm (Windows) as Engine uses
+        except Exception:
+            return None
+        return C.ToolState(*ids, encode=self.tok.encode, decode=self.tok.decode, calculator=use_calculator)
+
+    def _count_lookup(self, ls):
+        """Copy-decoding counters of one answer into last_stats and the running totals (lookup_totals)."""
+        if not ls or not ls.get("checks"):
+            return
+        self.last_stats.update({"drafted": ls["drafted"], "accepted": ls["accepted"], "checks": ls["checks"]})
+        for k in ("drafted", "accepted", "checks"):
+            self.lookup_totals[k] = self.lookup_totals.get(k, 0) + ls[k]
 
     def count_tokens(self, text):
         """Tokens in text with the model's own tokenizer (for the usage numbers of the OpenAI-style answer)."""

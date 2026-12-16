@@ -302,6 +302,14 @@ def test_the_kit_keeps_its_rules():
     assert all(ord(c) < 128 for c in README)
 
 
+def test_gpus_on_the_pc_stay_one_unless_asked():
+    """-Gpus N (default 1): OOA_GPUS only with 2+ and a GPU, else removed: the PC's steps run as before."""
+    assert "[int]$Gpus = 1" in PS1
+    assert 'if ($Gpus -gt 1 -and $script:HasGpu) { $env:OOA_GPUS = "$Gpus" } else { Remove-Item Env:OOA_GPUS' in PS1
+    assert PS1.index("$script:HasGpu = ") < PS1.index("$env:OOA_GPUS = ")
+    assert "-Gpus" in README and "T4 x2" in README
+
+
 def _imports(path):
     """Module names a file imports (anywhere in it) and the "x.py" file names it mentions (scripts it starts)."""
     tree = ast.parse(Path(path).read_text(encoding="utf-8"))
@@ -353,6 +361,8 @@ def test_every_module_the_kit_reaches_is_in_the_kit():
                  "training/make_jobs_data.py", "training/render_dataflow.py", "serving/request_split.py"):
         assert need in names, f"{need} is not reached from the kit's scripts"
     assert set(K.NEEDS["round3"]) <= put
+    for need in ("training/sft_chunks.py", "training/local/gpu_shards.py"):     # two GPUs
+        assert need in K.NEEDS["round3"] and need in put, need
 
 
 def test_numbers_from_eval_scores():

@@ -78,6 +78,8 @@ Disk: about 8 GB free (data, training runs and a copy of every stage's model).
 Backup: d8_backup_before_round3 (backup_done.txt in it marks a whole copy); every install also keeps the old model,
 its catalog, examples and render settings in nanochat_base\old_model_<date>.
 Safe mode is on (GPU clock cap when run as Administrator, cool-down pauses, temperature log). -FullSpeed turns it off.
+One GPU is used (-Gpus N with a second NVIDIA GPU splits only the scoring over them; Windows trains on one GPU).
+Kaggle's GPU T4 x2 uses both GPUs for training and scoring (READ_ME_KAGGLE.txt).
 
 Another PC, or a PC without a GPU
   The model and the data are only in the v7 folder (they are not in the kit or on GitHub). Copy the whole folder

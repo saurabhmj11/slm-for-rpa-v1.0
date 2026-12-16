@@ -26,6 +26,7 @@ carries on where the PC (or the last Kaggle session) stopped.
 
 **Before you start** (details in `READ_ME_KAGGLE.txt`)
 1. Right panel: **Session options > Accelerator > GPU T4 x2** (or GPU P100). GPUs need a phone-verified account.
+   With T4 x2 the run uses **both GPUs** for training and scoring (it falls back to one by itself if needed).
 2. **Add Input**: the dataset you uploaded from the PC (`PACK_FOR_KAGGLE.ps1` made it), and the small code
    update `ooa-code` when there is one (`ooa_code.zip`): its code runs over the kit's, no new kit upload needed.
 3. Not the first session? **Add Input > Your Work**: this notebook (its newest version), so the saved state comes in.
@@ -102,8 +103,8 @@ K.cell_restore()
 '''
 
 CELL3 = '''
-# 3. Run round 3 (round3_run.py --root /kaggle/working/v7 --hours ... --dtype float32): it stops by itself in time,
-#    and is stopped at the end of its hours if a step overruns, so cell 4 always gets to save
+# 3. Run round 3 (round3_run.py --root /kaggle/working/v7 --hours ... --dtype float32 --gpus <cell 1's count>): it
+#    stops by itself in time, and is stopped at the end of its hours if a step overruns, so cell 4 always gets to save
 RC = K.cell_run(HOURS, EXTRA, quota_hours=GPU_HOURS_LEFT)
 '''
 
