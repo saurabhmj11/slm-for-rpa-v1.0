@@ -581,6 +581,29 @@ def test_stamps_chain_a_second_run_does_nothing_and_redo_once():
         assert rc == 0 and fake4.calls == [] and "already redone" in out
 
 
+def test_old_kit_3d_and_final_stamps_are_kept():
+    """A run that finished 3d and final under the kit before 3c2 / selfcheck: those two are stamped skipped in
+    between and nothing runs again (the ps1 does the same, checked statically)."""
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        assert run(root, kit, Fake())[0] == 0
+        st = stamps(root)
+        r3 = root / "rpa model" / "local_run" / "round3"
+        for s in ("3c2", "selfcheck"):                      # as the old kit left them: no such stages
+            (r3 / s / "stage_done.json").unlink()
+        for s, before in (("3d", "3c"), ("final", "3d")):
+            d = dict(st[s], after=st[before]["id"])
+            R.write_json(r3 / s / "stage_done.json", d)
+        fake = Fake()
+        rc, out = run(root, kit, fake)
+        new = stamps(root)
+        assert rc == 0 and fake.calls == [], fake.calls
+        assert new["3c2"]["lever"] == "skipped" and new["3c2"]["best_it"] == 1 and new["3d"]["id"] == st["3d"]["id"]
+        assert new["3d"]["after"] == new["3c2"]["id"] and new["final"]["after"] == new["selfcheck"]["id"]
+    ps1 = (HERE / "launch" / "RUN_ROUND3.ps1").read_text(encoding="utf-8")
+    assert '@("3c2", "3c", "3d"), @("selfcheck", "3d", "final")' in ps1 and "was done by the kit before" in ps1
+
+
 def test_the_loop_and_the_selfcheck_stages():
     """3c2: the loop gate asks for the probe, then goes; round 2 continues, round 3 is kept and passes the 3c gate;
     3d runs on round 3's pairs from its model; the self-check passes its gate on the installed pick: final turns it

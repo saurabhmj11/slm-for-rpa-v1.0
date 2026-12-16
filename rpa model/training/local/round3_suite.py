@@ -757,6 +757,9 @@ def install_main(a):
 
 # ----------------------------------------------------------------------------------------------------- self-check
 SELFCHECK_SETS = ("289", "wired_composed")     # the sets the server answers that the install gate reads
+# (the plan's "job and split sets no worse": wired_jobs and split_noseq are greedy answers of the model itself
+# (gen_rows), never the server's answer path, so the self-check cannot change them; scoring them on and off would
+# give the same rows. The per-job answers the self-check does touch are the 289 set's long requests, job by job.)
 SELFCHECK_SEED_STEP = 100000                   # eval_pc.SEED_STEP: the second steady seed
 
 
@@ -793,7 +796,10 @@ def selfcheck_main(a):
         dst = runs[0][1]
         src_key = read_json(Path(a.off_from) / "suite_stamp.json")
         want = pack_key(a.pack) + [a.eval_dir or "-", "-"]
-        if src_key == want and not (dst / "numbers.json").exists():
+        # the suite's stamp ends with its --my-requests file (or "-"): the 289 and wired-composed answers do not
+        # depend on it, so only the pack and the eval folder must match (a seed or eval mode makes the key longer)
+        same = isinstance(src_key, list) and len(src_key) == len(want) and src_key[:-1] == want[:-1]
+        if same and not (dst / "numbers.json").exists():
             dst.mkdir(parents=True, exist_ok=True)
             for f in ("s289.json", "wired_composed.json"):
                 if (Path(a.off_from) / f).exists():

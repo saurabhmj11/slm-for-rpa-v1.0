@@ -853,8 +853,12 @@ def save(working=None, budget_gb=BUDGET_GB):
     if finished:
         if (working / RESULTS).is_dir():
             zip_folder(working / RESULTS, working / RESULTS_ZIP)
-        if installed_step(rpa) is not None and any(r.startswith(f"{KIT}/{RPA}/nanochat_base/chatsft_checkpoints/d8/")
-                                                    for r in changed):
+        # the model zip: a newly installed model, or the self-check turned on for the model installed already (final
+        # installed nothing, the selfcheck gate passed on it): its setting (sft/render_report.json settings.selfcheck)
+        # and frozen pair table (sft/self_check_pairs.json) must reach the PC, where the server reads them
+        sc_on = str((stages.get("final") or {}).get("selfcheck")) == "on"
+        if installed_step(rpa) is not None and (sc_on or any(
+                r.startswith(f"{KIT}/{RPA}/nanochat_base/chatsft_checkpoints/d8/") for r in changed)):
             model_zip(working, working / MODEL_ZIP)
     for z in (RESULTS_ZIP, MODEL_ZIP):
         if (working / z).exists():

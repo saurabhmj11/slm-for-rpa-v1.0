@@ -147,6 +147,40 @@ def test_selfcheck_scoring_needs_a_table_and_names_its_runs():
         shutil.rmtree(t, ignore_errors=True)
 
 
+def test_off_s0_reuses_the_suite_answers_with_a_my_requests_file():
+    """The suite's stamp ends with its --my-requests path (the runner passes one when my_requests.jsonl exists): the
+    289 / wired-composed answers do not depend on it, so seed 0 off still reuses them."""
+    import argparse
+    t = Path(tempfile.mkdtemp())
+    old_here, old_main = SC.HERE, S.main
+    try:
+        SC.HERE = t / "none" / "serving"
+        pack = t / "pack"
+        (pack / "sft").mkdir(parents=True)
+        (pack / "sft" / "examples.jsonl").write_text("{}\n", encoding="utf-8")
+        (pack / "sft" / SC.PAIRS_FILE).write_text(json.dumps(TABLE), encoding="utf-8")
+        _fake_model(pack / "nanochat_base" / "chatsft_checkpoints" / "d8", 2000)
+        suite = t / "suite"
+        suite.mkdir()
+        (suite / "s289.json").write_text("{}", encoding="utf-8")
+        (suite / "suite_stamp.json").write_text(json.dumps(S.pack_key(str(pack)) + ["ev", str(t / "my_requests.jsonl")]),
+                                                encoding="utf-8")
+        S.main = lambda argv: 4                                   # no scoring here: every run "unfinished"
+        a = argparse.Namespace(rpa=str(RPA), pack=str(pack), out=str(t / "sc"), seeds=2, minutes=1, retries=0,
+                               threads=2, eval_dir="ev", off_from=str(suite))
+        assert S.selfcheck_main(a) == 4
+        assert (t / "sc" / "off_s0" / "s289.json").exists()
+        assert json.loads((t / "sc" / "off_s0" / "suite_stamp.json").read_text(encoding="utf-8")) == \
+            S.pack_key(str(pack)) + ["ev", "-"]
+        shutil.rmtree(t / "sc")
+        (suite / "suite_stamp.json").write_text(json.dumps(["other"] + S.pack_key(str(pack))[1:] + ["ev", "-"]),
+                                                encoding="utf-8")
+        assert S.selfcheck_main(a) == 4 and not (t / "sc" / "off_s0" / "s289.json").exists()   # another model
+    finally:
+        SC.HERE, S.main = old_here, old_main
+        shutil.rmtree(t, ignore_errors=True)
+
+
 # ------------------------------------------------------------------------------------------------- the table
 CAT = {"ooa.excel/open": {"id": "ooa.excel/open", "name": "Open workbook", "description": "Open an existing workbook."},
        "ooa.excel/create_workbook": {"id": "ooa.excel/create_workbook", "name": "Create workbook",

@@ -340,6 +340,30 @@ def test_two_sessions_restore_save_and_carry_on():
         K.verdict(st2)
 
 
+def test_selfcheck_on_without_a_new_model_still_makes_the_model_zip():
+    """final installed nothing but the self-check gate passed on the installed model: the setting and the frozen
+    table (sft/) must reach the PC in the model zip."""
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "round3-kit")
+        K.cell_check(need_gpu=False)
+        assert K.restore(K.find_kit(), K.find_previous(), work) is True
+        rpa = work / "v7" / "rpa model"
+        prev = "start"
+        for s in K.STAGES:
+            prev = _stamp(rpa, s, f"id-{K.STAMP_AFTER[s]}" if s in K.STAMP_AFTER else prev)
+        st = K.read_json(rpa / "local_run/round3/final/stage_done.json")
+        st.update(lever="none", selfcheck="on")
+        K.write_json(rpa / "local_run/round3/final/stage_done.json", st)
+        _w(rpa / "sft/self_check_pairs.json", "{}", time.time())
+        _w(work / "round3_results/kaggle_run_log.txt", "log", time.time())
+        st = K.save(work)
+        assert st["finished"] and (work / K.MODEL_ZIP).exists()
+        with zipfile.ZipFile(work / K.MODEL_ZIP) as z:
+            assert "rpa model/sft/self_check_pairs.json" in set(z.namelist())
+
+
 def test_a_stopped_save_carries_on():
     with tempfile.TemporaryDirectory() as t:
         kit, out, man = _upload(t)

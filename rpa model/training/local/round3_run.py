@@ -61,8 +61,11 @@ EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 90, "eva
        "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3,
        # the recursive plan (notes/RECURSIVE_PLAN.md): probes (G0 logit lens, jobs-forced-to-ultra composed, the
        # retry offline probe), the 3c2 loop (stats, probe set, a 500-prompt k=8 probe per model), the self-check
-       "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 45, "pairs": 10}
-PROBE_N, PROBE_MINUTES = 500, 120  # the loop's probe: prompts sampled (k = 8) by each round's model, minutes at most
+       "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 225, "pairs": 10}
+# the loop's probe: prompts sampled (k = 8) by each round's model; minutes at most per run. The plan's ~1.5 GPU h on a
+# 4060 is ~3.75 h on a T4 (EST rft_probe 225). A probe is only used whole (every prompt answered: the go / stop
+# numbers compare the same 500 prompts); a cut one resumes from its samples on the next run.
+PROBE_N, PROBE_MINUTES, PROBE_LEAST = 500, 300, 20
 LOOP_SETS = ("289", "wired_jobs", "step")    # an extra 3c round's own suite (the best round gets the whole suite)
 LOOP_SEED = 2026                   # make_rft_data --seed of 3c-1; round n samples with LOOP_SEED + n - 1
 LOOP_CURRICULUM = {2: "1:0.5,2:0.5", 3: "1:0.4,2:0.4,3:0.2"}   # the plan's easy-to-hard prompt mix per round
@@ -318,9 +321,9 @@ def argv_rft_round(pack, r4, n, minutes, work, seed, exclude, easy, curriculum, 
     return a + (["--curriculum", curriculum] if curriculum else []) + ["--seq-cap", "3", "--carry"] + list(carry)
 
 
-def argv_rft_probe(pack, probe, work):
+def argv_rft_probe(pack, probe, work, minutes=PROBE_MINUTES):
     return [L + "round3_suite.py", "run", "--pack", pack, "--", L + "make_rft_data.py", "--prompts", probe, "--n",
-            str(PROBE_N), "--k", "8", "--rule", "strict", "--minutes", str(PROBE_MINUTES), "--work", work, "--probe"]
+            str(PROBE_N), "--k", "8", "--rule", "strict", "--minutes", ps(minutes), "--work", work, "--probe"]
 
 
 def argv_loop_stats(work, out):
@@ -1019,6 +1022,23 @@ class Run:
         else:
             log(f"{mirror(kit, self.rpa)} file(s) copied from {kit}")
 
+    def old_kit_stamps(self):
+        """A run whose 3d (or final) was stamped by the kit before 3c2 (or selfcheck) existed: its stamp names 3c's
+        (3d's) id. The new stage is stamped skipped in between and the later stamp re-chained to it, so the finished
+        DPO / final is not done again (the ps1 does the same)."""
+        for new, before, later in (("3c2", "3c", "3d"), ("selfcheck", "3d", "final")):
+            b, n, lt = (read_json(self.stamp_file(x)) for x in (before, new, later))
+            if not (b and lt and not n and b.get("id") and ps(lt.get("after")) == ps(b.get("id"))):
+                continue
+            h = {"id": str(uuid.uuid4()), "after": ps(b.get("id")), "stage": new, "time": now_s(), "lever": "skipped",
+                 "why": f"{later} was done by the kit before this stage existed"}
+            if new == "3c2":
+                h["best_it"] = 1
+            write_json(self.stamp_file(new), h)
+            lt["after"] = h["id"]
+            write_json(self.stamp_file(later), lt)
+            log(f"stage {new}: stamped skipped ({h['why']})")
+
     def redo(self):
         r = self.a.redo
         if not r:
@@ -1578,17 +1598,26 @@ class Run:
 
     # ---- 3c2: the loop (notes/RECURSIVE_PLAN.md idea 1): at most --rft-iters more 3c rounds, only on its gates
     def loop_probe(self, name, pack, d):
-        """The loop's probe: pack samples the fixed probe set (k = 8, scored only). -> its report.json (relative)."""
+        """The loop's probe: pack samples the fixed probe set (k = 8, scored only). -> its report.json (relative).
+        Only a whole probe counts (report complete: every prompt answered); a cut one resumes on the next run."""
         rep = d / "report.json"
         done = read_json(d / "probe_done.json")
         if done and rep.exists() and ps(done.get("pack")) == self.pack_id(pack):
             return self.rel(rep)
         self.step(f"3c2: the {name} model samples the {PROBE_N} probe prompts (8 answers each; scored, never kept)")
-        self.need(f"3c2/probe {name}", "rft_probe")
+        minutes, capped = self.capped(PROBE_MINUTES, least=PROBE_LEAST)
+        if minutes is None:
+            raise BudgetStop(f"3c2/probe {name}")
         self.cool(60)
         rc = self.py_run("loop_3c2.txt", argv_rft_probe(self.rel(pack), self.rel(self.stage_dir("3c2") /
                                                                                   "probe_records.jsonl"),
-                                                       self.rel(d)), key="rft_probe")
+                                                       self.rel(d), minutes), key=None if capped else "rft_probe")
+        r = read_json(rep) or {}
+        if rc == 4 or (rc == 0 and r.get("complete") is False):
+            if capped:
+                raise BudgetStop(f"3c2/probe {name}")
+            raise Stop(f"the {name} probe did not answer all {PROBE_N} prompts in {PROBE_MINUTES} min. Run this "
+                       f"script again to continue it (its answers so far are kept).")
         if rc != 0 or not rep.exists():
             raise Stop(f"the {name} probe sampling stopped (exit {rc}). Run this script again to continue it.")
         write_json(d / "probe_done.json", {"pack": self.pack_id(pack), "time": now_s()})
@@ -1597,7 +1626,10 @@ class Run:
     def loop_stats(self, work, out):
         if not out.exists():
             self.need("3c2/stats", "loop_stats")
-            self.py_run("loop_3c2.txt", argv_loop_stats(self.rel(work), self.rel(out)), key="loop_stats")
+            rc = self.py_run("loop_3c2.txt", argv_loop_stats(self.rel(work), self.rel(out)), key="loop_stats")
+            if rc != 0 or not out.exists():
+                raise Stop(f"rft_loop.py stats of {self.rel(work)} stopped (exit {rc}). Run this script again to "
+                           f"continue it.")
         return self.rel(out)
 
     def stage_3c2(self, probe, s3b, s3c):
@@ -1621,7 +1653,7 @@ class Run:
         self.step("3c2 the loop's 0-GPU gates on 3c-1's own samples (pass@8 - pass@1, hard kept rows, confusion hits)")
         st1 = self.loop_stats(rft1, C2 / "stats_it1.json")
         new1 = [self.rel(self.at(s3c["numbers"])), st1]
-        g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + ["--ref"] + ref3b, soft=True)
+        g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + ["--ref"] + ref3b)
         p1 = ""
         if g.get("lever") == "probe":
             pf = C2 / "probe_records.jsonl"
@@ -1633,7 +1665,7 @@ class Run:
                     raise Stop("the loop's probe set could not be made (see above)")
             p3b = self.loop_probe("3b", s3b["pack"], C2 / "probe_3b")
             p1 = self.loop_probe("3c-1", s3c["pack"], C2 / "probe_it1")
-            g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + [p1] + ["--ref"] + ref3b + [p3b], soft=True)
+            g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + [p1] + ["--ref"] + ref3b + [p3b])
         if g.get("lever") != "go":
             self.mark_done("3c2", {"lever": "stop", "why": f"loop gate: {ps(g.get('lever'))}", "best_it": 1})
             return
@@ -1680,7 +1712,7 @@ class Run:
             pr = self.loop_probe(f"round {n}", t["pack"], C2 / f"probe_it{n}")
             self.step(f"3c2 round {n} 6/6: the round gate (continue / keep / stop / revert)")
             gi = self.gate("3c-iter", D / "gate_iter.json", ["--new", nums, st, pr, "--prev"] + best["prev"] +
-                           ["--ref"] + ref3b, soft=True)
+                           ["--ref"] + ref3b)
             lever = ps(gi.get("lever"))
             if lever in ("continue", "keep"):
                 best = {"it": n, "pack": t["pack"], "prev": [nums, st, pr], "work": work}
@@ -1811,7 +1843,10 @@ class Run:
         env = {"OOA_SELFCHECK_PAIRS": str(table.resolve())}
         self.step(f"selfcheck 3/4 the self-check off and on, 2 seeds each, on {name} (289 and wired-composed sets, "
                   "job by job)")
-        minutes, capped = self.capped(a.suite_minutes, parts=4, least=EST["suite_min"] / 4)
+        # round3_suite selfcheck: off and on, 2 seeds, each scoring its sets with --minutes per set (289, and
+        # wired-composed with an eval folder): every capped set is one part of what the budget leaves
+        k = 2 * 2 * (2 if self.eval_dir.exists() else 1)
+        minutes, capped = self.capped(a.suite_minutes, parts=k, least=EST["suite_min"] / k)
         if minutes is None:
             raise BudgetStop("selfcheck/scoring")
         off_from = pack.parent / "suite"
@@ -1876,6 +1911,7 @@ class Run:
     def run(self):
         self.setup()
         self.backup_and_kit()
+        self.old_kit_stamps()
         self.redo()
         if not self.stage_3a():
             return 0

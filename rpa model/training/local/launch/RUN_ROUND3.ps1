@@ -300,6 +300,7 @@ function Loop-Stats([string]$work, [string]$out) {
     # rft_loop.py stats: pass@1 / pass@k per bucket, hard kept rows, confusion hits, distinct kept sequences
     if (-not (Test-Path -LiteralPath $out)) {
         $rc = Run-Py "loop_3c2.txt" @("training\local\rft_loop.py", "stats", "--work", $work, "--out", $out)
+        if ($rc -ne 0 -or -not (Test-Path -LiteralPath $out)) { Stop-Run "rft_loop.py stats of $work stopped (exit $rc). Run this script again to continue it." }
     }
     return $out
 }
@@ -312,7 +313,10 @@ function Loop-Probe([string]$name, [string]$pack, [string]$dir) {
     Cool 60
     $rc = Run-Py "loop_3c2.txt" @("training\local\round3_suite.py", "run", "--pack", $pack, "--",
                                   "training\local\make_rft_data.py", "--prompts", (Join-Path (Stage-Dir "3c2") "probe_records.jsonl"),
-                                  "--n", "500", "--k", "8", "--rule", "strict", "--minutes", "120", "--work", $dir, "--probe")
+                                  "--n", "500", "--k", "8", "--rule", "strict", "--minutes", "300", "--work", $dir, "--probe")
+    # only a whole probe counts (every prompt answered: the go / stop numbers compare the same 500 prompts)
+    $r = Read-Json $rep
+    if ($rc -eq 4 -or ($rc -eq 0 -and $r -and $r.complete -eq $false)) { Stop-Run "the $name probe did not answer all 500 prompts in 300 min. Run this script again to continue it (its answers so far are kept)." }
     if ($rc -ne 0 -or -not (Test-Path -LiteralPath $rep)) { Stop-Run "the $name probe sampling stopped (exit $rc). Run this script again to continue it." }
     Write-Json (Join-Path $dir "probe_done.json") @{ pack = (Pack-Id $pack); time = (Get-Date -Format s) }
     return $rep
@@ -457,6 +461,21 @@ function Eval-Args([string]$state) {
     return ,$a
 }
 $Mark = if ($NoInstall) { "done_noinstall.txt" } else { "done.txt" }     # a score-only run never stands for an install
+
+# a run whose 3d (or final) was stamped by the kit before 3c2 (or selfcheck) existed: the new stage is stamped skipped
+# in between and the later stamp re-chained to it, so the finished DPO / final is not done again (round3_run.py too)
+foreach ($t in @(@("3c2", "3c", "3d"), @("selfcheck", "3d", "final"))) {
+    $nw, $bf, $lt = $t[0], $t[1], $t[2]
+    $b = Read-Json (Stamp-File $bf); $n = Read-Json (Stamp-File $nw); $l = Read-Json (Stamp-File $lt)
+    if ($b -and $l -and -not $n -and "$($b.id)" -and "$($l.after)" -eq "$($b.id)") {
+        $h = @{ id = [guid]::NewGuid().ToString(); after = "$($b.id)"; stage = $nw; time = (Get-Date -Format s); lever = "skipped"; why = "$lt was done by the kit before this stage existed" }
+        if ($nw -eq "3c2") { $h.best_it = 1 }
+        Write-Json (Stamp-File $nw) $h
+        $l.after = $h.id
+        Write-Json (Stamp-File $lt) $l
+        Write-Host "stage $nw`: stamped skipped ($($h.why))" -ForegroundColor Yellow
+    }
+}
 
 # -Redo STAGE: that stage's stamp and folder go once (redo_<stage>.txt holds "pending", then the new stamp's id, so
 # running the same line again continues instead of redoing it again; delete that file to redo it once more)
@@ -956,7 +975,7 @@ if ($S3c -and (Stage-Wanted "3c2") -and -not (Stage-Done "3c2")) {
         $st1 = Loop-Stats $Rft1 (Join-Path $C2 "stats_it1.json")
         $new1 = @("$($S3c.numbers)", $st1)
         $gla = @("--new") + $new1 + @("--ref") + $ref3b
-        $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla -Soft
+        $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla
         $p1 = ""
         if ($g.lever -eq "probe") {
             $pf = Join-Path $C2 "probe_records.jsonl"
@@ -970,7 +989,7 @@ if ($S3c -and (Stage-Wanted "3c2") -and -not (Stage-Done "3c2")) {
             $p3b = Loop-Probe "3b" "$($S3b.pack)" (Join-Path $C2 "probe_3b")
             $p1 = Loop-Probe "3c-1" "$($S3c.pack)" (Join-Path $C2 "probe_it1")
             $gla = @("--new") + $new1 + @($p1, "--ref") + $ref3b + @($p3b)
-            $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla -Soft
+            $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla
         }
         if ($g.lever -ne "go") {
             $null = Mark-Done "3c2" @{ lever = "stop"; why = "loop gate: $($g.lever)"; best_it = 1 }
@@ -1017,7 +1036,7 @@ if ($S3c -and (Stage-Wanted "3c2") -and -not (Stage-Done "3c2")) {
                 Write-Step "3c2 round $n 6/6: the round gate (continue / keep / stop / revert)"
                 $prevN = $best.prev
                 $gia = @("--new", $nums, $stN, $prN, "--prev") + $prevN + @("--ref") + $ref3b
-                $gi = Gate "3c-iter" (Join-Path $Dit "gate_iter.json") $gia -Soft
+                $gi = Gate "3c-iter" (Join-Path $Dit "gate_iter.json") $gia
                 $lever = "$($gi.lever)"
                 if ($lever -eq "continue" -or $lever -eq "keep") { $best = @{ it = $n; pack = "$($t.pack)"; prev = @($nums, $stN, $prN); work = $work } }
                 $easy += $work

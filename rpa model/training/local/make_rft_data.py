@@ -55,7 +55,8 @@ Loop rounds (notes/RECURSIVE_PLAN.md idea 1, round 3 stage 3c2; every option is 
   --seq-cap N          at most N kept rows per real action sequence (a guard against collapse)
   --carry FILE ...     earlier rounds' kept rows, merged after this round's (a prompt kept now wins), CARRY_CAP in all
   --probe              score only: the answers are scored (report.json with probe_pass1_pct) and nothing is kept,
-                       written into sft_render, or turned into fix rows or pairs (the loop's go / stop probe)."""
+                       written into sft_render, or turned into fix rows or pairs (the loop's go / stop probe). Exit 4
+                       (report "complete": false) when --minutes cut it; a run again continues from its answers."""
 import argparse
 import copy
 import json
@@ -880,12 +881,17 @@ def main(argv=None):
     rep = {"rule": a.rule, "k": a.k, "temperature": a.temperature, "work": str(work)}
     if a.probe:                   # the loop's probe: scored, never kept or trained on
         _rows, _f, r3 = select_strict(samples, easy_share, a.min_kept, a.seed)
+        answered = len({r["i"] for r in samples if "i" in r})
         rep.update({k: r3[k] for k in ("prompts", "pass_at_1", "pass_at_k", "hard_kept", "failed_answers")},
                    probe=True, probe_pass1_pct=round(100 * r3["pass_at_1"], 2),
-                   probe_passk_pct=round(100 * r3["pass_at_k"], 2), minutes=round((time.time() - t0) / 60, 1))
+                   probe_passk_pct=round(100 * r3["pass_at_k"], 2), minutes=round((time.time() - t0) / 60, 1),
+                   requests=len(recs), answered=answered, complete=answered >= len(recs))
         (work / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
         MB.log(f"probe: {rep['prompts']} prompts | right with 1 answer {r3['pass_at_1']:.1%}, with {a.k} answers "
                f"{r3['pass_at_k']:.1%} (scored only) -> {work / 'report.json'}")
+        if not rep["complete"]:       # the go / stop numbers compare whole probes only: run again to continue
+            MB.log(f"   probe cut by --minutes: {answered}/{len(recs)} prompts answered (exit 4; run again to continue)")
+            return 4
         return 0 if rep["prompts"] else 1
     sft.mkdir(parents=True, exist_ok=True)
     out = sft / "rft_train.jsonl"

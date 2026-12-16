@@ -1675,8 +1675,11 @@ class Router:
             r = copy.copy(self)
             r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
             r._mode = {"mode": chosen, "asked": mode, "why": f"{why}; answered as {len(flows)} blocks"}
+        # no self-check on the joined blocks: its prefix / fix-prompt routes would rewrite the whole long request in
+        # one answer (the case the step path avoids), and a block alone cannot be checked against the whole request
+        # (every later clause reads as uncovered); the install gate scores the split path (OOA_STEP=0) only
         res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(flows)} blocks, step by step"], t0,
-                     assistant, existing, plan=plan, parts=True, self_check=SC.is_on(self.policy, self))
+                     assistant, existing, plan=plan, parts=True, self_check=False)
         res["step"] = {"blocks": len(flows), "ended": ended}
         return res
 
