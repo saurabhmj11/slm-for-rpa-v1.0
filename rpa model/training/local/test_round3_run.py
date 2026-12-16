@@ -641,9 +641,8 @@ def test_a_cut_loop_probe_is_never_used_and_continues():
     stops with "run again"; the next run probes again and the gate reads the whole one."""
     with tempfile.TemporaryDirectory() as t:
         root, kit = fresh_pc(t)
-        lv = {"loop": ["probe", "stop"]}
-        assert run(root, kit, Fake(levers=lv), "--until", "3c")[0] == 0
-        fake = Fake(levers=lv)
+        assert run(root, kit, Fake(levers={"loop": ["probe", "stop"]}), "--until", "3c")[0] == 0
+        fake = Fake(levers={"loop": ["probe", "stop"]})
         fake.probe_need = 1000
         rc, out = run(root, kit, fake, "--hours", "3")
         assert rc == 3 and "3c2/probe 3b" in out, out[-1500:]
@@ -651,11 +650,11 @@ def test_a_cut_loop_probe_is_never_used_and_continues():
         assert pr and float(pr[0][pr[0].index("--minutes") + 1]) < R.PROBE_MINUTES
         d = root / "rpa model" / "local_run" / "round3" / "3c2"
         assert not (d / "probe_3b" / "probe_done.json").exists() and not stamps(root)["3c2"]
-        fake2 = Fake(levers=lv)
+        fake2 = Fake(levers={"loop": ["probe", "stop"]})
         fake2.probe_need = 1000
         rc, out = run(root, kit, fake2)
         assert rc == 1 and "did not answer all 500 prompts" in out and not stamps(root)["3c2"]
-        rc, out = run(root, kit, Fake(levers=lv))
+        rc, out = run(root, kit, Fake(levers={"loop": ["probe", "stop"]}))
         assert rc == 0 and (d / "probe_3b" / "probe_done.json").exists() and stamps(root)["3c2"]["lever"] == "stop"
 
 
