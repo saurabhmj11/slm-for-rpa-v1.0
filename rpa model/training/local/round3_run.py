@@ -1816,6 +1816,11 @@ class Run:
         if a.skip_selfcheck:
             self.mark_done("selfcheck", {"lever": "skipped", "why": "--skip-selfcheck"})
             return
+        if ps((read_json(self.stamp_file("probes")) or {}).get("retry")) == "kill" and not a.force_selfcheck:
+            log("selfcheck skipped: the retry offline probe said kill (its best case gains nothing on composed); "
+                "--force-selfcheck runs it all the same")
+            self.mark_done("selfcheck", {"lever": "skipped", "why": "retry offline probe: kill"})
+            return
         self.step("selfcheck 1/4 the checkpoint final installs (the best that passed its gate, else the model "
                   "installed now)")
         pick = self.best_pick(S / "best.json")
@@ -1969,6 +1974,8 @@ def build_parser():
                     f"0: none, at most {MAX_EXTRA_ROUNDS})")
     ap.add_argument("--skip-ultra", action="store_true", help="probes: not the jobs-forced-to-ultra composed scoring")
     ap.add_argument("--skip-selfcheck", action="store_true", help="no self-check install gate (it stays off)")
+    ap.add_argument("--force-selfcheck", action="store_true", help="run the self-check install gate even when the "
+                    "probes stage's retry offline probe said kill (normally skipped then)")
     ap.add_argument("--allow-cpu", "--cpu-only", dest="allow_cpu", action="store_true",
                     help="no GPU: everything on the CPU (train_pc --allow-cpu)")
     ap.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],

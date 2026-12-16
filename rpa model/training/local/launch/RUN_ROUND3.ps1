@@ -52,6 +52,7 @@ param(
     [int]$RftIters = 1,          # 3c2: more 3c rounds at most, each only when its gate passes (0: none, at most 2)
     [switch]$SkipUltra,          # probes: leave out the composed set with every job forced to ultra (hours of scoring)
     [switch]$SkipSelfCheck,      # no self-check install gate (the self-check stays off)
+    [switch]$ForceSelfCheck,     # run the self-check install gate even when the probes stage's retry probe said kill
     [switch]$FullSpeed,          # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
     [switch]$CpuOnly             # a PC without an NVIDIA GPU: everything on the CPU (training takes 1-3 days, not 2 h)
 )
@@ -1121,8 +1122,12 @@ $S3d = Stage-Done "3d"
 if ($S3d -and (Stage-Wanted "selfcheck") -and -not (Stage-Done "selfcheck")) {
     Enter-Stage "selfcheck"
     $ScDir = Stage-Dir "selfcheck"
+    $ProbesStamp = Read-Json (Stamp-File "probes")
     if ($SkipSelfCheck) {
         $null = Mark-Done "selfcheck" @{ lever = "skipped"; why = "-SkipSelfCheck" }
+    } elseif ($ProbesStamp -and "$($ProbesStamp.retry)" -eq "kill" -and -not $ForceSelfCheck) {
+        Write-Host "selfcheck skipped: the retry offline probe said kill (its best case gains nothing on composed); -ForceSelfCheck runs it all the same"
+        $null = Mark-Done "selfcheck" @{ lever = "skipped"; why = "retry offline probe: kill" }
     } else {
         Write-Step "selfcheck 1/4 the checkpoint final installs (the best that passed its gate, else the model installed now)"
         $pick = Best-Pick (Join-Path $ScDir "best.json")
