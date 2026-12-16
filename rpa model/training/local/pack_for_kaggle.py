@@ -303,8 +303,8 @@ def content(rel, src, scrub):
 
 
 # ---------------------------------------------------------------------------------------------- writing
-def write(files, out, as_zip=False, scrub=None):
-    """The upload (folder or zip) with kaggle_kit.json. -> manifest."""
+def write(files, out, as_zip=False, scrub=None, marker=K.MARKER):
+    """The upload (folder or zip) with kaggle_kit.json (marker=K.CODE_MARKER: a code-only update). -> manifest."""
     out = Path(out)
     entries = {}
     zf = None
@@ -349,12 +349,37 @@ def write(files, out, as_zip=False, scrub=None):
            "helper": K.stored_name(f"{K.KIT}/{K.RPA}/training/local/kaggle_round3.py"), "files": entries}
     text = json.dumps(man, indent=0)
     if zf is not None:
-        zf.writestr(prefix + K.MARKER, text)
+        zf.writestr(prefix + marker, text)
         zf.close()
         os.replace(tmp, out)
     else:
-        (out / K.MARKER).write_text(text, encoding="utf-8")
+        (out / marker).write_text(text, encoding="utf-8")
     return man
+
+
+def code_files(code=None):
+    """A code-only update: the round-3 kit's code files (launch/build_kit.py's list) as {"v7/rpa model/...": path}."""
+    sys.path.insert(0, str(HERE / "launch"))
+    import build_kit
+    root = Path(code).resolve() if code else build_kit.RPA
+    out = {}
+    for p in build_kit.files():
+        rel = p.relative_to(build_kit.RPA).as_posix()
+        src = root / rel
+        if src.is_file():
+            out[f"{K.KIT}/{K.RPA}/{rel}"] = src
+    return out
+
+
+def code_only(out, as_zip=True, code=None):
+    """Write the code-only update (ooa_code.zip): about 2 MB, uploaded as a second small Kaggle dataset; the notebook
+    lays it over the big kit, so new code needs no new upload of the kit. -> manifest."""
+    files = code_files(code)
+    need = [f"{K.KIT}/{K.RPA}/training/local/{n}" for n in ("kaggle_round3.py", "round3_run.py", "train_pc.py")]
+    missing = [n for n in need if n not in files]
+    if missing:
+        raise SystemExit(f"the code update needs: {', '.join(missing)}")
+    return write(files, out, as_zip, None, K.CODE_MARKER)
 
 
 def nanochat_deps(rpa):
@@ -405,7 +430,9 @@ def sizes(files):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--kit", required=True, help="the v7 folder (holds 'rpa model')")
+    ap.add_argument("--kit", default=None, help="the v7 folder (holds 'rpa model'); not needed with --code-only")
+    ap.add_argument("--code-only", action="store_true", help="only the code (ooa_code.zip, about 2 MB): a second "
+                    "small dataset the notebook lays over the kit already uploaded")
     ap.add_argument("--code", default=str(HERE.parent.parent), help="the round-3 kit's 'rpa model' (its code)")
     ap.add_argument("--out", default=None)
     ap.add_argument("--results", default=None, help="default: round3_results beside the v7 folder")
@@ -414,6 +441,17 @@ def main(argv=None):
     ap.add_argument("--full-sft", action="store_true", help="keep synth_train.jsonl (only a redo of 3a reads it)")
     ap.add_argument("--dry-run", action="store_true", help="list the sizes only")
     a = ap.parse_args(argv)
+    if a.code_only:
+        out = Path(a.out).resolve() if a.out else Path.cwd() / "ooa_code.zip"
+        if out.suffix != ".zip":
+            out = out.with_suffix(".zip")
+        man = code_only(out, True, a.code)
+        log(f"DONE: {out} ({out.stat().st_size / 1e6:.1f} MB, {len(man['files'])} code files, id {man['kit_id']})")
+        log("Kaggle: Create > New Dataset, drag this zip in, name it ooa-code, Private, Create. Then Add Input: it, "
+            "beside the big kit dataset (to update it later: the dataset's New Version).")
+        return 0
+    if not a.kit:
+        ap.error("--kit is needed (or --code-only)")
     kit = Path(a.kit).resolve()
     code = Path(a.code).resolve() if a.code else None
     results = Path(a.results) if a.results else kit.parent / K.RESULTS

@@ -41,6 +41,8 @@ import zipfile
 from pathlib import Path
 
 MARKER = "kaggle_kit.json"           # the kit's manifest (at the top of the uploaded folder)
+CODE_MARKER = "ooa_code.json"       # a code-only update's manifest (a small second dataset: pack_for_kaggle --code-only)
+CODE_APPLIED = ".round3_code.json"  # in /kaggle/working: the code update laid over the kit in this session
 WORK = "round3_work"                 # the saved state (the notebook's Output)
 WORK_STATE = "work_state.json"
 KIT = "v7"                           # the v7 folder (holds "rpa model"): round3_run.py --root
@@ -172,14 +174,14 @@ def walk_find(top, name, depth=5):
 class Kit:
     """The uploaded kit: a folder with kaggle_kit.json (Kaggle extracts an uploaded zip) or the zip itself."""
 
-    def __init__(self, path, zip_prefix=None):
+    def __init__(self, path, zip_prefix=None, marker=MARKER):
         self.path = Path(path)
         self.zip_prefix = zip_prefix
         if zip_prefix is None:
-            self.manifest = read_json(self.path / MARKER, {})
+            self.manifest = read_json(self.path / marker, {})
         else:
             with zipfile.ZipFile(self.path) as z:
-                self.manifest = json.loads(z.read(zip_prefix + MARKER).decode("utf-8"))
+                self.manifest = json.loads(z.read(zip_prefix + marker).decode("utf-8"))
         self.files = self.manifest.get("files") or {}
         self.id = self.manifest.get("kit_id") or "-"
 
@@ -227,10 +229,11 @@ class Kit:
         return n
 
 
-def find_kit(inp=None):
-    """The uploaded kit under /kaggle/input (the newest when there are several), or None."""
+def find_kit(inp=None, marker=MARKER):
+    """The uploaded kit under /kaggle/input (the newest when there are several), or None. marker=CODE_MARKER: the
+    newest code-only update instead (find_code)."""
     inp = Path(inp or input_dir())
-    kits = [Kit(d) for d in walk_find(inp, MARKER) if (d / MARKER).is_file()]
+    kits = [Kit(d, None, marker) for d in walk_find(inp, marker, depth=6) if (d / marker).is_file()]
     if not kits:
         for dp, dns, fns in os.walk(inp):
             if len(Path(dp).parts) - len(inp.parts) >= 4:
@@ -239,13 +242,29 @@ def find_kit(inp=None):
                 if f.lower().endswith(".zip"):
                     try:
                         with zipfile.ZipFile(Path(dp) / f) as z:
-                            m = [n for n in z.namelist() if n == MARKER or n.endswith("/" + MARKER)]
+                            m = [n for n in z.namelist() if n == marker or n.endswith("/" + marker)]
                     except (OSError, zipfile.BadZipFile):
                         continue
                     if m:
-                        kits.append(Kit(Path(dp) / f, m[0][:-len(MARKER)]))
+                        kits.append(Kit(Path(dp) / f, m[0][:-len(marker)], marker))
     kits = [k for k in kits if k.files]
     return max(kits, key=lambda k: k.manifest.get("made", "")) if kits else None
+
+
+def find_code(inp=None):
+    """The newest code-only update under /kaggle/input (a small dataset made by pack_for_kaggle.py --code-only), or
+    None. Its files are code under v7/rpa model: laid over the kit and the saved state, so new code needs no new
+    upload of the big kit."""
+    return find_kit(inp, CODE_MARKER)
+
+
+def apply_code(code, working=None):
+    """The code update's files over working (after the kit and the saved state). Safe to run again. -> files laid."""
+    working = Path(working or working_dir())
+    n = code.copy_to(working)
+    write_json(working / CODE_APPLIED, {"code_id": code.id, "made": code.manifest.get("made"), "files": n,
+                                        "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+    return n
 
 
 def find_previous(inp=None, working=None):
@@ -416,6 +435,10 @@ def cell_check(hours=11, need_gpu=True, quota_hours=None):
                          "you uploaded (kaggle_upload), then run this cell again.")
     log(f"kit: {kit.path} ({len(kit.files)} files, {gb(kit.size())}, made {kit.manifest.get('made', '?')}"
         f"{', one zip' if kit.is_zip else ''})")
+    code = find_code()
+    if code is not None:
+        log(f"code update: {code.path} ({len(code.files)} files, made {code.manifest.get('made', '?')}): its code "
+            "runs over the kit's")
     prev = find_previous()
     if prev:
         st = read_json(prev / WORK_STATE, {})
@@ -583,6 +606,12 @@ def cell_restore():
     if kit is None:
         raise RuntimeError("no kit: run cell 1 first")
     restore(kit, find_previous(), working)
+    code = find_code()
+    if code is not None:
+        n = apply_code(code, working)
+        log(f"code update {code.path} (made {code.manifest.get('made', '?')}): {n} code files laid over the kit")
+    else:
+        log("no code update (ooa_code) among the inputs: the kit's own code runs")
     rpa = working / KIT / RPA
     st = stages_status(rpa)
     log(f"stages now: {describe(st)}; installed model step {installed_step(rpa)}")

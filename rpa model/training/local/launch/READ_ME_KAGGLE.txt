@@ -19,6 +19,16 @@ go) and selfcheck (the self-check scored off and on, 2 seeds, about 8-10 h; fina
 round3_model.zip then carries the setting and its table even when no new model was installed). To save GPU hours, set in cell 1
 EXTRA = "--skip-ultra" (no ultra scoring), and/or add "--rft-iters 0" (no extra 3c rounds) or "--skip-selfcheck".
 
+NEW CODE WITHOUT A NEW UPLOAD (ooa_code.zip). When a newer kit comes and your big dataset is already on Kaggle, do
+not upload it again. Upload only ooa_code.zip (about 2 MB; made by: python training/local/pack_for_kaggle.py
+--code-only), as a second small dataset:
+  a. kaggle.com > Create > New Dataset: drag ooa_code.zip in, name it ooa-code, Private, Create. (Next time: open
+     that dataset > New Version, drag the newer zip in.)
+  b. In the notebook: Add Input > Your Datasets > ooa-code, beside the big dataset (and the last session's Output).
+  c. File > Import Notebook: the newer round3_kaggle.ipynb (it loads the helper from ooa-code), then Save & Run All.
+Cell 1 says "code update: ..." and cell 2 "... code files laid over the kit". The model, data and saved state are
+unchanged; only the code is newer.
+
 You need: this kit folder (unzipped round3_kit.zip), the v7 folder on the PC, about 10 GB free disk beside it, and
 internet on the PC for the upload.
 

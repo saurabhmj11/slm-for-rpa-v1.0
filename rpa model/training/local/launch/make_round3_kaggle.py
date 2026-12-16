@@ -26,7 +26,8 @@ carries on where the PC (or the last Kaggle session) stopped.
 
 **Before you start** (details in `READ_ME_KAGGLE.txt`)
 1. Right panel: **Session options > Accelerator > GPU T4 x2** (or GPU P100). GPUs need a phone-verified account.
-2. **Add Input**: the dataset you uploaded from the PC (`PACK_FOR_KAGGLE.ps1` made it).
+2. **Add Input**: the dataset you uploaded from the PC (`PACK_FOR_KAGGLE.ps1` made it), and the small code
+   update `ooa-code` when there is one (`ooa_code.zip`): its code runs over the kit's, no new kit upload needed.
 3. Not the first session? **Add Input > Your Work**: this notebook (its newest version), so the saved state comes in.
 4. In cell 1 set **GPU_HOURS_LEFT** to the GPU hours Kaggle shows as left this week (every session).
 5. **Save Version > Save & Run All (Commit)**. Only a committed run keeps its Output.
@@ -47,17 +48,21 @@ EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
 
-def _helper_dir():
-    """The folder of kaggle_round3.py inside the kit (a folder with kaggle_kit.json, or one zip holding it)."""
+def _helper_dir(mark):
+    """The folder of kaggle_round3.py inside an input with this manifest (a folder, or one zip holding it)."""
     top = len(os.path.abspath(INPUT).split(os.sep))
+    found = []
+    for dp, dns, fns in os.walk(INPUT):
+        if len(os.path.abspath(dp).split(os.sep)) - top >= 6:
+            dns[:] = []
+        if mark in fns:
+            with open(os.path.join(dp, mark), encoding="utf-8") as f:
+                m = json.load(f)
+            found.append((m.get("made", ""), os.path.dirname(os.path.join(dp, m["helper"]))))
+    if found:
+        return max(found)[1]
     for dp, dns, fns in os.walk(INPUT):
         if len(os.path.abspath(dp).split(os.sep)) - top >= 5:
-            dns[:] = []
-        if "kaggle_kit.json" in fns:
-            with open(os.path.join(dp, "kaggle_kit.json"), encoding="utf-8") as f:
-                return os.path.dirname(os.path.join(dp, json.load(f)["helper"]))
-    for dp, dns, fns in os.walk(INPUT):
-        if len(os.path.abspath(dp).split(os.sep)) - top >= 4:
             dns[:] = []
         for name in fns:
             if not name.lower().endswith(".zip"):
@@ -67,18 +72,20 @@ def _helper_dir():
             except (OSError, zipfile.BadZipFile):
                 continue
             with z:
-                marks = [n for n in z.namelist() if n.split("/")[-1] == "kaggle_kit.json"]
+                marks = [n for n in z.namelist() if n.split("/")[-1] == mark]
                 if marks:
-                    pre = marks[0][:-len("kaggle_kit.json")]
+                    pre = marks[0][:-len(mark)]
                     helper = json.loads(z.read(marks[0]))["helper"]
-                    os.makedirs("/tmp/round3_boot", exist_ok=True)
-                    with open("/tmp/round3_boot/kaggle_round3.py", "wb") as f:
+                    d = "/tmp/round3_boot_" + mark.split(".")[0]
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, "kaggle_round3.py"), "wb") as f:
                         f.write(z.read(pre + helper))
-                    return "/tmp/round3_boot"
+                    return d
     return None
 
 
-_d = _helper_dir()
+# the newest code: the small code update (ooa_code) when it is an input, else the kit's own
+_d = _helper_dir("ooa_code.json") or _helper_dir("kaggle_kit.json")
 if _d is None:
     raise RuntimeError("NO KIT FOUND under /kaggle/input. Right panel: Add Input > Your Datasets > the dataset you "
                      "uploaded from the PC, then run this cell again.")

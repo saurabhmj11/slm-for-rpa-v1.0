@@ -701,6 +701,41 @@ def test_no_personal_names_or_private_ids_in_the_new_files():
         assert not re.search(r"claude|anthropic|gpt-4|llama|gemini", text, re.I) or p == Path(__file__), p
 
 
+def test_code_update_lays_new_code_over_an_old_kit_and_the_notebook_loads_its_helper():
+    """The big kit is uploaded once; new code comes as a small second dataset (pack_for_kaggle --code-only). Cell 1
+    loads kaggle_round3.py from it, and restore lays its code over the kit and the saved state."""
+    with tempfile.TemporaryDirectory() as t:
+        kit, out, man = _upload(t)
+        inp, work = _env(t)
+        shutil.copytree(out, inp / "datasets" / "owner" / "ooa-model" / "kaggle_upload")
+        z = Path(t) / "ooa_code.zip"
+        cm = P.code_only(z)
+        assert z.stat().st_size < 5e6 and len(cm["files"]) > 100 and " " not in cm["helper"]
+        assert all(r.startswith(R + "/") for r in cm["files"])
+        assert all(not r.endswith((".pt", ".pkl")) for r in cm["files"])
+        with zipfile.ZipFile(z) as zf:                       # Kaggle extracts an uploaded zip into a folder
+            zf.extractall(inp / "datasets" / "owner" / "ooa-code")
+        code = K.find_code()
+        assert code is not None and code.id == cm["kit_id"] and K.find_kit().id == man["kit_id"]
+        # the notebook's cell 1 picks the code update's helper
+        src = "".join(M.notebook()["cells"][1]["source"])
+        ns = {}
+        exec(src.split("_d = _helper_dir(")[0].replace("import importlib, json, os, sys, zipfile",
+                                                       "import importlib, json, os, sys, zipfile"), ns)
+        d = ns["_helper_dir"]("ooa_code.json")
+        assert d and Path(d, "kaggle_round3.py").read_bytes() == (HERE / "kaggle_round3.py").read_bytes()
+        assert ns["_helper_dir"]("kaggle_kit.json")
+        # restore: the kit, then the code over it
+        K.restore(K.find_kit(), None, work)
+        train = work / R / "training/local/train_pc.py"
+        assert train.read_bytes() != (HERE / "train_pc.py").read_bytes()          # the kit's (fake) old code
+        n = K.apply_code(code, work)
+        assert n == len(cm["files"]) and train.read_bytes() == (HERE / "train_pc.py").read_bytes()
+        assert (work / R / "serving/self_check.py").is_file()
+        assert K.read_json(work / K.CODE_APPLIED)["code_id"] == cm["kit_id"]
+        assert K.apply_code(code, work) == n                                       # again: the same
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in sorted((n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)):
