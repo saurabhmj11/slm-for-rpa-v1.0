@@ -53,6 +53,12 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         compared by selfcheck_offline.py --ultra against the same set in auto. The mode goes into the stamp and
         numbers.json ("eval_mode"), so its answers never mix with auto ones.
 
+Two GPUs: --gpus N on score, selfcheck and run (or OOA_GPUS=N in the environment) scores every set the server
+answers (289, composed, step, oracle, wired_composed, my_requests; run: the script's eval_pc scorings) with N
+processes, one per GPU, merged into the same answer files and numbers.json (training/local/gpu_shards.py). Unset or
+1, or fewer than 2 GPUs found: one process, as before. The held-out greedy sets (wired_jobs, split_noseq) stay in
+this process on one GPU.
+
 No AI model writes anything here: scores come from the checker, reward_v4 and the eval sets made by code."""
 import argparse
 import json
@@ -476,6 +482,11 @@ def step_numbers(res, comp, log):
             "step_fallbacks": sum(1 for i in ids if not (last.get(prompt[i]) or {}).get("ok"))}
 
 
+def oracle_head(SS, jobs_f):
+    """score_split's oracle scorer as eval_pc.run_scoring's head: the argv score_split.run_oracle_scoring runs."""
+    return [str(Path(SS.__file__).resolve()), "oracle-score", "--jobs", str(jobs_f)]
+
+
 def suite_rows(rpa, eval_dir):
     """The suite's row lists: (289 rows, composed rows, wired-composed rows)."""
     _paths(rpa)
@@ -571,10 +582,10 @@ def score_main(a):
             old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP",
                                                   "OOA_SELFCHECK", "OOA_EVAL_MODE")}
             os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
-            try:
-                res = SS.run_oracle_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context",
-                                            orows, a.minutes, a.retries, rpa / "platform", out / "oracle.json",
-                                            a.threads, jobs_f)
+            try:                           # score_split.run_oracle_scoring's process (the same argv), on N GPUs too
+                res = E.run_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context", orows,
+                                    a.minutes, a.retries, rpa / "platform", out / "oracle.json", a.threads,
+                                    head=oracle_head(SS, jobs_f))
             finally:
                 restore_env(old)
             nums["composed_oracle"] = sum(bool(res[i].get("right")) for i in res)
@@ -876,6 +887,10 @@ def selfcheck_install_main(a):
 
 
 # ---------------------------------------------------------------------------------------------------------- main
+GPUS_HELP = ("score on this many GPUs at once (one scoring process per GPU, merged into the same files; default "
+             "OOA_GPUS, else 1; auto: every visible GPU). Fewer GPUs found: one process")
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rpa", default=str(RPA_DEFAULT))
@@ -888,6 +903,7 @@ def build_parser():
     p.add_argument("--tokenizer", default=None)
     p = sub.add_parser("run")
     p.add_argument("--pack", required=True)
+    p.add_argument("--gpus", default=None, help=GPUS_HELP + " (the script's eval_pc scorings)")
     p.add_argument("script")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p = sub.add_parser("score")
@@ -904,6 +920,7 @@ def build_parser():
                                                                "run of a passing checkpoint with other seeds (plan D)")
     p.add_argument("--selfcheck", choices=("on", "off"), default=None,
                    help="the serving self-check (OOA_SELFCHECK) on / off in the sets the server answers")
+    p.add_argument("--gpus", default=None, help=GPUS_HELP)
     p.add_argument("--eval-mode", choices=EVAL_MODES, default=None,
                    help="OOA_EVAL_MODE for the sets the server answers (default auto, the app's own); ultra: every "
                         "request and every job of a split one in ultra (critic + best-of-4)")
@@ -931,6 +948,7 @@ def build_parser():
     p.add_argument("--minutes", type=float, default=600)
     p.add_argument("--retries", type=int, default=2)
     p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--gpus", default=None, help=GPUS_HELP)
     p = sub.add_parser("selfcheck-install")
     p.add_argument("--gate", required=True, help="round3_gate.py stage selfcheck's JSON")
     p.add_argument("--pack", default=None, help="the gated pack (the installed model must be it)")
@@ -944,6 +962,17 @@ def main(argv=None):
         pass
     argv = sys.argv[1:] if argv is None else list(argv)
     a = build_parser().parse_args(argv)
+    if getattr(a, "gpus", None) is not None:      # eval_pc.run_scoring reads OOA_GPUS (gpu_shards.py)
+        old = os.environ.get("OOA_GPUS")
+        os.environ["OOA_GPUS"] = str(a.gpus)
+        try:
+            return _main(a)
+        finally:
+            restore_env({"OOA_GPUS": old})
+    return _main(a)
+
+
+def _main(a):
     if a.cmd == "pack":
         info = make_pack(a.rpa, a.model, a.out, a.data, a.sft_from, a.tokenizer)
         print(f"pack {a.out}: step {info['step']} ({info.get('recipe') or 'no recipe'}; split "

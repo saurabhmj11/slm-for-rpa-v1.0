@@ -78,7 +78,24 @@ def model_health(d8, step):
     return ("broken", bad) if bad else ("ok", [])
 
 
-def optimizer_choice(d8, step, policy="auto", nan_before=False):
+def saved_world(d8, step, recorded=None):
+    """(GPUs the optimizer state saved with model_<step> was split over, rank files present). The checkpoint meta's
+    "ooa_world" (sft_setup.ddp_patch writes it on several GPUs) wins, else recorded (the run state's chunk_world),
+    else 1 (every one-GPU checkpoint). The rank files are optim_<step>_rank<r>.pt."""
+    d8 = Path(d8)
+    world = None
+    try:
+        world = json.loads((d8 / f"meta_{step:06d}.json").read_text(encoding="utf-8")).get("ooa_world")
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not isinstance(world, int) or world < 1:
+        world = int(recorded) if isinstance(recorded, int) and recorded >= 1 else 1
+    ranks = sorted(int(m.group(1)) for f in (d8.glob(f"optim_{step:06d}_rank*.pt") if d8.is_dir() else [])
+                   for m in [re.match(rf"optim_{step:06d}_rank(\d+)\.pt$", f.name)] if m)
+    return world, ranks
+
+
+def optimizer_choice(d8, step, policy="auto", nan_before=False, world=1, recorded=None):
     """Load the optimizer state saved with the model a chunk starts from (nanochat --load-optimizer)? -> (load, why).
 
     The state is loaded when it is there and finite: chat_sft has no learning-rate warmup, and a fresh AdamW's first
@@ -87,21 +104,33 @@ def optimizer_choice(d8, step, policy="auto", nan_before=False):
     last ~10-20 steps, so their value is that smooth start, nothing more. A float16 run (Colab T4, GradScaler)
     leaves no trace in them: GradScaler unscales the gradients before the optimizer step, so the moments are in real
     units and carry over to bfloat16. Fresh instead: policy "fresh", no saved state, a state that is not finite or
-    cannot be read, or (policy "auto") nan_before: an earlier try of this chunk went nan with the state loaded."""
+    cannot be read, or (policy "auto") nan_before: an earlier try of this chunk went nan with the state loaded.
+    world: the GPUs this chunk runs on. nanochat's optimizer keeps its state split over the GPUs (one file per rank),
+    so a state saved on another number of GPUs (saved_world; recorded: the run state's record), or one whose rank
+    files are not all there, cannot be loaded: a fresh one then, never a crash."""
     f = Path(d8) / f"optim_{step:06d}_rank0.pt"
     if policy == "fresh":
         return False, "fresh optimizer state (--optimizer fresh)"
     if not f.exists():
         return False, f"no optimizer state saved with the start model ({f.name}): a fresh one"
+    saved, ranks = saved_world(d8, step, recorded)
+    if saved != world:
+        return False, (f"the saved optimizer state is split over {saved} GPU(s) (one file per GPU) and this chunk "
+                       f"runs on {world}: it cannot be loaded across GPU counts, a fresh optimizer state")
+    if ranks != list(range(world)):
+        return False, (f"the saved optimizer state of {world} GPU(s) is incomplete (rank files {ranks}, wanted "
+                       f"{list(range(world))}): a fresh optimizer state")
     if nan_before and policy == "auto":
         return False, ("the last try of this chunk went nan with the saved optimizer state loaded: this try starts "
                        "with a fresh optimizer state")
-    try:
-        bad = T.nonfinite_tensors(f)
-    except ImportError:
-        bad = []
-    except Exception as ex:                                     # noqa: BLE001
-        return False, f"the saved optimizer state could not be read ({type(ex).__name__}): a fresh one"
+    bad = []
+    for r in range(world):
+        try:
+            bad += [b if world == 1 else f"rank{r}:{b}" for b in T.nonfinite_tensors(Path(d8) / f"optim_{step:06d}_rank{r}.pt")]
+        except ImportError:
+            pass
+        except Exception as ex:                                 # noqa: BLE001
+            return False, f"the saved optimizer state could not be read ({type(ex).__name__}): a fresh one"
     if bad:
         return False, (f"the saved optimizer state has nan/inf in {len(bad)} tensor(s) ({T.short_list(bad, 3)}): "
                        "a fresh optimizer state instead")
@@ -161,24 +190,63 @@ def lr_flags(lrs):
     return [f"--{k.replace('_', '-')}={v:g}" for k, v in lrs.items()]
 
 
+# several GPUs: one process per GPU through torch.distributed.run (the python -m form: no torchrun program needed;
+# --standalone: a local rendezvous on a free port). The script stays a module (-m scripts.chat_sft_ooa, run from the
+# nanochat folder) as with one GPU.
+DDP_LAUNCH = ("-m", "torch.distributed.run", "--standalone")
+
+
 def chunk_command(python, seq, device_batch, tokens_per_step, steps_k, span, from_step, load_optimizer, base_lrs,
-                  eval_every, device_type=None, model_tag="d8", exact=False, eval_rows=None):
+                  eval_every, device_type=None, model_tag="d8", exact=False, eval_rows=None, world=1):
     """The chat_sft_ooa command of one chunk (the PC and Colab run the same one). exact (a new run's "steps_exact"
     fix): steps_k x accum + 1 micro-batches, so nanochat (which counts the prefetched micro-batch) trains exactly
     steps_k steps also with one micro-batch per step (it stopped one step short there). eval_rows: how many
     window-long rows the validation bpb reads (None: 8 passes of device_batch rows, as every run before round 2b;
-    on a laptop that is 8 rows, about 32k tokens, too few to compare chunks)."""
+    on a laptop that is 8 rows, about 32k tokens, too few to compare chunks).
+    world > 1: the chunk runs on that many GPUs (torch.distributed.run, DDP_LAUNCH). The tokens per step stay the
+    same (the global batch): device_batch is per GPU and each GPU runs tokens_per_step / (seq x device_batch x world)
+    micro-batches per step (nanochat's grad accumulation), which is what --num-iterations counts (each rank's loader);
+    the validation reads the same number of rows in all (split over the GPUs, rounded up to whole passes).
+    world 1 gives exactly the one-GPU command."""
     lr0, wd, final = span
-    accum = tokens_per_step // (seq * device_batch)
-    cmd = [python, "-m", "scripts.chat_sft_ooa", f"--max-seq-len={seq}", f"--device-batch-size={device_batch}",
-           f"--total-batch-size={tokens_per_step}", f"--num-iterations={steps_k * accum + (1 if exact else 0)}",
-           f"--eval-every={eval_every}", f"--eval-tokens={seq * (device_batch * 8 if eval_rows is None else max(eval_rows, device_batch))}", "--chatcore-every=-1",
-           "--run=dummy", f"--init-lr-frac={lr0:.6f}", f"--warmdown-ratio={wd:.6f}", f"--final-lr-frac={final:.6f}",
-           f"--model-tag={model_tag}", f"--model-step={from_step}", f"--load-optimizer={int(load_optimizer)}"] \
+    world = max(1, int(world or 1))
+    if tokens_per_step % (seq * device_batch * world):
+        raise ValueError(f"{tokens_per_step} tokens per step are not a whole number of passes of {device_batch} x "
+                         f"{seq} on {world} GPU(s)")
+    accum = tokens_per_step // (seq * device_batch * world)
+    rows = device_batch * 8 if eval_rows is None else max(eval_rows, device_batch)
+    if world > 1:
+        per = device_batch * world                     # rows one validation pass of every GPU reads
+        rows = -(-max(rows, per) // per) * per
+    head = [python, *DDP_LAUNCH, f"--nproc_per_node={world}"] if world > 1 else [python]
+    cmd = head + ["-m", "scripts.chat_sft_ooa", f"--max-seq-len={seq}", f"--device-batch-size={device_batch}",
+                  f"--total-batch-size={tokens_per_step}", f"--num-iterations={steps_k * accum + (1 if exact else 0)}",
+                  f"--eval-every={eval_every}", f"--eval-tokens={seq * rows}", "--chatcore-every=-1",
+                  "--run=dummy", f"--init-lr-frac={lr0:.6f}", f"--warmdown-ratio={wd:.6f}", f"--final-lr-frac={final:.6f}",
+                  f"--model-tag={model_tag}", f"--model-step={from_step}", f"--load-optimizer={int(load_optimizer)}"] \
         + lr_flags(base_lrs)
     if device_type:
         cmd.append(f"--device-type={device_type}")
     return cmd
+
+
+# the environment of a chunk on several GPUs (added to the one-GPU environment; nothing is added for one GPU):
+#  - TORCH_NCCL_ASYNC_ERROR_HANDLING=1: a collective that fails or times out ends the process (with
+#    sft_setup.ddp_patch's process-group timeout, OOA_NCCL_TIMEOUT seconds) instead of hanging it; and
+#    torch.distributed.run ends every rank as soon as one fails, so a rank crash fails the chunk.
+#  - NCCL_P2P_DISABLE is NOT set: nanochat's optimizer only averages gradients and gathers weights (a few hundred MB
+#    per step), which NCCL routes over PCIe / host memory itself when the GPUs have no peer access (two T4s on Kaggle,
+#    no NVLink). An environment that needs it (a peer-to-peer hang: the chunk then fails at its first collective
+#    after OOA_NCCL_TIMEOUT and falls back to one GPU) can set it before train_pc starts; it is passed on.
+DDP_ENV = {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "1", "OOA_NCCL_TIMEOUT": str(T.DDP_TIMEOUT)}
+
+
+def ddp_env(env, world):
+    """env for a chunk on world GPUs: DDP_ENV added (values already set outside win); world 1: env unchanged."""
+    if int(world or 1) > 1:
+        for k, v in DDP_ENV.items():
+            env.setdefault(k, v)
+    return env
 
 
 def prepare_work(wb, from_dir, from_step, tokenizer, model_tag="d8"):
@@ -268,11 +336,20 @@ def data_after_chunk(state, out_file, start):
     return rec
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fixes=(), arch=None):
+DATA_END_DDP = f'''if ddp:   # {T.DDP_MARK}: the ranks read the stream interleaved; the next chunk starts after the furthest one
+    _ooa_ft = torch.tensor([_ooa_fetched[0]], dtype=torch.long, device=device)
+    dist.all_reduce(_ooa_ft, op=dist.ReduceOp.MAX)
+    _ooa_fetched[0] = int(_ooa_ft.item())
+'''
+
+
+def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fixes=(), arch=None, world=1):
     """nanochat/scripts/chat_sft_ooa.py: the pinned chat_sft.py patched by sft_setup.patch_chat_sft (window fix, the
     mixture, NaN guard; fixes: the run's state["fixes"], sft_setup.FIXES for a new run; arch: the start checkpoint's,
     sft_setup.base_arch) + the run-wide Muon momentum ramp; tasks/ooa.py from training_dir (the original chat_sft.py
-    stays untouched)."""
+    stays untouched). world > 1: the script for several GPUs (sft_setup.ddp_patch; the data cursor the next chunk
+    starts at is the furthest any rank read); world 1 writes exactly the one-GPU script."""
+    ddp = int(world or 1) > 1
     s = pinned_chat_sft(nano)
     missing = [k for k, a in {"window": T.WINDOW_ANCHOR, "meta": T.META_ANCHOR, "tasks start": T.TASKS_START,
                               "tasks end": T.TASKS_END, "import": T.IMPORT_ANCHOR, "loader": T.LOADER_OLD,
@@ -281,12 +358,12 @@ def write_script(nano, data, views, smoltalk, seed, compile_ok, training_dir, fi
     if missing:
         raise SystemExit(f"chat_sft.py does not match the pinned nanochat; missing: {missing}")
     s = T.patch_chat_sft(s, Path(data).as_posix(), views, smoltalk_rows=smoltalk, seed=seed, fixes=fixes,
-                         **({"arch": arch} if arch == T.ARCH_V7 else {}))
+                         **({"arch": arch} if arch == T.ARCH_V7 else {}), **({"ddp": True} if ddp else {}))
     if s.count(MOMENTUM_OLD) != 1:
         raise SystemExit("chat_sft.py is not the expected version (Muon momentum line)")
     s = s.replace(MOMENTUM_OLD, MOMENTUM_NEW, 1)                # chunk k continues the momentum ramp of chunk k-1
     for a, b in ((CURSOR_OLD, CURSOR_NEW), (FETCH_OLD, FETCH_NEW), (LOADER_DEF, "_ooa_fetched = [0]\n" + LOADER_DEF),
-                 (T.END_ANCHOR, DATA_END + T.END_ANCHOR)):
+                 (T.END_ANCHOR, (DATA_END_DDP if ddp else "") + DATA_END + T.END_ANCHOR)):
         if s.count(a) != 1:
             raise SystemExit("chat_sft.py is not the expected version (data loader: " + a.strip()[:50] + ")")
         s = s.replace(a, b, 1)                                  # chunk k continues the data stream of chunk k-1
@@ -367,9 +444,79 @@ def windows_kill_with_parent(p):
         return None
 
 
+def process_tree(pid):
+    """pid and every process started below it, children after their parents (psutil; else Linux /proc; else just
+    pid). torch.distributed.run starts each rank in a session of its own, so ending the launcher's process group
+    alone can leave ranks running: a chunk is stopped by its whole tree (stop_process)."""
+    try:
+        import psutil
+        pr = psutil.Process(pid)
+        return [pid] + [c.pid for c in pr.children(recursive=True)]
+    except ImportError:
+        pass
+    except Exception:                                          # noqa: BLE001  (already gone)
+        return [pid]
+    kids = {}
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return [pid]
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text(encoding="utf-8", errors="replace")
+            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(d.name))
+    out, todo = [], [pid]
+    while todo:
+        q = todo.pop(0)
+        if q in out:
+            continue
+        out.append(q)
+        todo += kids.get(q, [])
+    return out
+
+
+def kill_pids(pids):
+    """SIGKILL (Windows: TerminateProcess) to every pid still running; errors ignored."""
+    for q in pids:
+        try:
+            if os.name == "nt":
+                import psutil
+                psutil.Process(q).kill()
+            else:
+                import signal
+                os.kill(q, signal.SIGKILL)
+        except Exception:                                      # noqa: BLE001  (gone, or not ours)
+            pass
+
+
+def stop_process(p, grace=30):
+    """End a chunk's process and everything it started: SIGTERM to it (torch.distributed.run then stops its ranks),
+    SIGKILL after grace seconds, then SIGKILL to whatever of its tree (taken before the SIGTERM) still runs. With one
+    GPU the tree is the process alone: terminate, wait, kill, as before."""
+    pid = getattr(p, "pid", None)
+    tree = process_tree(pid) if pid is not None and p.poll() is None else []
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=grace)
+        except Exception:                                      # noqa: BLE001
+            p.kill()
+    kill_pids([q for q in tree if q != pid])
+    try:
+        return p.wait(timeout=30)
+    except Exception:                                          # noqa: BLE001
+        return p.poll()
+
+
 def run_chunk(cmd, cwd, env, log, total_steps, step_offset, prio, watch=None, every=10):
     """Run one chat_sft chunk; full output to the log, a progress line every `every` steps here. -> (rc, seconds per
-    step). watch (a dict) gets "nan": what was seen when follow() stopped the chunk because the loss went nan."""
+    step). watch (a dict) gets "nan": what was seen when follow() stopped the chunk because the loss went nan;
+    "steps": the step lines seen; "ddp_fail": a line that names a multi-GPU failure (DDP_FAIL_RE) when the chunk
+    ended before its first step."""
     dts = []
     watch = {} if watch is None else watch
     with open(log, "a", encoding="utf-8") as lf:
@@ -383,12 +530,7 @@ def run_chunk(cmd, cwd, env, log, total_steps, step_offset, prio, watch=None, ev
         try:
             rc = follow(p, lf, dts, total_steps, step_offset, watch, every)
         finally:          # a stopped notebook cell must not leave training running (Windows: also the job above)
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=30)
-                except Exception:
-                    p.kill()
+            stop_process(p)                                    # every rank too (several GPUs)
             pid_f.unlink(missing_ok=True)
             if job:
                 try:
@@ -398,6 +540,26 @@ def run_chunk(cmd, cwd, env, log, total_steps, step_offset, prio, watch=None, ev
                     pass
     steady = dts[1:] if len(dts) > 1 else dts                     # the first step includes warm-up
     return rc, (sum(steady) / len(steady) if steady else None)
+
+
+# a chunk on several GPUs that ends before its first step with one of these in its output failed for a multi-GPU
+# reason (NCCL / process group / rendezvous / a rank killed, e.g. out of host memory with two processes): train_pc
+# then trains it on one GPU (state "gpus_fallback"). torch.distributed.run's own summary (ChildFailedError) is printed
+# for ANY rank failure, so it is not one of them.
+DDP_FAIL_RE = re.compile(r"NCCL|ProcessGroup|DistBackendError|DistNetworkError|DistStoreError|c10d|"
+                         r"init_process_group|[Rr]endezvous|EADDRINUSE|[Aa]ddress already in use|"
+                         r"collective operation timeout|divisible by world_size|exitcode\s*:\s*-9\b|Signal 9\b|"
+                         r"SIGKILL|No module named '?torch\.distributed|unrecognized arguments: --(?:standalone|"
+                         r"nproc)")
+PRE_STEP_LINES = 400             # output kept before the first step (to name a multi-GPU failure)
+
+
+def ddp_failure(lines):
+    """The first line of a chunk's output (before its first step) that names a multi-GPU failure, or None."""
+    for line in lines:
+        if DDP_FAIL_RE.search(line) and T.NAN_MARK not in line:
+            return line.strip()[:300]
+    return None
 
 
 STEP_RE = re.compile(r"step (\d+) \(([\d.]+)%\) \| loss: ([-+]?(?:nan|inf|[\d.]+(?:e[-+]?\d+)?))"
@@ -418,10 +580,18 @@ def follow(p, lf, dts, total_steps, step_offset, watch=None, every=10):
     watch = {} if watch is None else watch
     shown_nan = False
     skips = 0
+    steps_seen = 0
+    pre = []                                            # the output before the first step (ddp_failure)
     for line in p.stdout:
         lf.write(line)
         lf.flush()
         m = STEP_RE.match(line)
+        if m:
+            steps_seen += 1
+            watch["steps"] = steps_seen                 # step lines seen (none: the chunk ended before its first)
+        elif not steps_seen:
+            pre.append(line)
+            del pre[:-PRE_STEP_LINES]
         v = VAL_RE.search(line)
         why = None
         if v and not nan_value(v.group(2)):             # every finite validation bpb of the chunk (train_pc --keep-best)
@@ -467,14 +637,14 @@ def follow(p, lf, dts, total_steps, step_offset, watch=None, every=10):
             print("   " + line.rstrip(), flush=True)
         if why:
             watch["nan"] = why
-            if p.poll() is None:
-                p.terminate()
-            try:
-                p.wait(timeout=60)
-            except Exception:                                      # noqa: BLE001
-                p.kill()
+            stop_process(p, grace=60)                              # every rank too (several GPUs)
             return p.wait()
-    return p.wait()
+    rc = p.wait()
+    if rc != 0 and not steps_seen:
+        why = ddp_failure(pre)
+        if why:
+            watch["ddp_fail"] = why
+    return rc
 
 
 # ------------------------------------------------------------------------------------------- run state

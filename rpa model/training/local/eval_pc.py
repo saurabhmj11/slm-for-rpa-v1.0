@@ -30,6 +30,10 @@ scored with. Split task: a model trained with a recipe that teaches it (train_pc
 is scored and installed with settings.split = true in that report (Router.supports_split: the server may ask the
 model itself to split a long request); for every other model the report is copied as it is.
 
+Two GPUs (Kaggle T4 x2): --gpus N or OOA_GPUS=N scores each model with N processes at once, one per GPU, merged
+into the same answer files and numbers as one process (training/local/gpu_shards.py; every run_scoring user gets it
+from OOA_GPUS). Unset or 1, or fewer than 2 GPUs found: one process, exactly as before.
+
 A model whose weights are not all finite (nan / inf: a run that went unstable) is never scored or installed: the new
 model is checked first (refused with the reason, exit code 2), a broken start model is left out of the comparison
 and never installed instead, and a broken installed model is not a reference (any finite better model replaces it).
@@ -206,13 +210,40 @@ SEED_STEP = 100000          # --repeat: run k adds k x this to every sampling se
 MODE = None if os.environ.get("OOA_EVAL_MODE", "auto") == "none" else os.environ.get("OOA_EVAL_MODE", "auto")
 
 
-def run_scoring(rpa, name, model_root, catalog, examples, fmt, rows, minutes, retries, platform, out, threads=0):
+def score_cmd(head, rpa, name, model_root, catalog, examples, fmt, rows_f, minutes, retries, platform, out, threads):
+    """The scoring process's argv: head is the script and its command ([eval_pc.py, "score"], or score_split's
+    oracle scorer with its --jobs file), followed by eval_pc score's arguments."""
+    return [sys.executable, "-u"] + [str(h) for h in head] + [
+        "--rpa", str(rpa), "--name", name,
+        "--model-root", str(model_root), "--catalog", str(catalog), "--examples", str(examples or ""), "--format", fmt,
+        "--rows", str(rows_f), "--minutes", str(minutes), "--retries", str(retries), "--platform", str(platform),
+        "--out", str(out), "--threads", str(threads)]
+
+
+def run_scoring(rpa, name, model_root, catalog, examples, fmt, rows, minutes, retries, platform, out, threads=0,
+                head=None):
+    """Score rows in a scoring process (resumable: out keeps the answers). OOA_GPUS=N (2+, with 2+ GPUs visible):
+    N processes, one per GPU, merged into the same out (gpu_shards.py); unset or 1: one process, as always."""
+    import gpu_shards as G
+    head = list(head) if head else [str(HERE / "eval_pc.py"), "score"]
     rows_f = Path(out).with_suffix(".rows.json")
     rows_f.write_text(json.dumps(rows), encoding="utf-8")
-    cmd = [sys.executable, "-u", str(HERE / "eval_pc.py"), "score", "--rpa", str(rpa), "--name", name,
-           "--model-root", str(model_root), "--catalog", str(catalog), "--examples", str(examples or ""), "--format", fmt,
-           "--rows", str(rows_f), "--minutes", str(minutes), "--retries", str(retries), "--platform", str(platform),
-           "--out", str(out), "--threads", str(threads)]
+    d8 = Path(model_root) / "chatsft_checkpoints" / "d8"
+    step = newest(d8)
+    sig = G.signature(head[1] if len(head) > 1 else "score", name, fmt, retries,
+                      d8 / f"model_{step:06d}.pt" if step is not None else None)
+    G.fold(out, rows, sig)           # answers of GPU workers cut off with a session (no shard folder: nothing done)
+    devices = G.plan()
+    if devices:
+        res, failed = G.run_sharded(
+            lambda rf, af, th, nm: score_cmd(head, rpa, nm, model_root, catalog, examples, fmt, rf, minutes, retries,
+                                             platform, af, th),
+            rows, out, devices, threads, sig, name)
+        if failed:                   # a worker crashed: what was answered is kept, never a result to decide on
+            raise ScoringStopped(name, failed[0][1], len(res))
+        return res
+    cmd = score_cmd(head, rpa, name, model_root, catalog, examples, fmt, rows_f, minutes, retries, platform, out,
+                    threads)
     r = subprocess.run(cmd, env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"))
     res = _read_scores(out)
     if r.returncode != 0:            # crashed or stopped: never a result to decide on (the time limit exits 0)
@@ -668,6 +699,9 @@ def main(argv=None):
     ap.add_argument("--retries", type=int, default=2, help="self-corrections per request (cell 8: 2)")
     ap.add_argument("--minutes", type=float, default=60, help="at most this long per model")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--gpus", default=None,
+                    help="score on this many GPUs at once (one process per GPU, merged; default OOA_GPUS, else 1; "
+                         "auto: every visible GPU). Fewer GPUs found: one process")
     if argv and argv[0] == "score":
         ap.add_argument("cmd")
         for k in ("--name", "--model-root", "--catalog", "--examples", "--format", "--rows", "--out"):
@@ -688,7 +722,10 @@ def main(argv=None):
                     help="better only with at least this many more right answers (in every run)")
     ap.add_argument("--info", default="", help="JSON added to the installed meta (ooa_local)")
     ap.add_argument("--run-state", default="", help="train_pc.py's state.json, marked finished afterwards")
-    return compare_main(ap.parse_args(argv))
+    a = ap.parse_args(argv)
+    if a.gpus is not None:            # run_scoring reads OOA_GPUS (every scorer of this process)
+        os.environ["OOA_GPUS"] = str(a.gpus)
+    return compare_main(a)
 
 
 if __name__ == "__main__":

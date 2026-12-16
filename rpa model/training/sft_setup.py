@@ -525,13 +525,155 @@ def opt_fix(opt):
     return opt
 
 
-def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, fixes=(), arch=None):
+# --- several GPUs (torch.distributed.run, one process per GPU; sft_chunks.chunk_command world > 1) ------------------
+# nanochat 92d63d4 already runs chat_sft under torchrun: compute_init reads RANK / WORLD_SIZE, every rank reads its
+# own conversations (the loader's cursor starts at the rank and steps by the world size), grad accumulation is
+# total batch / (device batch x window x world size), the validation loss and the stop flag are all-reduced, and
+# MuonAdamW averages the gradients inside its step and keeps its state split per rank (optim_<step>_rank<r>.pt). Our
+# patches assumed one process; ddp_patch makes them rank-safe. It is applied ONLY to a script written for world > 1,
+# so a one-GPU script stays byte for byte what it was:
+#  - the step guard first averages the gradients over the ranks (one all_reduce, in place; the optimizer's own
+#    average of equal tensors leaves them as they are): the finite check, the gradient norm, the "gnorm" printed and
+#    the clipping at CLIP_NORM then see the whole batch's gradient, as on one GPU (with per-rank norms every rank
+#    would clip differently). A parameter without a gradient gets zeros, so every rank reduces the same tensors.
+#  - the step's loss (the "loss:" line, its running average) is the mean over every rank's micro-batches; "no
+#    micro-batch had a target" is decided over all ranks (one rank skipping a step alone would hang the others)
+#  - the end report (rows read per file = views, rows skipped as too long, empty micro-batches) sums the ranks
+#  - meta "ooa_world": the number of GPUs whose optimizer files (one per rank) the checkpoint has; sft_chunks.
+#    optimizer_choice never loads them on another number of GPUs
+#  - the process group times out after OOA_NCCL_TIMEOUT seconds (default DDP_TIMEOUT): a rank that stops answering
+#    fails the chunk instead of hanging it (with TORCH_NCCL_ASYNC_ERROR_HANDLING=1, set by train_pc)
+#  - v7 slot dropout: every rank fills slots for its own rows (from its own share of the free slots), and before
+#    each optimizer step the rows filled since the last step go to every rank (the rank that owns a slot's shard of
+#    the optimizer then updates the filled row, not the old one), which also keeps each other rank's saved rows so
+#    restore() puts every used slot back before the save
+DDP_TIMEOUT = 600
+DDP_MARK = "OOA ddp"
+DDP_INIT_ANCHOR = "ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)\n"
+DDP_INIT = f'''import datetime as _ooa_dt   # {DDP_MARK} (sft_setup.ddp_patch): a rank that stops answering fails the chunk
+_ooa_init_pg = dist.init_process_group
+def _ooa_init_pg_timeout(*_a, **_k):
+    _k.setdefault("timeout", _ooa_dt.timedelta(seconds=int(os.environ.get("OOA_NCCL_TIMEOUT") or {DDP_TIMEOUT})))
+    return _ooa_init_pg(*_a, **_k)
+dist.init_process_group = _ooa_init_pg_timeout
+'''
+DDP_GUARD_ANCHOR = ("    # OOA step guard (sft_setup): the micro-batch losses and the UNSCALED gradients must be finite, "
+                    "else no step\n")
+DDP_GRADS = f'''    if is_ddp_initialized():   # {DDP_MARK}: the whole batch's gradient on every rank before the guard / norm / clip
+        for _p in orig_model.parameters():
+            if _p.requires_grad and _p.grad is None:
+                _p.grad = torch.zeros_like(_p)   # every rank reduces the same tensors
+        _ooa_red = [dist.all_reduce(_p.grad, op=dist.ReduceOp.AVG, async_op=True)
+                    for _p in orig_model.parameters() if _p.grad is not None]
+        for _w in _ooa_red:
+            _w.wait()
+'''
+DDP_VALS_ANCHOR = "    _ooa_vals = _ooa_v.tolist()\n"
+DDP_LOSS = f'''    # {DDP_MARK}: the step's loss and "any micro-batch with a target" over every rank's micro-batches
+    _ooa_lt = torch.stack([_ooa_v[:-1].sum(), _ooa_v.new_tensor(float(_ooa_v.numel() - 1))])
+    if is_ddp_initialized():
+        dist.all_reduce(_ooa_lt)
+    _ooa_lsum, _ooa_lcount = _ooa_lt.tolist()
+    _ooa_any = _ooa_lcount > 0
+'''
+DDP_REPLACE = (("sum(_ooa_vals[:-1]) / len(_ooa_vals[:-1])", "_ooa_lsum / _ooa_lcount"),
+               ("    if not _ooa_loss_bad and len(_ooa_vals) > 1:\n", "    if not _ooa_loss_bad and _ooa_any:\n"),
+               ("    if _ooa_loss_bad or _ooa_grad_bad or _ooa_found > 0 or not _ooa_losses:\n",
+                "    if _ooa_loss_bad or _ooa_grad_bad or _ooa_found > 0 or not _ooa_any:\n"))
+DDP_META = f'                "ooa_world": ddp_world_size, # {DDP_MARK}: GPUs (one optimizer file each)\n'
+DDP_END_ANCHOR = 'print0(f"Conversations skipped as longer than the window (not cut)'
+DDP_SLOT_ANCHOR = "_v7_slots = _v7.SlotDropout("
+DDP_SLOTS = f'''_ooa_slot_new = []   # {DDP_MARK}: v7 slot dropout on several GPUs (sft_setup.ddp_patch)
+if ddp:
+    _v7_slots.free = _v7_slots.free[ddp_rank::ddp_world_size]   # every rank fills its own share of the free slots
+    _ooa_fill_one = _v7_slots._fill
+    def _ooa_fill_ddp(s, action):
+        _ooa_fill_one(s, action)
+        _ooa_slot_new.append(s)
+    _v7_slots._fill = _ooa_fill_ddp
+def _ooa_slot_sync():
+    """The slot rows each rank filled since the last call, to every rank (their saved rows kept for restore())."""
+    if not ddp:
+        return
+    _m = orig_model
+    _tabs = [_m.transformer.wte.weight] + [t.weight for t in _m.ve_tables()] + ([] if _m.config.tie else [_m.lm_head.weight])
+    _n = torch.tensor([len(_ooa_slot_new)], dtype=torch.long, device=device)
+    _ns = [torch.zeros_like(_n) for _ in range(ddp_world_size)]
+    dist.all_gather(_ns, _n)
+    with torch.no_grad():
+        for _r, _nr in enumerate([int(x.item()) for x in _ns]):
+            if _nr == 0:
+                continue
+            _ids = torch.tensor(_ooa_slot_new if _r == ddp_rank else [0] * _nr, dtype=torch.long, device=device)
+            dist.broadcast(_ids, src=_r)
+            _rows = [w[_ids].contiguous() if _r == ddp_rank else
+                     torch.empty((_nr,) + tuple(w.shape[1:]), dtype=w.dtype, device=w.device) for w in _tabs]
+            for _x in _rows:
+                dist.broadcast(_x, src=_r)
+            if _r == ddp_rank:
+                continue
+            for _s in _ids.tolist():
+                if _s not in _v7_slots.saved:
+                    _v7_slots.saved[_s] = (_m.transformer.wte.weight[_s].detach().clone(),
+                                           [t.weight[_s].detach().clone() for t in _m.ve_tables()],
+                                           None if _m.config.tie else _m.lm_head.weight[_s].detach().clone())
+            for _w, _x in zip(_tabs, _rows):
+                _w[_ids] = _x
+            _m.slot_mask[_ids] = True
+    _ooa_slot_new.clear()
+'''
+DDP_SLOT_STEP_ANCHOR = "    _ooa_found = 0.0\n"
+DDP_SLOT_RESTORE_ANCHOR = "        _v7_slots.restore()"
+
+
+def ddp_end(fixes):
+    """The end-report sums over the ranks (before the report lines)."""
+    extra = ["_ooa_empty"] if fixes else []
+    return (f"if ddp:   # {DDP_MARK}: every rank read its own rows: the report counts all of them\n"
+            f"    _ooa_cnt = torch.tensor(list(_seen) + [skipped_long[0]]"
+            + "".join(f" + [{e}[0]]" for e in extra) + ", dtype=torch.long, device=device)\n"
+            "    dist.all_reduce(_ooa_cnt)\n"
+            "    _ooa_cnt = _ooa_cnt.tolist()\n"
+            "    _seen[:] = _ooa_cnt[:len(_seen)]\n"
+            "    skipped_long[0] = _ooa_cnt[len(_seen)]\n"
+            + "".join(f"    {e}[0] = _ooa_cnt[len(_seen) + {i + 1}]\n" for i, e in enumerate(extra)))
+
+
+def ddp_patch(s, fixes=(), v7=False):
+    """The patched chat_sft text (patch_chat_sft, v7 included) -> the same for world > 1 (see DDP_TIMEOUT above)."""
+    def once(a):
+        assert s.count(a) == 1, "cannot patch for several GPUs: " + a.strip()[:60]
+    for a in (DDP_INIT_ANCHOR, DDP_GUARD_ANCHOR, DDP_VALS_ANCHOR, META_ANCHOR, DDP_END_ANCHOR):
+        once(a)
+    s = s.replace(DDP_INIT_ANCHOR, DDP_INIT + DDP_INIT_ANCHOR, 1)
+    s = s.replace(DDP_GUARD_ANCHOR, DDP_GRADS + DDP_GUARD_ANCHOR, 1)
+    s = s.replace(DDP_VALS_ANCHOR, DDP_LOSS + DDP_VALS_ANCHOR, 1)
+    for a, b in DDP_REPLACE:
+        if a in s:
+            once(a)
+            s = s.replace(a, b, 1)
+    s = s.replace(META_ANCHOR, META_ANCHOR + DDP_META, 1)
+    s = s.replace(DDP_END_ANCHOR, ddp_end(fixes) + DDP_END_ANCHOR, 1)
+    if v7:
+        for a in (DDP_SLOT_ANCHOR, DDP_SLOT_STEP_ANCHOR, DDP_SLOT_RESTORE_ANCHOR):
+            once(a)
+        i = s.index("\n", s.index(DDP_SLOT_ANCHOR)) + 1                 # after the whole SlotDropout line
+        s = s[:i] + DDP_SLOTS + s[i:]
+        s = s.replace(DDP_SLOT_STEP_ANCHOR, f"    _ooa_slot_sync()   # {DDP_MARK}: slots the other ranks filled\n"
+                      + DDP_SLOT_STEP_ANCHOR, 1)
+        s = s.replace(DDP_SLOT_RESTORE_ANCHOR, f"        _ooa_slot_sync()   # {DDP_MARK}\n" + DDP_SLOT_RESTORE_ANCHOR, 1)
+    return s
+
+
+def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, fixes=(), arch=None, ddp=False):
     """chat_sft.py text (pinned nanochat) -> the patched text. Raises AssertionError when an anchor is missing
     (nanochat changed upstream): the notebook must stop rather than train without the window fix.
     window_fix=False leaves the window as nanochat has it (only for the comparison test).
     fixes: the FIXES a NEW run trains with (its state["fixes"]); () gives exactly the patch of the runs before them.
     arch: the start checkpoint's arch (base_arch(meta)); ARCH_V7 adds training/v7/patch_nanochat.patch_chat_sft_v7
-    (GPTv7 + V7Tokenizer, slot dropout, v7 meta). Anything else (v6) gets exactly the patch it got before."""
+    (GPTv7 + V7Tokenizer, slot dropout, v7 meta). Anything else (v6) gets exactly the patch it got before.
+    ddp: the script runs on several GPUs (torch.distributed.run): ddp_patch on top; False gives exactly the
+    one-GPU script."""
     fixes = set(fixes or ())
     unknown = fixes - set(FIXES)
     assert not unknown, f"unknown fixes {sorted(unknown)}"
@@ -572,6 +714,8 @@ def patch_chat_sft(s, sft_dir, views, smoltalk_rows=0, seed=1, window_fix=True, 
             s = s.replace(META_FIX, META_FIX + META_SCALER, 1)
     if arch == ARCH_V7:
         s = _v7_patch().patch_chat_sft_v7(s, catalog=f"{sft_dir}/catalog.jsonl", seed=seed)
+    if ddp:
+        s = ddp_patch(s, fixes, v7=arch == ARCH_V7)
     return s
 
 

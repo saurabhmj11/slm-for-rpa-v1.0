@@ -376,10 +376,12 @@ def colab_problems(st, data, tok, tps, seq, dbs):
     return out
 
 
-def write_script(nano, data, views, smoltalk, seed, compile_ok, fixes=(), arch=None):
+def write_script(nano, data, views, smoltalk, seed, compile_ok, fixes=(), arch=None, world=1):
     """nanochat/scripts/chat_sft_ooa.py for one chunk (sft_chunks.write_script, the same as Colab cell 7). arch: the
-    start checkpoint's (sft_setup.base_arch); a v7 checkpoint gets the v7 patch on top (training/v7/patch_nanochat)."""
-    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent, fixes, arch=arch)
+    start checkpoint's (sft_setup.base_arch); a v7 checkpoint gets the v7 patch on top (training/v7/patch_nanochat).
+    world > 1: the script for that many GPUs (sft_setup.ddp_patch)."""
+    return SC.write_script(nano, data, views, smoltalk, seed, compile_ok, HERE.parent, fixes, arch=arch,
+                           **({"world": world} if world > 1 else {}))
 
 
 def device_info():
@@ -388,6 +390,65 @@ def device_info():
         p = torch.cuda.get_device_properties(0)
         return "cuda", torch.cuda.get_device_name(0), p.total_memory / 2**30, torch.cuda.get_device_capability()
     return "cpu", f"{os.cpu_count()} CPU threads", 0.0, None
+
+
+def cuda_count():
+    """CUDA GPUs this process can use (0 without torch / CUDA)."""
+    try:
+        import torch
+        return torch.cuda.device_count() if torch.cuda.is_available() else 0
+    except Exception:                                          # noqa: BLE001
+        return 0
+
+
+# --gpus: several GPUs of this machine train each chunk together (one process per GPU: torch.distributed.run, see
+# sft_chunks.chunk_command / sft_setup.ddp_patch). "auto" (the default) is the environment's OOA_GPUS, else 1: a PC
+# with one GPU (or a PC that has two) trains as it always did unless asked. "all": every CUDA GPU here.
+GPUS_ENV = "OOA_GPUS"
+
+
+def requested_gpus(value=None):
+    """--gpus (or OOA_GPUS for "auto") -> the number of GPUs asked for; 0 = all of them."""
+    v = str(value if value is not None else "auto").strip().lower()
+    if v == "auto":
+        v = (os.environ.get(GPUS_ENV) or "1").strip().lower()
+        if v == "auto":
+            v = "1"
+    if v == "all":
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        raise SystemExit(f"--gpus / {GPUS_ENV}: a number of GPUs, all or auto, not {v!r}")
+    if n < 1:
+        raise SystemExit(f"--gpus / {GPUS_ENV}: at least 1 (all = every GPU), not {n}")
+    return n
+
+
+def plan_world(want, gpu, count, tps, seq, dbs, fallback=None, windows=(os.name == "nt")):
+    """How many GPUs the chunks of this run train on -> (world, notes). want: requested_gpus (0 = all). One GPU
+    when one is asked for, on a CPU, on Windows (no NCCL), when the run already fell back to one GPU (state
+    "gpus_fallback"), or when no larger number divides the tokens per step into whole passes."""
+    if want == 1:
+        return 1, []
+    n = count if want == 0 else want
+    if not gpu or count < 1:
+        return 1, [f"{n or 'all'} GPUs asked for, but there is no CUDA GPU here: one process"] if want else []
+    if windows:
+        return 1, ["several GPUs need NCCL, which Windows does not have: one GPU"]
+    if fallback:
+        return 1, [f"this run went back to one GPU at chunk {int(fallback.get('chunk', 0)) + 1} "
+                   f"({fallback.get('why')}): it stays on one GPU"]
+    notes = []
+    if n > count:
+        notes.append(f"{n} GPUs asked for, {count} here: {count}")
+        n = count
+    m = n
+    while m > 1 and tps % (seq * dbs * m):
+        m -= 1
+    if m != n:
+        notes.append(f"{tps:,} tokens per step are no whole number of passes of {dbs} x {seq} on {n} GPUs: {m}")
+    return max(1, m), notes
 
 
 LOW_RAM_GB = 10                  # notebook cell 2: a CPU PC below this trains at 2048
@@ -416,20 +477,50 @@ def gpu_batch(mem_gb, seq, dtype="bfloat16"):
     return max(1, min(b, TOKENS_PER_STEP // seq))
 
 
-def kill_leftover(run_dir):
-    """A training process left running by an earlier stop (Windows does not end child processes with their parent)."""
+def kill_leftover(run_dir, nano=None):
+    """A training process left running by an earlier stop (Windows does not end child processes with their parent),
+    with every process it started (several GPUs: torch.distributed.run and its ranks); on Linux / macOS also orphaned
+    ranks (chat_sft_ooa running in nano whose launcher is gone: a launcher killed hard leaves its ranks running)."""
     pid_f = Path(run_dir) / "child.pid"
-    if not pid_f.exists():
-        return
+    if pid_f.exists():
+        try:
+            import psutil
+            pr = psutil.Process(int(pid_f.read_text(encoding="utf-8")))
+            if "chat_sft_ooa" in " ".join(pr.cmdline()):
+                print("stopping a training process left running by an earlier stop, pid", pr.pid)
+                tree = SC.process_tree(pr.pid)
+                pr.kill()
+                SC.kill_pids([q for q in tree if q != pr.pid])
+        except Exception:
+            pass
+        pid_f.unlink(missing_ok=True)
+    if nano and os.name != "nt":
+        strays = stray_ranks(nano)
+        if strays:
+            print("stopping training processes left running by an earlier stop (their launcher is gone):", strays)
+            SC.kill_pids(strays)
+
+
+def stray_ranks(nano):
+    """pids of chat_sft_ooa processes running in nano whose parent is gone (or is not a launcher / train_pc)."""
+    out = []
     try:
         import psutil
-        pr = psutil.Process(int(pid_f.read_text(encoding="utf-8")))
-        if "chat_sft_ooa" in " ".join(pr.cmdline()):
-            print("stopping a training process left running by an earlier stop, pid", pr.pid)
-            pr.kill()
-    except Exception:
-        pass
-    pid_f.unlink(missing_ok=True)
+    except ImportError:
+        return out
+    nano = os.path.realpath(str(nano))
+    for pr in psutil.process_iter():
+        try:
+            if pr.pid == os.getpid() or "chat_sft_ooa" not in " ".join(pr.cmdline()) or \
+                    os.path.realpath(pr.cwd()) != nano:
+                continue
+            par = pr.parent()
+            pcmd = " ".join(par.cmdline()) if par is not None and par.pid != 1 else ""
+            if not any(k in pcmd for k in ("chat_sft_ooa", "torch.distributed.run", "train_pc")):
+                out.append(pr.pid)
+        except Exception:                                      # noqa: BLE001  (gone, or not ours)
+            continue
+    return out
 
 
 def nan_stop(state, state_f, k, why, loaded, log):
@@ -500,9 +591,14 @@ def main(argv=None):
                          "Run folder local_run/refine<recipe>")
     ap.add_argument("--keep-best", action="store_true", help="keep the chunk with the lowest validation bpb as the result")
     ap.add_argument("--warmup-chunks", type=int, default=None, help="chunks with a rising lr at the start (default 0)")
+    ap.add_argument("--gpus", default="auto",
+                    help=f"GPUs that train each chunk together (one process each, torch.distributed.run; the same "
+                         f"tokens per step): a number, all, or auto = ${GPUS_ENV}, else 1. A chunk that fails on "
+                         "several GPUs before its first step is trained again on one, and the run stays on one")
     ap.add_argument("--restart", action="store_true")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
+    want_gpus = requested_gpus(a.gpus)
 
     os.environ.setdefault("PYTHONUTF8", "1")
     rpa = Path(a.rpa).expanduser().resolve()
@@ -679,6 +775,8 @@ def main(argv=None):
             print(f"note: device batch {dbs} -> {fit} on this GPU ({dtype}); same {tps:,} tokens per step")
             dbs = state["device_batch"] = fit
         accum = tps // (a.seq * dbs)
+    world, world_notes = plan_world(want_gpus, gpu, cuda_count() if gpu and want_gpus != 1 else 0, tps, a.seq, dbs,
+                                    (state or {}).get("gpus_fallback"))
     if state and state.get("data_sig") != data_sig(data) and not colab:
         print("note: the training data changed since this run started; the run continues on the new data")
     try:
@@ -737,11 +835,17 @@ def main(argv=None):
         _k = int(c_st.get("done", 0) or 0)
     if _fs is not None and health[0] != "broken":
         print("optimizer        :", optimizer_choice(_fd, _fs, a.optimizer, any(
-            e["chunk"] == _k and e["optimizer"] == "loaded" for e in state.get("nan_stops", [])))[1])
+            e["chunk"] == _k and e["optimizer"] == "loaded" for e in state.get("nan_stops", [])),
+            **({"world": world, "recorded": (state.get("chunk_world") or {}).get(str(_k - 1))}
+               if world > 1 or state.get("chunk_world") else {}))[1])
     print("training data    :", data, f"(render {data_sig(data)})")
     print(f"plan             : {a.steps} steps x {tps:,} tokens at window {a.seq} (device batch {dbs}, "
           f"{accum} micro-batches per step) in {a.chunks} chunk(s) of up to {chunk}; {done} done | lr {a.lr} | "
           f"SmolTalk rows {a.smoltalk}")
+    if want_gpus != 1 or world > 1:
+        print("GPUs             :", f"{world}" + (f" (torch.distributed.run; device batch {dbs} per GPU, "
+                                                   f"{tps // (a.seq * dbs * world)} micro-batches per step on each)"
+                                                   if world > 1 else "") + "".join(f"; {n_}" for n_ in world_notes))
     if a.recipe or a.keep_best or a.warmup_chunks:
         print(f"recipe           : {a.recipe or '-'} | warm-up chunks {a.warmup_chunks} | keep the best-validation "
               f"chunk: {'yes' if a.keep_best else 'no'} | validation rows {eval_rows} | run folder {run_dir}")
@@ -769,7 +873,7 @@ def main(argv=None):
         except Exception:
             pass
     run_dir.mkdir(parents=True, exist_ok=True)
-    kill_leftover(run_dir)
+    kill_leftover(run_dir, nano)
     if os.name != "nt":                                        # a SIGTERM (stopped cell) ends the chunk cleanly too
         import signal
         signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
@@ -809,7 +913,10 @@ def main(argv=None):
     if not (gpu or a.full_speed):
         prio = {"creationflags": 0x00004000} if os.name == "nt" else {"preexec_fn": lambda: os.nice(10)}
     speeds = []
-    for k in range(done, a.chunks):
+    retried_on_one = False                  # this invocation already trained a chunk again on one GPU
+    k = done
+    while k < a.chunks:
+        world_k = 1 if state.get("gpus_fallback") else world
         steps_k = bounds[k + 1] - bounds[k]
         lr0, wd, final = lr_for_span(bounds[k] / a.steps, bounds[k + 1] / a.steps, a.lr)
         lr0 *= warmup_scale(k, int(state.get("warmup_chunks") or 0))
@@ -823,7 +930,7 @@ def main(argv=None):
             from_dir = run_dir / "chunks" / f"chunk_{k - 1:03d}"
             from_step = newest(from_dir)
         print(f"\n== chunk {k + 1}/{a.chunks}: {steps_k} steps, lr {lr0:.3f} -> {lr0 * final:.3f} "
-              f"({time.strftime('%H:%M')})", flush=True)
+              f"({time.strftime('%H:%M')})" + (f" on {world_k} GPUs" if world_k > 1 else ""), flush=True)
         work = run_dir / "work"
         shutil.rmtree(work, ignore_errors=True)
         wb = prepare_work(work / "nanochat_base", from_dir, from_step, tok)
@@ -837,14 +944,17 @@ def main(argv=None):
                              f"chunk {k} of this run (in {from_dir}) has nan/inf in {T.short_list(f_bad, 3)}: run "
                              "again with --restart (notebook: RESTART_TRAINING = True)")
         nan_before = any(e["chunk"] == k and e["optimizer"] == "loaded" for e in state.get("nan_stops", []))
-        load_opt, why_opt = optimizer_choice(from_dir, from_step, a.optimizer, nan_before)
+        load_opt, why_opt = optimizer_choice(from_dir, from_step, a.optimizer, nan_before, **(
+            {"world": world_k, "recorded": (state.get("chunk_world") or {}).get(str(k - 1)) if k > 0 else None}
+            if world_k > 1 or state.get("chunk_world") else {}))
         print("   optimizer:", why_opt, flush=True)
         seed_k, data_start = chunk_data(state, k)
         fixes = state.get("fixes") or ()          # a run started before the fixes keeps the patch it started with
         if arch == T.ARCH_V7:
             fixes = tuple(sorted(set(fixes) | set(T.FIXES)))     # v7 runs are new: clipping and every fix
         write_script(nano, data, views, a.smoltalk, seed_k, compile_ok=not a.no_compile, fixes=fixes,
-                     **({"arch": arch} if arch == T.ARCH_V7 else {}))      # v6: the call as before
+                     **({"arch": arch} if arch == T.ARCH_V7 else {}),      # v6: the call as before
+                     **({"world": world_k} if world_k > 1 else {}))
         data_out = work / "data_cursor.json"
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(HERE.parent), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", NANOCHAT_DTYPE=dtype, OMP_NUM_THREADS=str(1 if gpu else threads),
@@ -858,14 +968,35 @@ def main(argv=None):
             env["OOA_VAL_JOBS"] = "1"                  # + the held-out job and split rows (sft_setup.VAL_JOBS_FILES)
         if state.get("recipe") in T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES:
             env["OOA_VAL_4JOBS"] = "1"                 # + the held-out wired job / split rows (sft_setup.VAL_4JOBS_FILES)
+        SC.ddp_env(env, world_k)                       # several GPUs: NCCL error handling + timeout (one GPU: nothing)
         # keep-best: validation before the first and after the last step of every chunk (also on a CPU)
         cmd = chunk_command(sys.executable, a.seq, dbs, tps, steps_k, (lr0, wd, final), from_step,
                             load_opt, state["base_lrs"], steps_k if keep_best else (100 if gpu else -1),
                             None if gpu else "cpu", exact="steps_exact" in fixes,
-                            eval_rows=eval_rows if keep_best else None)
+                            eval_rows=eval_rows if keep_best else None, **({"world": world_k} if world_k > 1 else {}))
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, a.steps, bounds[k], prio, watch)
+        if world_k > 1 and rc != 0 and not watch.get("nan") and not watch.get("steps") and not retried_on_one:
+            # several GPUs failed before the first step: this chunk again on one GPU, and the run stays there
+            why = watch.get("ddp_fail") or f"exit code {rc} before the first step"
+            state["gpus_fallback"] = {"chunk": k, "gpus": world_k, "why": why, "confirmed": False,
+                                      "time": time.strftime("%Y-%m-%d %H:%M")}
+            write_state(state_f, state)
+            print(f"   chunk {k + 1} on {world_k} GPUs failed before its first step ({why}; the end of {log}): it is "
+                  "trained again on ONE GPU, and this run stays on one GPU", flush=True)
+            retried_on_one = True
+            continue
+        fb = state.get("gpus_fallback")
+        if fb and not fb.get("confirmed") and retried_on_one and world_k == 1:
+            if watch.get("steps") or rc == 0:
+                fb["confirmed"] = True                 # one GPU got past the start where several did not
+                write_state(state_f, state)
+            elif not watch.get("nan"):
+                state.pop("gpus_fallback", None)       # one GPU failed the same way: not a multi-GPU problem
+                write_state(state_f, state)
+                print("   it failed on one GPU too, before its first step: the cause is not the GPUs (the next try "
+                      "uses the GPUs asked for again)", flush=True)
         if watch.get("nan") or rc == T.NAN_EXIT:
             nan_stop(state, state_f, k, watch.get("nan") or "chat_sft stopped on a loss that is not a number",
                      load_opt, log)
@@ -895,6 +1026,8 @@ def main(argv=None):
         if old.exists():
             shutil.rmtree(old, ignore_errors=True)
         data_after_chunk(state, data_out, data_start)
+        if world_k > 1 or state.get("chunk_world"):     # GPUs whose optimizer files this chunk saved (one run: none)
+            state.setdefault("chunk_world", {})[str(k)] = world_k
         if keep_best:
             v_start, v_end = chunk_val(watch.get("val", []))
             if k == 0 and v_start is not None:
@@ -919,6 +1052,7 @@ def main(argv=None):
         shutil.rmtree(work, ignore_errors=True)
         h = (time.time() - t0) / 3600
         print(f"   chunk {k + 1} saved ({h * 60:.0f} min); about {h * (a.chunks - k - 1):.1f} h to go", flush=True)
+        k += 1
 
     last = run_dir / "chunks" / f"chunk_{a.chunks - 1:03d}"
     if state.get("keep_best"):
