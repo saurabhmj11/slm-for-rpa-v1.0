@@ -1583,12 +1583,41 @@ def build_parser():
     return ap
 
 
+
+# rustbpe is imported by nanochat/tokenizer.py but used only to TRAIN a new tokenizer, which round 3 never does (the
+# tokenizer is in the kit; inference uses tiktoken). When no wheel can be installed (no internet, or the kit's wheels
+# are for another Python), a stand-in module lets the import work and fails clearly if anything ever trains one.
+RUSTBPE_STUB = ("\"\"\"Stand-in for rustbpe (round 3 never trains a tokenizer; inference uses tiktoken).\"\"\"\n\n\n"
+                "class Tokenizer:\n"
+                "    def __init__(self, *a, **k):\n"
+                "        raise RuntimeError('rustbpe stand-in: training a tokenizer needs the real rustbpe package')\n")
+
+
+def stub_rustbpe():
+    """Write the rustbpe stand-in into this Python's site-packages. -> True when written."""
+    import sysconfig
+    for key in ("purelib", "platlib"):
+        d = sysconfig.get_paths().get(key)
+        try:
+            if d and os.path.isdir(d) and not os.path.exists(os.path.join(d, "rustbpe")):
+                with open(os.path.join(d, "rustbpe.py"), "w", encoding="utf-8") as f:
+                    f.write(RUSTBPE_STUB)
+                importlib.invalidate_caches()
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def ensure_modules(rpa, wheels, py=None):
     gone = missing_modules(rpa)
     if gone and wheels:
         log(f"installing {', '.join(gone)} from {wheels} (no internet needed)")
         subprocess.run([py or sys.executable, "-m", "pip", "install", "--no-index", "--find-links", str(wheels)] + gone)
         importlib.invalidate_caches()
+        gone = missing_modules(rpa)
+    if "rustbpe" in gone and stub_rustbpe():
+        log("rustbpe could not be installed: using a stand-in (only needed to train a tokenizer; round 3 never does)")
         gone = missing_modules(rpa)
     if gone:
         raise Stop("Python modules missing: " + ", ".join(gone) + ". Put their wheel files (.whl) in the kit dataset "
