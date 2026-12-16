@@ -335,6 +335,64 @@ def test_refine2e2_names_missing_2e2_files():
         assert not any(l.startswith("!") for l in lines2e)
 
 
+# a stand-in for the lines of the patched chat_sft.py that ddp_patch touches (the full check is the pinned one below)
+DDP_TEXT = ("import os\n" + T.DDP_INIT_ANCHOR + "x = 1\n" + "_v7_slots = _v7.SlotDropout(m)   # OOA v7\n"
+            + "    _ooa_found = 0.0\n" + T.DDP_GUARD_ANCHOR + T.DDP_VALS_ANCHOR
+            + "    if not _ooa_loss_bad and len(_ooa_vals) > 1:\n"
+            + "        _ooa_step_loss[0] = sum(_ooa_vals[:-1]) / len(_ooa_vals[:-1])\n"
+            + "    if _ooa_loss_bad or _ooa_grad_bad or _ooa_found > 0 or not _ooa_losses:\n"
+            + "        _v7_slots.restore()\n" + T.META_ANCHOR + T.DDP_END_ANCHOR + '")\n')
+
+
+def test_ddp_patch_on_its_anchors():
+    out = T.ddp_patch(DDP_TEXT, T.FIXES, v7=True)
+    # the process-group timeout before compute_init; the gradients averaged before the step guard
+    assert out.index("_ooa_init_pg_timeout") < out.index(T.DDP_INIT_ANCHOR)
+    assert out.index("dist.all_reduce(_p.grad, op=dist.ReduceOp.AVG") < out.index(T.DDP_GUARD_ANCHOR)
+    # the loss and "any target" over every rank, decided the same on every rank
+    assert "_ooa_step_loss[0] = _ooa_lsum / _ooa_lcount" in out and "or not _ooa_any:" in out
+    assert "len(_ooa_vals) > 1" not in out and "or not _ooa_losses:" not in out
+    assert '"ooa_world": ddp_world_size' in out
+    assert out.index("dist.all_reduce(_ooa_cnt)") < out.index(T.DDP_END_ANCHOR) and "_ooa_empty[0] = " in out
+    # v7: the slot rows shared before every optimizer step and before the restore
+    assert out.index("def _ooa_slot_sync") > out.index("_v7_slots = _v7.SlotDropout(")
+    assert out.index("_ooa_slot_sync()   #") < out.index("    _ooa_found = 0.0")
+    assert out.index("        _ooa_slot_sync()") < out.index("        _v7_slots.restore()")
+    assert "_v7_slots.free[ddp_rank::ddp_world_size]" in out
+    v6 = T.ddp_patch(DDP_TEXT, ())
+    assert "_ooa_slot_sync" not in v6 and "_ooa_empty" not in v6                # no fixes: no empty-batch counter
+    try:
+        T.ddp_patch(DDP_TEXT.replace(T.DDP_GUARD_ANCHOR, ""))
+        raise RuntimeError("a missing anchor must stop the patch")
+    except AssertionError as ex:
+        assert "several GPUs" in str(ex)
+
+
+def test_ddp_patch_pinned_nanochat():
+    """One GPU: exactly the script before (ddp=False is the default); several: rank-safe, compiles."""
+    if not NANOCHAT:
+        print("  (skipped: give the nanochat checkout as an argument or env NANOCHAT_DIR)")
+        return
+    src = open(os.path.join(NANOCHAT, "scripts/chat_sft.py"), encoding="utf-8").read()
+    for fixes, arch in (((), None), (T.FIXES, None), (T.FIXES, T.ARCH_V7)):
+        kw = dict(fixes=fixes, **({"arch": arch} if arch else {}))
+        one = T.patch_chat_sft(src, "/d", {"a.jsonl": 1.0}, **kw)
+        assert one == T.patch_chat_sft(src, "/d", {"a.jsonl": 1.0}, ddp=False, **kw) and T.DDP_MARK not in one
+        two = T.patch_chat_sft(src, "/d", {"a.jsonl": 1.0}, ddp=True, **kw)
+        compile(two, "chat_sft.py", "exec")
+        # nanochat's own DDP parts the patch relies on are still there: each rank reads its own rows, the
+        # accumulation counts the ranks, the optimizer files are per rank
+        for a in ("cursor = ddp_rank", "cursor += ddp_world_size", "world_tokens_per_fwdbwd = tokens_per_fwdbwd * "
+                  "ddp_world_size", "rank=ddp_rank", "dist.all_reduce(last_step_tensor"):
+            assert a in two, a
+        assert two.index("_ooa_init_pg_timeout") < two.index("compute_init(device_type)")
+        g = two.index("dist.all_reduce(_p.grad")
+        assert two.index("scaler.unscale_(optimizer)") < g < two.index("_ooa_g = [p.grad.detach()")
+        assert two.index("_ooa_g = [p.grad.detach()") < two.index("optimizer.step()")
+        assert ("_ooa_slot_sync()" in two) == (arch == T.ARCH_V7)
+        assert two.index("dist.all_reduce(_ooa_cnt)") < two.index("Training data actually read")
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import time
 import subprocess
 import sys
 import tempfile
@@ -744,6 +745,204 @@ def test_tiny_cpu_run_float16_scaler_and_embedding_lr():
         d8 = base / "chatsft_checkpoints" / SC.base_tag(base)
         meta = json.loads((d8 / "meta_000004.json").read_text(encoding="utf-8"))
         assert meta["compute_dtype"] == "float16" and meta["ooa_scaler"]["scale"] >= T.SCALE_FLOOR
+
+
+# ------------------------------------------------------------------------------------------- several GPUs
+TODAY_GPU = ("py -m scripts.chat_sft_ooa --max-seq-len=4096 --device-batch-size=1 --total-batch-size=32768 "
+             "--num-iterations=2001 --eval-every=250 --eval-tokens=786432 --chatcore-every=-1 --run=dummy "
+             "--init-lr-frac=0.040000 --warmdown-ratio=1.000000 --final-lr-frac=1.000000 --model-tag=d8 "
+             "--model-step=20000 --load-optimizer=1 --embedding-lr=0.3")
+TODAY_CPU = ("py -m scripts.chat_sft_ooa --max-seq-len=4096 --device-batch-size=2 --total-batch-size=32768 "
+             "--num-iterations=1000 --eval-every=100 --eval-tokens=65536 --chatcore-every=-1 --run=dummy "
+             "--init-lr-frac=0.040000 --warmdown-ratio=0.500000 --final-lr-frac=0.000000 --model-tag=d8 "
+             "--model-step=20000 --load-optimizer=0 --embedding-lr=0.3 --device-type=cpu")
+
+
+def _cmd(world=None, **kw):
+    a = dict(python="py", seq=4096, device_batch=1, tokens_per_step=32768, steps_k=250, span=(0.04, 1.0, 1.0),
+             from_step=20000, load_optimizer=True, base_lrs={"embedding_lr": 0.3}, eval_every=250, device_type=None,
+             model_tag="d8", exact=True, eval_rows=192)
+    a.update(kw)
+    return SC.chunk_command(**a, **({} if world is None else {"world": world}))
+
+
+def test_chunk_command_one_gpu_is_todays_and_two_gpus_keep_the_global_batch():
+    # one GPU: byte for byte the command the runs before multi-GPU support used (recorded from that code)
+    assert " ".join(_cmd()) == TODAY_GPU and " ".join(_cmd(world=1)) == TODAY_GPU
+    cpu = dict(device_batch=2, span=(0.04, 0.5, 0.0), load_optimizer=False, eval_every=100, device_type="cpu",
+               exact=False, eval_rows=None)
+    assert " ".join(_cmd(**cpu)) == TODAY_CPU and " ".join(_cmd(world=1, **cpu)) == TODAY_CPU
+    # two GPUs: python -m torch.distributed.run, the same module and the same tokens per step
+    c = _cmd(world=2)
+    assert c[:6] == ["py", "-m", "torch.distributed.run", "--standalone", "--nproc_per_node=2", "-m"]
+    assert c[6] == "scripts.chat_sft_ooa" and "torchrun" not in " ".join(c)
+    f = dict(x[2:].split("=", 1) for x in c if x.startswith("--") and "=" in x and x != "--nproc_per_node=2")
+    assert f["total-batch-size"] == "32768" and f["device-batch-size"] == "1"
+    # nanochat: grad accumulation = total / (device batch x window x world) = 4 per GPU; --num-iterations counts each
+    # rank's micro-batches: 250 steps x 4 + 1 (steps_exact), and _ooa_k = (n - 1) // accum = 250 steps
+    accum = 32768 // (1 * 4096 * 2)
+    assert accum == 4 and f["num-iterations"] == str(250 * accum + 1) and (int(f["num-iterations"]) - 1) // accum == 250
+    # the validation reads the same 192 rows in all: 96 per GPU
+    assert f["eval-tokens"] == str(4096 * 192) and int(f["eval-tokens"]) // (1 * 4096 * 2) == 96
+    # rows rounded up to whole passes of every GPU; at least one pass
+    g = dict(x[2:].split("=", 1) for x in _cmd(world=2, device_batch=2, eval_rows=5) if x.startswith("--eval-tokens"))
+    assert int(g["eval-tokens"]) == 4096 * 8
+    g = dict(x[2:].split("=", 1) for x in _cmd(world=2, eval_rows=None, exact=False) if x.startswith("--") and "=" in x)
+    assert g["eval-tokens"] == str(4096 * 8) and g["num-iterations"] == str(250 * 4)
+    # the divisibility rule counts the GPUs
+    _cmd(world=4, device_batch=2)                                    # 32768 = 4096 x 2 x 4: one pass each
+    for bad in (dict(world=3), dict(world=4, device_batch=4)):
+        try:
+            _cmd(**bad)
+            raise AssertionError("must refuse " + str(bad))
+        except ValueError as ex:
+            assert "whole number of passes" in str(ex)
+
+
+def test_ddp_env_and_failure_lines():
+    env = {"A": "1"}
+    assert SC.ddp_env(env, 1) == {"A": "1"}                              # one GPU: nothing added
+    e2 = SC.ddp_env({"A": "1", "OOA_NCCL_TIMEOUT": "120"}, 2)
+    assert e2["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1" and e2["OOA_NCCL_TIMEOUT"] == "120"   # an outside value wins
+    assert "NCCL_P2P_DISABLE" not in e2
+    assert SC.ddp_env({}, 2)["OOA_NCCL_TIMEOUT"] == str(T.DDP_TIMEOUT)
+    for line in ("torch.distributed.DistBackendError: NCCL error in: ProcessGroupNCCL.cpp:1970, unhandled cuda error",
+                 "[rank1]:[E ProcessGroupNCCL.cpp:563] Watchdog caught collective operation timeout",
+                 "  exitcode  : -9 (pid: 4242)", "RuntimeError: The server socket has failed to listen on any local "
+                 "network address. port: 29400, useIpv6: 0, code: -98, name: EADDRINUSE, message: address already in use",
+                 "AssertionError: AdamW reduce_scatter requires shape[0] (8193) divisible by world_size (2)"):
+        assert SC.ddp_failure(["x\n", line + "\n"]) == line.strip()[:300], line
+    for line in ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:",
+                 "FileNotFoundError: [Errno 2] No such file or directory: 'val.jsonl'",
+                 "torch.OutOfMemoryError: CUDA out of memory.", f"{T.NAN_MARK}: Validation bpb is not a number"):
+        assert SC.ddp_failure([line]) is None, line
+
+
+class _Proc:
+    def __init__(self, lines, rc):
+        self.stdout, self.rc, self.terminated = iter(lines), rc, False
+
+    def poll(self):
+        return self.rc
+
+    def wait(self, timeout=None):
+        return self.rc
+
+    def terminate(self):
+        self.terminated = True
+
+    kill = terminate
+
+
+def test_follow_names_a_multi_gpu_failure_only_before_the_first_step():
+    import io
+    nccl = "torch.distributed.DistBackendError: NCCL error: unhandled system error\n"
+    w = {}
+    assert SC.follow(_Proc(["loading\n", nccl], 1), io.StringIO(), [], 100, 0, w) == 1
+    assert w.get("ddp_fail", "").startswith("torch.distributed.DistBackendError") and not w.get("steps")
+    step = ("step 00001 (1.00%) | loss: 2.500000 | lrm: 1.00 | dt: 1500.00ms | tok/sec: 1 | mfu: 1.00 | epoch: 1 | "
+            "total time: 0.01m\n")
+    w = {}
+    assert SC.follow(_Proc(["loading\n", step, nccl], 1), io.StringIO(), [], 100, 0, w) == 1
+    assert w["steps"] == 1 and "ddp_fail" not in w                     # after the first step: not a start failure
+    w = {}
+    assert SC.follow(_Proc(["loading\n", nccl], 0), io.StringIO(), [], 100, 0, w) == 0 and "ddp_fail" not in w
+
+
+def test_stop_process_ends_ranks_in_their_own_sessions():
+    """torch.distributed.run starts each rank in its own session: stopping the launcher must stop them too."""
+    if os.name == "nt":
+        print("  (skipped on Windows: several GPUs are Linux only)")
+        return
+    import subprocess
+    code = ("import subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True)\n"
+            "print(c.pid, flush=True)\n"
+            "time.sleep(120)\n")
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    child = int(p.stdout.readline())
+    try:
+        assert child in SC.process_tree(p.pid)
+        SC.stop_process(p, grace=5)
+        assert p.poll() is not None
+        for _ in range(50):
+            try:
+                os.kill(child, 0)
+            except OSError:
+                break
+            try:
+                os.waitpid(child, os.WNOHANG)          # not our child: only to be safe on odd platforms
+            except OSError:
+                pass
+            time.sleep(0.1)
+            if Path(f"/proc/{child}/stat").exists() and ") Z" in Path(f"/proc/{child}/stat").read_text():
+                break                                  # a zombie waiting for init: it has ended
+        else:
+            raise AssertionError("the rank in its own session is still running")
+    finally:
+        SC.kill_pids([child])
+        p.kill()
+
+
+def _put_ranks(d8, step, world, meta_world=None, ranks=None):
+    put_model(d8, step, optim=None, meta={"step": step, **({"ooa_world": meta_world} if meta_world else {})})
+    for r in (range(world) if ranks is None else ranks):
+        (Path(d8) / f"optim_{step:06d}_rank{r}.pt").write_bytes(b"o")
+
+
+def test_optimizer_state_loads_only_on_the_number_of_gpus_it_was_saved_on(monkeypatch=None):
+    mp = monkeypatch or MP()
+    mp.setattr(T, "nonfinite_tensors", fake_nonfinite)
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            one, two, half, rec = (Path(t) / n for n in ("one", "two", "half", "rec"))
+            _put_ranks(one, 100, 1)                                # a one-GPU chunk (no "ooa_world" in its meta)
+            _put_ranks(two, 100, 2, meta_world=2)                 # a two-GPU chunk
+            _put_ranks(half, 100, 2, meta_world=2, ranks=[0])     # its rank-1 file did not come along
+            _put_ranks(rec, 100, 2)                               # no meta record, the run state says 2
+            assert SC.saved_world(one, 100) == (1, [0]) and SC.saved_world(two, 100) == (2, [0, 1])
+            assert SC.saved_world(rec, 100, recorded=2) == (2, [0, 1])
+            load, why = SC.optimizer_choice(one, 100)
+            assert load and "finite: loaded" in why                 # one GPU as before
+            assert SC.optimizer_choice(one, 100, world=1) == (load, why)
+            load, why = SC.optimizer_choice(one, 100, world=2)
+            assert not load and "split over 1 GPU(s)" in why and "runs on 2" in why and "fresh" in why
+            load, why = SC.optimizer_choice(two, 100, world=1)
+            assert not load and "split over 2 GPU(s)" in why and "runs on 1" in why
+            load, why = SC.optimizer_choice(two, 100, "load", world=1)    # --optimizer load cannot force it
+            assert not load
+            assert SC.optimizer_choice(two, 100, world=2)[0]
+            load, why = SC.optimizer_choice(half, 100, world=2)
+            assert not load and "incomplete" in why and "[0]" in why
+            assert not SC.optimizer_choice(half, 100, world=1)[0]         # a shard is never loaded as a whole
+            assert not SC.optimizer_choice(rec, 100, world=1, recorded=2)[0]
+            assert SC.optimizer_choice(rec, 100, world=2, recorded=2)[0]
+            (two / "optim_000100_rank1.pt").write_bytes(b"nan")
+            load, why = SC.optimizer_choice(two, 100, world=2)
+            assert not load and "rank1:" in why
+    finally:
+        if not monkeypatch:
+            mp.restore()
+
+
+def test_write_script_for_two_gpus():
+    if not NANO or not Path(NANO, "scripts/chat_sft.py").exists():
+        print("  (skipped: set NANOCHAT_DIR to the pinned nanochat)")
+        return
+    for arch in (None, T.ARCH_V7):
+        with tempfile.TemporaryDirectory() as t:
+            n2 = Path(t) / "nanochat"
+            shutil.copytree(NANO, n2)
+            kw = {"arch": arch} if arch else {}
+            one = SC.write_script(n2, "/d", {"a.jsonl": 1.0}, 0, 3, True, HERE, T.FIXES, **kw).read_text(encoding="utf-8")
+            one1 = SC.write_script(n2, "/d", {"a.jsonl": 1.0}, 0, 3, True, HERE, T.FIXES, world=1,
+                                   **kw).read_text(encoding="utf-8")
+            two = SC.write_script(n2, "/d", {"a.jsonl": 1.0}, 0, 3, True, HERE, T.FIXES, world=2,
+                                  **kw).read_text(encoding="utf-8")
+            assert one == one1 and T.DDP_MARK not in one
+            compile(two, "chat_sft_ooa.py", "exec")
+            assert two.index("dist.all_reduce(_ooa_ft, op=dist.ReduceOp.MAX)") < two.index("_ooa_json.dump(")
+            assert two.count(T.DDP_MARK) >= 6 and ("_ooa_slot_sync()" in two) == (arch == T.ARCH_V7)
 
 
 if __name__ == "__main__":

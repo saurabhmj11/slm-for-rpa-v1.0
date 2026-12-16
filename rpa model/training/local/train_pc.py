@@ -1037,7 +1037,8 @@ def main(argv=None):
         if old.exists():
             shutil.rmtree(old, ignore_errors=True)
         data_after_chunk(state, data_out, data_start)
-        if world_k > 1 or state.get("chunk_world"):     # GPUs whose optimizer files this chunk saved (one run: none)
+        if world > 1 or world_k > 1 or state.get("chunk_world") or state.get("gpus_fallback"):
+            # the GPUs whose optimizer files this chunk saved (a run that only ever used one GPU records nothing)
             state.setdefault("chunk_world", {})[str(k)] = world_k
         if keep_best:
             v_start, v_end = chunk_val(watch.get("val", []))

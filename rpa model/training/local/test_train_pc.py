@@ -565,20 +565,229 @@ def test_calculator_works_without_sigalrm():
                 sys.modules[k] = v
 
 
-if __name__ == "__main__":
-    fails = 0
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
+# ---------------------------------------------------------------------------------------- several GPUs (--gpus)
+class _MP:
+    """A minimal monkeypatch (this file's plain runner calls tests without pytest fixtures)."""
+    def __init__(self):
+        self.undo = []
+
+    def setattr(self, obj, name, value):
+        self.undo.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, value)
+
+    def setenv(self, name, value):
+        self.undo.append((os.environ, name, os.environ.get(name)))
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+    def restore(self):
+        for obj, n, v in reversed(self.undo):
+            if obj is os.environ:
+                if v is None:
+                    os.environ.pop(n, None)
+                else:
+                    os.environ[n] = v
+            else:
+                setattr(obj, n, v)
+
+
+def test_gpus_option_and_world_plan():
+    mp = _MP()
+    try:
+        mp.setenv("OOA_GPUS", None)
+        assert P.requested_gpus("auto") == 1 and P.requested_gpus(None) == 1        # one GPU unless asked
+        mp.setenv("OOA_GPUS", "2")
+        assert P.requested_gpus("auto") == 2 and P.requested_gpus("1") == 1       # --gpus wins over the env
+        mp.setenv("OOA_GPUS", "all")
+        assert P.requested_gpus("auto") == 0
+        for bad in ("0", "two"):
             try:
-                fn()
-                print("ok  ", name)
-            except Exception as ex:
-                fails += 1
-                import traceback
-                traceback.print_exc()
-                print("FAIL", name, ex)
-    print("all passed" if not fails else f"{fails} failed")
-    sys.exit(1 if fails else 0)
+                P.requested_gpus(bad)
+                raise AssertionError(bad)
+            except SystemExit:
+                pass
+    finally:
+        mp.restore()
+    pw = P.plan_world
+    assert pw(1, True, 2, 32768, 4096, 1) == (1, [])
+    assert pw(2, True, 2, 32768, 4096, 1, windows=False) == (2, [])
+    assert pw(0, True, 2, 32768, 4096, 1, windows=False) == (2, [])
+    w, notes = pw(4, True, 2, 32768, 4096, 1, windows=False)
+    assert w == 2 and "4 GPUs asked for, 2 here" in notes[0]
+    assert pw(2, False, 0, 32768, 4096, 1, windows=False)[0] == 1                  # a CPU
+    assert pw(2, True, 2, 32768, 4096, 1, windows=True)[0] == 1                    # Windows: no NCCL
+    w, notes = pw(2, True, 2, 32768, 4096, 1, fallback={"chunk": 2, "why": "NCCL"}, windows=False)
+    assert w == 1 and "chunk 3" in notes[0] and "stays on one GPU" in notes[0]
+    w, notes = pw(2, True, 2, 4096 * 3, 4096, 1, windows=False)                    # 3 passes: not split in 2
+    assert w == 1 and "no whole number of passes" in notes[0]
+
+
+def _gpu_run(rpa, data, argv=(), fail=None, gpus=2):
+    """train_pc refine (4 steps in 2 chunks) with a fake chat_sft. fail(call) -> (rc, watch) for a chunk that fails.
+    -> (rc or SystemExit, calls, out)."""
+    import contextlib
+    import io
+    calls = []
+
+    def fake_chunk(cmd, cwd, env, log, total, offset, prio, watch):
+        world = int(next((c.split("=")[1] for c in cmd if c.startswith("--nproc_per_node=")), "1"))
+        call = {"cmd": list(cmd), "env": dict(env), "world": world, "offset": offset}
+        calls.append(call)
+        if fail:
+            r = fail(call)
+            if r:
+                watch.update(r[1])
+                return r[0], None
+        step = 12000 + offset + 2
+        d8 = Path(env["NANOCHAT_BASE_DIR"]) / "chatsft_checkpoints/d8"
+        put_model(d8, step, b"m")
+        if world > 1:                                    # sft_setup.ddp_patch's meta record
+            (d8 / f"meta_{step:06d}.json").write_text(json.dumps({"ooa_world": world}), encoding="utf-8")
+        for r in range(world):
+            (d8 / f"optim_{step:06d}_rank{r}.pt").write_bytes(b"ok")
+        Path(env["OOA_DATA_OUT"]).write_text(json.dumps({"start": int(env["OOA_DATA_START"]), "fetched": 10,
+                                                         "size": 99999}), encoding="utf-8")
+        watch["steps"] = 2
+        return 0, 2.0
+    scripts = []
+    mp = _MP()
+    mp.setattr(T, "nonfinite_tensors", fake_nonfinite)
+    mp.setattr(P, "device_info", lambda: ("cuda", "Fake T4", 15.0, (7, 5)))
+    mp.setattr(P, "cuda_count", lambda: gpus)
+    mp.setattr(P, "run_chunk", fake_chunk)
+    mp.setattr(P, "write_script", lambda *a, **k: scripts.append(k))
+    mp.setattr(P, "kill_leftover", lambda *a, **k: None)
+    mp.setenv("OOA_GPUS", None)
+    mp.setenv("OOA_DTYPE", "float32")
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            try:
+                rc = P.main(["--rpa", str(rpa), "--mode", "refine", "--data", str(data), "--steps", "4", "--chunks",
+                             "2", *argv])
+            except SystemExit as ex:
+                rc = ex
+    finally:
+        mp.restore()
+    for c, k in zip(calls, scripts):
+        c["script"] = k
+    return rc, calls, out.getvalue()
+
+
+def _state(rpa):
+    return json.loads((rpa / "local_run/refine/state.json").read_text(encoding="utf-8"))
+
+
+def test_one_gpu_run_is_unchanged_and_two_gpus_use_torch_distributed():
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        rc, calls, out = _gpu_run(rpa, data)                       # no --gpus: one GPU, as always
+        assert rc == 0 and len(calls) == 2, out
+        for c in calls:
+            assert c["cmd"][:3] == [sys.executable, "-m", "scripts.chat_sft_ooa"] and c["world"] == 1
+            assert "torch.distributed.run" not in " ".join(c["cmd"]) and "world" not in c["script"]
+            assert not any(k in c["env"] for k in ("TORCH_NCCL_ASYNC_ERROR_HANDLING", "OOA_NCCL_TIMEOUT"))
+            # float32 T4: 1 x 4096 per pass, 8 micro-batches per step; 2 steps x 8 + 1
+            assert "--device-batch-size=1" in c["cmd"] and "--num-iterations=17" in c["cmd"]
+        st = _state(rpa)
+        assert "chunk_world" not in st and "gpus_fallback" not in st and "GPUs   " not in out
+        assert calls[1]["cmd"][-4:] and "--load-optimizer=1" in calls[1]["cmd"]  # chunk 2 loads chunk 1's state
+        # --gpus 2 on two GPUs: the same tokens per step, half the micro-batches on each
+        shutil.rmtree(rpa / "local_run")
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"])
+        assert rc == 0 and len(calls) == 2, out
+        for c in calls:
+            assert c["cmd"][:7] == [sys.executable, "-m", "torch.distributed.run", "--standalone",
+                                    "--nproc_per_node=2", "-m", "scripts.chat_sft_ooa"], c["cmd"]
+            assert "--total-batch-size=32768" in c["cmd"] and "--device-batch-size=1" in c["cmd"]
+            assert "--num-iterations=9" in c["cmd"]                # 2 steps x 4 micro-batches per GPU + 1
+            assert c["env"]["TORCH_NCCL_ASYNC_ERROR_HANDLING"] == "1" and c["script"].get("world") == 2
+        assert "GPUs             : 2 (torch.distributed.run; device batch 1 per GPU, 4 micro-batches" in out, out
+        assert "on 2 GPUs" in out
+        assert "--load-optimizer=1" in calls[1]["cmd"]             # same GPUs: each rank loads its own file
+        assert _state(rpa)["chunk_world"] == {"0": 2, "1": 2}
+        # OOA_GPUS=2 with the default --gpus auto does the same; on a machine with one GPU it stays one
+        shutil.rmtree(rpa / "local_run")
+        mp = _MP()
+        mp.setenv("OOA_GPUS", "2")
+        try:
+            os.environ["OOA_GPUS"] = "2"
+            rc, calls, out = _gpu_run(rpa, data, ["--gpus", "auto"], gpus=1)
+        finally:
+            mp.restore()
+        assert rc == 0 and all(c["world"] == 1 for c in calls)
+
+
+def test_a_run_moved_between_one_and_two_gpus_starts_a_fresh_optimizer():
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        st_f = rpa / "local_run/refine/state.json"
+
+        def stop_at_chunk_2(c):                         # chunk 1 on two GPUs, then the session ends
+            if c["offset"]:
+                raise KeyboardInterrupt()
+        try:
+            _gpu_run(rpa, data, ["--gpus", "2"], fail=stop_at_chunk_2)
+        except KeyboardInterrupt:
+            pass
+        st = json.loads(st_f.read_text(encoding="utf-8"))
+        assert st["done"] == 1 and st["chunk_world"] == {"0": 2}
+        # continued on a one-GPU PC: chunk 1's optimizer files are split over 2 GPUs -> a fresh optimizer, no crash
+        rc, calls, out = _gpu_run(rpa, data)
+        assert rc == 0 and len(calls) == 1 and calls[0]["world"] == 1, out
+        assert "--load-optimizer=0" in calls[0]["cmd"] and "split over 2 GPU(s)" in out and "runs on 1" in out
+        assert _state(rpa)["chunk_world"] == {"0": 2, "1": 1}
+
+
+def test_two_gpus_failing_at_the_start_fall_back_to_one():
+    nccl = {"ddp_fail": "torch.distributed.DistBackendError: NCCL error: unhandled system error"}
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, nccl) if c["world"] > 1 else None)
+        assert rc == 0, out
+        assert [c["world"] for c in calls] == [2, 1, 1]            # chunk 1 again on one GPU, chunk 2 stays there
+        assert "failed before its first step" in out and "ONE GPU" in out
+        fb = _state(rpa)["gpus_fallback"]
+        assert fb["chunk"] == 0 and fb["gpus"] == 2 and fb["confirmed"] and "NCCL" in fb["why"]
+        assert _state(rpa)["chunk_world"] == {"0": 1, "1": 1}
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        # a stop after the fallback: the next session stays on one GPU though two are asked for
+        def stop(c):
+            if c["world"] > 1:
+                return 1, nccl
+            if c["offset"]:
+                raise KeyboardInterrupt()
+        try:
+            _gpu_run(rpa, data, ["--gpus", "2"], fail=stop)
+        except KeyboardInterrupt:
+            pass
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"])
+        assert rc == 0 and [c["world"] for c in calls] == [1], out
+        assert "stays on one GPU" in out
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        # it fails on one GPU too, before its first step: not a GPU problem -> no fallback kept, the usual error
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, {}))
+        assert isinstance(rc, SystemExit) and "stopped with an error" in str(rc), (rc, out)
+        assert [c["world"] for c in calls] == [2, 1] and "gpus_fallback" not in _state(rpa)
+        assert "the cause is not the GPUs" in out
+        # after the first step (or a nan stop) there is no retry on one GPU
+        shutil.rmtree(rpa / "local_run")
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, {"steps": 3}))
+        assert isinstance(rc, SystemExit) and [c["world"] for c in calls] == [2]
+        shutil.rmtree(rpa / "local_run")
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, {"nan": "loss nan 5 steps"}))
+        assert isinstance(rc, SystemExit) and "went unstable" in str(rc) and [c["world"] for c in calls] == [2]
+
+
 
 
 def test_copy_tree_when_windows_refuses_the_rename(tmp_path, monkeypatch):
@@ -1719,3 +1928,20 @@ def test_float32_halves_the_device_batch():
     assert T.gpu_batch(14.56, 4096, "float32") == 1
     assert T.gpu_batch(14.56, 4096, "bfloat16") == 2
     assert T.gpu_batch(40, 4096, "float32") == 2
+
+
+if __name__ == "__main__":     # the plain runner: every test that takes no pytest fixture
+    import inspect
+    fails = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn) and not inspect.signature(fn).parameters:
+            try:
+                fn()
+                print("ok  ", name)
+            except Exception as ex:
+                fails += 1
+                import traceback
+                traceback.print_exc()
+                print("FAIL", name, ex)
+    print("all passed" if not fails else f"{fails} failed")
+    sys.exit(1 if fails else 0)
