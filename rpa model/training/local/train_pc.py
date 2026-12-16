@@ -406,8 +406,12 @@ def default_seq(gpu):
     return 4096 if ram >= LOW_RAM_GB else 2048
 
 
-def gpu_batch(mem_gb, seq):
-    """Rows per GPU pass: Colab's T4 (15 GB) runs 2 x 4096. Same tokens per step either way."""
+def gpu_batch(mem_gb, seq, dtype="bfloat16"):
+    """Rows per GPU pass: a 15 GB GPU runs 2 x 4096 in 16-bit. Same tokens per step either way (more micro-batches).
+    float32 (a T4 / P100: no bfloat16, and v7 overflows in float16) needs about twice the memory: a 15 GB T4 then
+    runs 1 x 4096 (2 x 4096 ran out of memory on Kaggle's T4)."""
+    if dtype == "float32":
+        mem_gb = mem_gb / 2
     b = 8 if mem_gb >= 60 else 4 if mem_gb >= 30 else 2 if mem_gb >= 14 else 1
     return max(1, min(b, TOKENS_PER_STEP // seq))
 
@@ -538,7 +542,9 @@ def main(argv=None):
     # another model's output, under that model licence's naming / notice terms; training/pretrain/DATA_CARD.md)
     a.smoltalk = a.smoltalk if a.smoltalk is not None else (
         SMOLTALK_ROWS if full and not a.measure and a.base not in ("v6", "v7") else 0)
-    dbs = a.device_batch or (gpu_batch(mem, a.seq) if gpu else 1)
+    # OOA_DTYPE=float32 overrides: v7 was trained in bfloat16 and overflows to nan in float16 (a T4 then needs float32)
+    dtype = os.environ.get("OOA_DTYPE") or (("bfloat16" if cap and cap >= (8, 0) else "float16") if gpu else "float32")
+    dbs = a.device_batch or (gpu_batch(mem, a.seq, dtype) if gpu else 1)
     if tps % (a.seq * dbs):
         raise SystemExit(f"--device-batch {dbs} does not divide {tps} tokens per step at window {a.seq}")
     accum = tps // (a.seq * dbs)
@@ -666,6 +672,12 @@ def main(argv=None):
         a.lr, dbs = state["lr"], state["device_batch"]
         a.smoltalk = state.get("smoltalk", a.smoltalk)
         tps = state.get("tokens_per_step", tps)
+        # ... except a device batch that does not fit this GPU (a run moved to a smaller GPU, or one that ran out of
+        # memory in float32): fewer rows per pass, more micro-batches, the same tokens per step and the same training
+        fit = a.device_batch or (gpu_batch(mem, a.seq, dtype) if gpu else 1)
+        if fit < dbs and tps % (a.seq * fit) == 0:
+            print(f"note: device batch {dbs} -> {fit} on this GPU ({dtype}); same {tps:,} tokens per step")
+            dbs = state["device_batch"] = fit
         accum = tps // (a.seq * dbs)
     if state and state.get("data_sig") != data_sig(data) and not colab:
         print("note: the training data changed since this run started; the run continues on the new data")
@@ -796,8 +808,6 @@ def main(argv=None):
     prio = {}
     if not (gpu or a.full_speed):
         prio = {"creationflags": 0x00004000} if os.name == "nt" else {"preexec_fn": lambda: os.nice(10)}
-    # OOA_DTYPE=float32 overrides: v7 was trained in bfloat16 and overflows to nan in float16 (a T4 then needs float32)
-    dtype = os.environ.get("OOA_DTYPE") or (("bfloat16" if cap and cap >= (8, 0) else "float16") if gpu else "float32")
     speeds = []
     for k in range(done, a.chunks):
         steps_k = bounds[k + 1] - bounds[k]
@@ -839,6 +849,8 @@ def main(argv=None):
         env = dict(os.environ, NANOCHAT_BASE_DIR=str(wb), OOA_TRAINING_DIR=str(HERE.parent), PYTHONUTF8="1",
                    PYTHONIOENCODING="utf-8", NANOCHAT_DTYPE=dtype, OMP_NUM_THREADS=str(1 if gpu else threads),
                    OOA_STEP_OFFSET=str(bounds[k]), OOA_DATA_START=str(data_start), OOA_DATA_OUT=str(data_out))
+        if gpu and os.name != "nt":                    # less fragmentation near the memory limit (not on Windows)
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         keep_best = bool(state.get("keep_best"))
         if state.get("recipe"):
             env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)

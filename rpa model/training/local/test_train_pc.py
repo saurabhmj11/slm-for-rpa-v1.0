@@ -1711,3 +1711,11 @@ def test_round2e2_drill_sizes_and_records_are_stamped():
         M.render_stamp(w, ix, files)
         assert not ix.exists() and not (w / "rendered" / "glue" / "s000").exists()
         assert not (w / "rendered" / "compose" / "s000").exists()
+
+
+def test_float32_halves_the_device_batch():
+    """A 15 GB T4 in float32 ran out of memory at 2 x 4096 on Kaggle: 1 row per pass there, 2 in 16-bit."""
+    import train_pc as T
+    assert T.gpu_batch(14.56, 4096, "float32") == 1
+    assert T.gpu_batch(14.56, 4096, "bfloat16") == 2
+    assert T.gpu_batch(40, 4096, "float32") == 2
