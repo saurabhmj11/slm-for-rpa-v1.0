@@ -444,6 +444,8 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += ["selfcheck", content_id(Path(rpa) / "serving" / "self_check.py"),
                   content_id(Path(rpa) / "data" / "self_check_pairs.json"),
                   content_id(Path(ex).parent / "self_check_pairs.json") if ex else "-"]
+        if os.environ.get("OOA_SELFCHECK_PAIRS", ""):  # a table given by path (round 3's selfcheck stage)
+            parts += ["pairs_env", content_id(os.environ["OOA_SELFCHECK_PAIRS"])]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores

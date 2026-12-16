@@ -34,7 +34,7 @@ import round3_suite as S         # noqa: E402
 
 PS1 = (LAUNCH / "RUN_ROUND3.ps1").read_text(encoding="utf-8")
 README = (LAUNCH / "READ_ME_ROUND3.txt").read_text(encoding="utf-8")
-STAGES = ["3a", "audit", "probe", "3b", "3c", "3d", "final"]
+STAGES = ["3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final"]
 SCRIPT_RE = re.compile(r"training[\\/](?:local[\\/])?[A-Za-z0-9_]+\.py")
 SUITE_SETS = ("289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests")
 

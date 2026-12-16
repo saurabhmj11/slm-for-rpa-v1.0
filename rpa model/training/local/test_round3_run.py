@@ -36,7 +36,7 @@ KIT_FILES = ("training/local/make_round3_data.py", "training/make_jobs_data.py",
              "training/local/reward_audit.py", "training/reward_v4.py", "training/wire_flows.py",
              "training/make_state_rows.py", "training/local/dpo_pc.py")
 MIN = {"make_round3_data.py": 30, "eval_pc.py": 60, "score_split.py": 30, "reward_audit.py": 5, "dpo_pc.py": 60,
-       "make_rft_data.py": 30, "suite score": 60, "pack": 1}
+       "make_rft_data.py": 30, "suite score": 60, "pack": 1, "g0": 30, "rft_loop.py": 5}
 CHUNK_MIN = 45
 
 
@@ -97,7 +97,8 @@ class Fake:
         self.clock = clock or Clock()
         self.calls = []
         self.levers = {"start": "2e2", "probe": "go", "3b": "go", "step": "keep", "3c": {"lever": "keep",
-                       "run_3d": True}, "3d": "keep"}
+                       "run_3d": True}, "3d": "keep", "loop": "stop", "3c-iter": "stop",
+                       "selfcheck": "off"}
         self.levers.update(levers or {})
         self.real = real
         self.suite_need = suite_need       # minutes a suite set needs (a lower --minutes leaves it unfinished)
@@ -203,6 +204,29 @@ class Fake:
             return 0
         if script == "round3_suite.py":
             return self.suite(a, rpa)
+        if script == "loop_probe.py":
+            self.clock.add(MIN["g0"])
+            o = rpa / self.opt(a, "--out")
+            o.parent.mkdir(parents=True, exist_ok=True)
+            o.write_text(json.dumps({"g0": {"verdict": "stop"}}), encoding="utf-8")
+            return 0
+        if script == "selfcheck_offline.py":
+            o = rpa / self.opt(a, "--out")
+            o.parent.mkdir(parents=True, exist_ok=True)
+            o.write_text(json.dumps({"gate": {"verdict": "go"}, "ultra": {"composed_gain": 2} if "--ultra" in a
+                                     else {}}), encoding="utf-8")
+            return 0
+        if script == "rft_loop.py":
+            self.clock.add(MIN["rft_loop.py"])
+            o = rpa / self.opt(a, "--out")
+            o.parent.mkdir(parents=True, exist_ok=True)
+            o.write_text("{}\n", encoding="utf-8")
+            return 0
+        if script == "build_selfcheck_pairs.py":
+            o = rpa / self.opt(a, "--out")
+            o.parent.mkdir(parents=True, exist_ok=True)
+            o.write_text(json.dumps({"pairs": []}), encoding="utf-8")
+            return 0
         if script == "dpo_pc.py":
             self.clock.add(MIN[script])
             work = rpa / self.opt(a, "--work")
@@ -240,12 +264,36 @@ class Fake:
         if sub == "run":
             m = float(self.opt(a, "--minutes"))
             self.clock.add(m)
-            rft = rpa / "train_data" / "rft"
+            rft = rpa / (self.opt(a, "--work") if "--work" in a else "train_data/rft")
             rft.mkdir(parents=True, exist_ok=True)
+            if "--probe" in a:                 # the loop's probe: scored only, its report alone
+                self.n += 1
+                (rft / "report.json").write_text(json.dumps({"probe": True, "probe_pass1_pct": 40 + self.n}),
+                                                 encoding="utf-8")
+                return 0
             with open(rft / "samples.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"minutes": m}) + "\n")
             for f in ("report.json", "failures.jsonl", "dpo_pairs.jsonl"):
                 (rft / f).write_text("{}\n", encoding="utf-8")
+            sft = rpa / "train_data" / "sft_render"
+            sft.mkdir(parents=True, exist_ok=True)
+            (sft / "rft_train.jsonl").write_text("{}\n", encoding="utf-8")
+            if "--work" in a:
+                (rft / "rft_train.jsonl").write_text("{}\n", encoding="utf-8")
+            return 0
+        if sub == "selfcheck":
+            self.clock.add(MIN["suite score"] * 4)
+            out = rpa / self.opt(a, "--out")
+            for k in ("off_s0", "off_s1", "on_s0", "on_s1"):
+                (out / k).mkdir(parents=True, exist_ok=True)
+                (out / k / "numbers.json").write_text(json.dumps({"s289": 100}), encoding="utf-8")
+            return 0
+        if sub == "selfcheck-install":
+            rr = rpa / "sft" / "render_report.json"
+            rr.parent.mkdir(parents=True, exist_ok=True)
+            got = json.loads(rr.read_text(encoding="utf-8")) if rr.exists() else {}
+            got.setdefault("settings", {})["selfcheck"] = True
+            rr.write_text(json.dumps(got), encoding="utf-8")
             return 0
         if sub == "best":
             gates = a[a.index("--gate") + 1:a.index("--out")]
@@ -402,7 +450,11 @@ def scenario_calls():
     cases = [((), GPU, {}),
              (("--no-install",), NOGPU, {"3b": ["one_more_epoch", "go"], "step": "incomplete"}),
              ((), GPU, {"probe": {"lever": "kill_g1", "plan_lite": True}, "3c": {"lever": "keep", "run_3d": True}}),
-             ((), GPU, {"3c": {"lever": "kill", "run_3d": True}})]
+             ((), GPU, {"3c": {"lever": "kill", "run_3d": True}}),
+             # the loop: probe asked, then go; round 2 continues, round 3 kept; the self-check passes its gate
+             (("--rft-iters", "2"), GPU, {"loop": ["probe", "go"], "3c-iter": ["continue", "keep"],
+                                          "selfcheck": "on"}),
+             (("--skip-ultra", "--skip-selfcheck"), GPU, {})]
     calls = []
     for extra, gpu, levers in cases:
         with tempfile.TemporaryDirectory() as t:
@@ -498,9 +550,13 @@ def test_stamps_chain_a_second_run_does_nothing_and_redo_once():
         assert rc == 0 and "DONE." in out, out[-2000:]
         st = stamps(root)
         prev = "start"
-        for s in R.STAGES:
-            assert st[s] and st[s]["after"] == prev and st[s]["stage"] == s, (s, st[s])
+        for s in R.STAGES:              # probes is a side branch: probe still follows audit (older stamps stay)
+            after = st[R.STAMP_AFTER[s]]["id"] if s in R.STAMP_AFTER else prev
+            assert st[s] and st[s]["after"] == after and st[s]["stage"] == s, (s, st[s])
             prev = st[s]["id"]
+        assert R.STAMP_AFTER == {"probe": "audit"} and st["3b"]["after"] == st["probe"]["id"]
+        assert st["probes"]["after"] == st["audit"]["id"] and st["3c2"]["lever"] == "stop"
+        assert st["selfcheck"]["lever"] == "off" and st["final"]["selfcheck"] == "off"
         assert st["final"]["lever"] == "3d" and st["3a"]["earlier_kit"] is False
         assert (Path(t) / "round3_results.zip").exists()
         # stamps hold paths inside "rpa model" relative (the PC kit reads them from its own folder)
@@ -512,9 +568,9 @@ def test_stamps_chain_a_second_run_does_nothing_and_redo_once():
         rc, out = run(root, kit, fake3, "--redo", "3b")
         new = stamps(root)
         assert rc == 0
-        for s in ("3a", "audit", "probe"):
+        for s in ("3a", "audit", "probes", "probe"):
             assert new[s]["id"] == st[s]["id"]
-        for s in ("3b", "3c", "3d", "final"):
+        for s in ("3b", "3c", "3c2", "3d", "selfcheck", "final"):
             assert new[s]["id"] != st[s]["id"]
         assert R.read_text(Path(t) / "round3_results" / "redo_3b.txt") == new["3b"]["id"]
         names = [Path(c[0]).name for c in fake3.calls]
@@ -523,6 +579,45 @@ def test_stamps_chain_a_second_run_does_nothing_and_redo_once():
         fake4 = Fake()
         rc, out = run(root, kit, fake4, "--redo", "3b")
         assert rc == 0 and fake4.calls == [] and "already redone" in out
+
+
+def test_the_loop_and_the_selfcheck_stages():
+    """3c2: the loop gate asks for the probe, then goes; round 2 continues, round 3 is kept and passes the 3c gate;
+    3d runs on round 3's pairs from its model; the self-check passes its gate on the installed pick: final turns it
+    on. A second run does nothing."""
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake(levers={"loop": ["probe", "go"], "3c-iter": ["continue", "keep"], "selfcheck": "on"})
+        rc, out = run(root, kit, fake, "--rft-iters", "2")
+        assert rc == 0 and "DONE." in out, out[-2000:]
+        st = stamps(root)
+        assert st["3c2"]["best_it"] == 3 and st["3c2"]["lever"] == "keep"
+        assert st["3c2"]["pairs"] == "train_data/rft/it3/dpo_pairs.jsonl"
+        dpo = next(c for c in fake.calls if c[0].endswith("dpo_pc.py"))
+        assert dpo[dpo.index("--pairs") + 1] == "train_data/rft/it3/dpo_pairs.jsonl"
+        assert dpo[dpo.index("--model") + 1] == "local_run/round3/3c2/it3/pack/nanochat_base"
+        rounds = [c for c in fake.calls if c[0].endswith("round3_suite.py") and "--carry" in c]
+        assert len(rounds) == 2 and "--curriculum" in rounds[0] and \
+            rounds[1][rounds[1].index("--carry") + 1:] == ["local_run/round3/3c2/carry_it1.jsonl",
+                                                          "train_data/rft/it2/rft_train.jsonl"]
+        probes = [c for c in fake.calls if "--probe" in c]
+        assert len(probes) == 4                                    # 3b, 3c-1, rounds 2 and 3
+        assert st["selfcheck"]["lever"] == "on" and st["final"]["selfcheck"] == "on"
+        assert any(c[1] == "selfcheck-install" for c in fake.calls if c[0].endswith("round3_suite.py"))
+        rc, out = run(root, kit, Fake(), "--rft-iters", "2")
+        assert rc == 0
+
+
+def test_skips_ultra_and_selfcheck():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        fake = Fake()
+        rc, out = run(root, kit, fake, "--skip-ultra", "--skip-selfcheck", "--rft-iters", "0")
+        assert rc == 0, out[-2000:]
+        st = stamps(root)
+        assert st["selfcheck"]["lever"] == "skipped" and st["final"]["selfcheck"] == "off"
+        assert st["3c2"]["lever"] == "skipped" and st["probes"]["lever"] == "done"
+        assert not any("--eval-mode" in c or c[0].endswith("build_selfcheck_pairs.py") for c in fake.calls)
 
 
 def test_until_stops_after_its_stage():

@@ -5,6 +5,10 @@
 #          oracle-split diagnostic (score_split.py --oracle: how much is the splitter's fault)
 #   audit  reward_audit.py part (a): the gold must beat every single code corruption (blocking: no GPU work after
 #          it when it fails)
+#   probes (notes/RECURSIVE_PLAN.md step 1; a side branch after audit, never blocking: probe and the later stages do
+#          not wait for it) on the model installed now: G0 logit lens (loop_probe.py), the composed set with every job
+#          forced to ultra (-SkipUltra leaves it out), the retry offline probe (selfcheck_offline.py); reports in
+#          round3_results\probes
 #   probe  which model 3b starts from (round3_gate start: 3jobs when it held up, else the model before round 3), the
 #          4jobs data, 20% of it once with and once without plan-lite (recipe 4jobsprobe); the gate keeps or kills G1
 #          and picks plan-lite or not
@@ -13,9 +17,18 @@
 #          kill / one more epoch) and the step-path gate
 #   3c     (3b go) k=8 samples on 6k job and state prompts, reward_audit part (b) on them (blocking for 3d), strict
 #          keep, own-fix rows from the failures, retrain, eval suite, 3c gate
-#   3d     (only when loops or overrun persist after 3c and audit (b) passed) DPO (dpo_pc.py), eval suite, 3d gate
+#   3c2    the loop (RECURSIVE_PLAN idea 1): 0-GPU gates on 3c-1's own samples (rft_loop.py stats, round3_gate loop),
+#          a 500-prompt probe (k = 8, scored only, disjoint from the scoring sets), then at most -RftIters more 3c
+#          rounds (default 1; a second only when the first gained 3 probe points), each retrained from 3b on every
+#          round's kept rows and judged by round3_gate 3c-iter; the best round gets the whole suite and the 3c gate
+#   3d     (only when loops or overrun persist after the best 3c round and audit (b) passed) DPO (dpo_pc.py) on that
+#          round's pairs, eval suite, 3d gate
+#   selfcheck  the serving self-check's install gate (RECURSIVE_PLAN idea 2) on the checkpoint final installs: the
+#          frozen pair table (build_selfcheck_pairs.py, training-family data only), the self-check off and on, 2 seeds
+#          (round3_suite.py selfcheck), round3_gate selfcheck (-SkipSelfCheck leaves it out: it stays off)
 #   final  the best checkpoint that passed its gate installed with "split": true ("step" only when the step gate
-#          passed), round3_results.zip packed. A killed stage is never installed.
+#          passed), the self-check turned on only when its gate passed on that checkpoint (selfcheck-install writes
+#          settings.selfcheck), round3_results.zip packed. A killed stage is never installed.
 # Every eval runs on the checkpoint its stage made (round3_suite.py packs), never on what happens to be installed.
 # A PC where an earlier kit already ran 3a (its 3jobs run finished and scored: local_run\refine3jobs\state.json
 # "finished", round3_results\eval_round3\done.txt, the split test's summary.json) has 3a recognised as done: nothing
@@ -27,7 +40,7 @@ param(
     [switch]$SkipTrain,          # 3a: only the split test and the report (no later stage)
     [switch]$NoInstall,          # score only: never install a model
     [switch]$Restart,            # throw a finished 3a run away and train a new one (later stages follow it)
-    [string]$Redo = "",          # redo this stage and the ones after it (once): 3a, audit, probe, 3b, 3c, 3d, final
+    [string]$Redo = "",          # redo this stage and the ones after it (once): 3a, audit, probes, probe, 3b, 3c, 3c2, 3d, selfcheck, final
     [string]$Until = "",         # stop after this stage (same names)
     [switch]$SkipSplitTest,      # 3a: do not run the split test
     [int]$SplitMinutes = 120,    # split test and oracle diagnostic: at most this long per run
@@ -36,11 +49,15 @@ param(
     [int]$SuiteMinutes = 600,    # eval suite: at most this long per set (a set cut by it is run again)
     [int]$RftPrompts = 6000,     # 3c: job and state prompts sampled (k = 8 answers each)
     [int]$RftMinutes = 180,      # 3c: sampling stops after this long (what is done is used)
+    [int]$RftIters = 1,          # 3c2: more 3c rounds at most, each only when its gate passes (0: none, at most 2)
+    [switch]$SkipUltra,          # probes: leave out the composed set with every job forced to ultra (hours of scoring)
+    [switch]$SkipSelfCheck,      # no self-check install gate (the self-check stays off)
     [switch]$FullSpeed,          # turn safe mode off (safe mode: GPU clock cap, cool-down pauses, temperature log)
     [switch]$CpuOnly             # a PC without an NVIDIA GPU: everything on the CPU (training takes 1-3 days, not 2 h)
 )
 $ErrorActionPreference = "Continue"
-$Stages = @("3a", "audit", "probe", "3b", "3c", "3d", "final")
+$Stages = @("3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final")
+$StampAfter = @{ "probe" = "audit" }     # the probes are a side branch: probe's stamp names audit's, as before
 foreach ($s in @($Redo, $Until)) {
     if ($s -and $Stages -notcontains $s) { Write-Host "unknown stage '$s': one of $($Stages -join ', ')" -ForegroundColor Red; exit 1 }
 }
@@ -92,7 +109,8 @@ function Stamp-File([string]$s) { Join-Path (Stage-Dir $s) "stage_done.json" }
 function Prev-Id([string]$s) {
     $i = [array]::IndexOf($Stages, $s)
     if ($i -le 0) { return "start" }
-    $p = Read-Json (Stamp-File $Stages[$i - 1])
+    $before = if ($StampAfter.ContainsKey($s)) { $StampAfter[$s] } else { $Stages[$i - 1] }
+    $p = Read-Json (Stamp-File $before)
     if ($p) { return "$($p.id)" } else { return "" }
 }
 function Stage-Done([string]$s) {
@@ -125,7 +143,8 @@ function Stage-Wanted([string]$s) {   # -Until: the stages after it wait for ano
     return ([array]::IndexOf($Stages, $s) -le [array]::IndexOf($Stages, $Until))
 }
 function Run-Py([string]$log, [string[]]$a) {
-    & $Py @a 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $Out $log) -Append | Out-Host
+    # $script:Out: a caller's own $out (Gate, Loop-Stats) must never stand for the results folder
+    & $Py @a 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $script:Out $log) -Append | Out-Host
     return $LASTEXITCODE
 }
 function Pack-Id([string]$pack) {
@@ -246,6 +265,58 @@ function Pack-Results {
     Write-Host "Send this small file back:  $Zip"
 }
 function Stop-Pack([string]$msg) { Pack-Results; Stop-Run $msg }
+function To-Hash($o) { $h = @{}; if ($o) { foreach ($q in $o.PSObject.Properties) { $h[$q.Name] = $q.Value } }; return $h }
+function Best-Pick([string]$out) {
+    # round3_suite.py best over the stages that passed their gate (3b, 3c, 3c2, 3d) -> best.json, or $null
+    $ga = @()
+    foreach ($s in "3b", "3c", "3c2", "3d") {
+        $x = Stage-Done $s
+        if ($x -and $x.pack -and $x.gate) { $ga += "$s=$($x.gate)=$($x.pack)" }
+    }
+    if (-not $ga.Count) { return $null }
+    & $Py training\local\round3_suite.py best --gate @ga --out $out | Out-Host
+    return (Read-Json $out)
+}
+function Rft-Sample([string]$dir, [string]$work, [string[]]$a, [string]$title, [string]$titleB) {
+    # make_rft_data on one model (an extra 3c round), then reward audit (b) on its answers -> sampled.json {rc, audit_b}
+    $sampled = Read-Json (Join-Path $dir "sampled.json")
+    if ($sampled) { return $sampled }
+    Write-Step $title
+    $began = Get-Date
+    Cool 60
+    $rc = Run-Py "loop_3c2.txt" $a
+    $rep = Join-Path $work "report.json"
+    $fresh = (Test-Path -LiteralPath $rep) -and ((Get-Item -LiteralPath $rep).LastWriteTime -gt $began)
+    if ($rc -ne 0 -and -not $fresh) { Stop-Run "the sampling step stopped (exit $rc). Run this script again to continue it." }
+    Write-Step $titleB
+    $ans = Join-Path $dir "answers.jsonl"
+    & $Py training\local\round3_suite.py answers --samples (Join-Path $work "samples.jsonl") --out $ans | Out-Host
+    $rcB = Run-Py "reward_audit.txt" @("training\local\reward_audit.py", "--answers", $ans, "--catalog",
+                                       (Join-Path $Sft "catalog.jsonl"), "--out", (Join-Path $dir "reward_audit_b.json"))
+    Write-Json (Join-Path $dir "sampled.json") @{ rc = $rc; audit_b = ($rcB -eq 0) }
+    return (Read-Json (Join-Path $dir "sampled.json"))
+}
+function Loop-Stats([string]$work, [string]$out) {
+    # rft_loop.py stats: pass@1 / pass@k per bucket, hard kept rows, confusion hits, distinct kept sequences
+    if (-not (Test-Path -LiteralPath $out)) {
+        $rc = Run-Py "loop_3c2.txt" @("training\local\rft_loop.py", "stats", "--work", $work, "--out", $out)
+    }
+    return $out
+}
+function Loop-Probe([string]$name, [string]$pack, [string]$dir) {
+    # the loop's probe: the pack samples the fixed probe set (k = 8, scored only, never kept) -> its report.json
+    $rep = Join-Path $dir "report.json"
+    $done = Read-Json (Join-Path $dir "probe_done.json")
+    if ($done -and (Test-Path -LiteralPath $rep) -and "$($done.pack)" -eq (Pack-Id $pack)) { return $rep }
+    Write-Step "3c2: the $name model samples the 500 probe prompts (8 answers each; scored, never kept)"
+    Cool 60
+    $rc = Run-Py "loop_3c2.txt" @("training\local\round3_suite.py", "run", "--pack", $pack, "--",
+                                  "training\local\make_rft_data.py", "--prompts", (Join-Path (Stage-Dir "3c2") "probe_records.jsonl"),
+                                  "--n", "500", "--k", "8", "--rule", "strict", "--minutes", "120", "--work", $dir, "--probe")
+    if ($rc -ne 0 -or -not (Test-Path -LiteralPath $rep)) { Stop-Run "the $name probe sampling stopped (exit $rc). Run this script again to continue it." }
+    Write-Json (Join-Path $dir "probe_done.json") @{ pack = (Pack-Id $pack); time = (Get-Date -Format s) }
+    return $rep
+}
 
 # 1. what must already be on the PC (from the v7 run, the launch kit and the 2e2 or all-in-one kit)
 Write-Step "3a 1/7 checking the PC folder"
@@ -601,6 +672,65 @@ if ((Stage-Wanted "audit") -and -not (Stage-Done "audit")) {
     $null = Mark-Done "audit" @{ lever = "pass" }
 }
 
+# ================================================================================================ probes (side branch)
+# notes/RECURSIVE_PLAN.md step 1, on the model installed now (3a's 3jobs model when 3a installed it). Each step runs
+# once (steps.json keeps its exit code); a step that fails is reported, never blocking
+if ((Stage-Wanted "probes") -and -not (Stage-Done "probes")) {
+    Enter-Stage "probes"
+    $Pr = Stage-Dir "probes"
+    $StepsF = Join-Path $Pr "steps.json"
+    $steps = To-Hash (Read-Json $StepsF)
+    $which = if ($Own3a) { "new_model" } else { "installed_model" }      # the installed model's answers of 3a's scoring
+    $Scores = @(@("", "_#2") | ForEach-Object { Join-Path $Out "eval_round3\$which$_.json" } | Where-Object { Test-Path -LiteralPath $_ })
+    if (-not $steps.ContainsKey("g0")) {
+        Write-Step "probes 1/3 G0: the logit lens and layers 6-11 run twice on 300 held-out composed rows (diagnostic only; no training)"
+        $rc = Run-Py "probes.txt" @("training\local\loop_probe.py", "--model", "installed", "--rows", "300", "--out",
+                                    (Join-Path $Pr "g0_loop_probe.json"))
+        $steps["g0"] = $rc; Write-Json $StepsF $steps
+    }
+    if ($SkipUltra -and -not $steps.ContainsKey("ultra")) { $steps["ultra"] = "skipped" }
+    if (-not $steps.ContainsKey("ultra")) {
+        Write-Step "probes 2/3 the composed set with every job forced to ultra (critic + best of 4), the model installed now"
+        $pk = Join-Path $Pr "pack_installed"
+        if (-not (Test-Path -LiteralPath (Join-Path $pk "pack.json"))) { Make-Pack $D8 $pk (Join-Path $Rpa "sft") "" }
+        if ($Scores.Count) {
+            $Ref0 = $Scores[0]
+            & $Py training\local\round3_suite.py numbers --scores $Ref0 --out (Join-Path $Pr "ref_numbers.json") | Out-Host
+        }
+        Cool 60
+        $rc = Run-Py "probes.txt" @("training\local\round3_suite.py", "score", "--pack", $pk, "--out", (Join-Path $Pr "ultra"),
+                                    "--minutes", "$SuiteMinutes", "--threads", "$([Math]::Max(2, $Workers))", "--only", "composed",
+                                    "--eval-mode", "ultra")
+        $steps["ultra"] = $rc; Write-Json $StepsF $steps
+    }
+    if (-not $steps.ContainsKey("retry")) {
+        Write-Step "probes 3/3 the retry offline probe: the serving self-check's flags on the saved answers (CPU)"
+        $UltraN = Join-Path $Pr "ultra\numbers.json"
+        $UltraRef = Join-Path $Pr "ref_numbers.json"
+        if ($Scores.Count) {
+            $Ref0 = $Scores[0]
+            $a = @("training\local\selfcheck_offline.py", "--scores", $Ref0)
+            if ($Scores.Count -gt 1) { $Run2 = $Scores[1]; $a += $Run2 }          # 3a's second scoring run
+            $a += @("--out", (Join-Path $Pr "retry_probe.json"))
+            if ((Test-Path -LiteralPath $UltraN) -and (Test-Path -LiteralPath $UltraRef)) { $a += @("--ultra", $UltraN, "--ultra-ref", $UltraRef) }
+            $rc = Run-Py "probes.txt" $a
+        } else {
+            Write-Host "no saved answers of 3a's scoring (round3_results\eval_round3): the retry probe is not run" -ForegroundColor Yellow
+            $rc = "no answers"
+        }
+        $steps["retry"] = $rc; Write-Json $StepsF $steps
+    }
+    robocopy $Pr (Join-Path $Out "probes") *.json /NFL /NDL /NJH /NJS /NP | Out-Null
+    if (Test-Path -LiteralPath (Join-Path $Pr "ultra")) { robocopy (Join-Path $Pr "ultra") (Join-Path $Out "probes\ultra") numbers*.json /NFL /NDL /NJH /NJS /NP | Out-Null }
+    $Rp = Read-Json (Join-Path $Pr "retry_probe.json")
+    $G0r = Read-Json (Join-Path $Pr "g0_loop_probe.json")
+    $rv = if ($Rp -and $Rp.gate) { "$($Rp.gate.verdict)" } else { "" }
+    $gv = if ($G0r -and $G0r.g0) { "$($G0r.g0.verdict)" } else { "" }
+    $ug = if ($Rp -and $Rp.ultra) { "$($Rp.ultra.composed_gain)" } else { "" }
+    Write-Host "probes: retry offline $(if ($rv) { $rv } else { 'not run' }), G0 $(if ($gv) { $gv } else { 'not run' }) (only `"go`" may schedule a looped-layer trial), jobs forced to ultra: $(if ($ug) { $ug + ' composed' } else { 'not scored' })"
+    $null = Mark-Done "probes" @{ lever = "done"; retry = $rv; g0 = $gv; ultra_gain = $ug }
+}
+
 # ================================================================================================ probe
 $StartPack = $null
 if ((Stage-Wanted "probe") -and -not (Stage-Done "probe")) {
@@ -806,22 +936,140 @@ if ($S3b -and (Stage-Wanted "3c") -and -not (Stage-Done "3c")) {
 }
 $S3c = Stage-Done "3c"
 
-# ================================================================================================ 3d: DPO (only if needed)
-if ($S3c -and (Stage-Wanted "3d") -and -not (Stage-Done "3d")) {
-    Enter-Stage "3d"
-    $Dd = Stage-Dir "3d"
+# ================================================================================================ 3c2: the loop (more 3c rounds)
+# notes/RECURSIVE_PLAN.md idea 1: only when 3c-1's own samples show room (0-GPU gates) and the 3c-1 model beats 3b on
+# a fixed 500-prompt probe; then at most -RftIters more rounds (each judged by round3_gate 3c-iter against the round
+# before: continue / keep / stop / revert); the best round gets the whole suite and the 3c gate against 3b
+if ($S3c -and (Stage-Wanted "3c2") -and -not (Stage-Done "3c2")) {
+    Enter-Stage "3c2"
+    $C2 = Stage-Dir "3c2"
     $why = $null
     if (-not $S3c.numbers) { $why = "3c has no model ($($S3c.lever))" }
-    elseif (-not $S3c.run_3d) { $why = "loops and overrun do not persist after 3c" }
-    elseif (-not $S3c.audit_b) { $why = "reward audit (b) did not pass" }
+    elseif ($RftIters -lt 1) { $why = "-RftIters 0" }
+    if ($why) {
+        $null = Mark-Done "3c2" @{ lever = "skipped"; why = $why; best_it = 1 }
+    } else {
+        $R4 = Join-Path $Rpa "train_data\round3\4jobs\records"
+        $Rft1 = Join-Path $Rpa "train_data\rft"
+        $ref3b = @("$($S3b.numbers)")
+        Write-Step "3c2 the loop's 0-GPU gates on 3c-1's own samples (pass@8 - pass@1, hard kept rows, confusion hits)"
+        $st1 = Loop-Stats $Rft1 (Join-Path $C2 "stats_it1.json")
+        $new1 = @("$($S3c.numbers)", $st1)
+        $gla = @("--new") + $new1 + @("--ref") + $ref3b
+        $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla -Soft
+        $p1 = ""
+        if ($g.lever -eq "probe") {
+            $pf = Join-Path $C2 "probe_records.jsonl"
+            if (-not (Test-Path -LiteralPath $pf)) {
+                $a = @("training\local\rft_loop.py", "probe-set", "--records", (Join-Path $R4 "wired_jobs_records.jsonl"),
+                       (Join-Path $R4 "state_records.jsonl"), "--exclude", (Join-Path $Rft1 "requests.jsonl"), "--n", "500", "--out", $pf)
+                if (Test-Path -LiteralPath $EvalDir) { $a += @("--eval-dir", $EvalDir) }
+                $rc = Run-Py "loop_3c2.txt" $a
+                if ($rc -ne 0 -or -not (Test-Path -LiteralPath $pf)) { Stop-Run "the loop's probe set could not be made (see above)" }
+            }
+            $p3b = Loop-Probe "3b" "$($S3b.pack)" (Join-Path $C2 "probe_3b")
+            $p1 = Loop-Probe "3c-1" "$($S3c.pack)" (Join-Path $C2 "probe_it1")
+            $gla = @("--new") + $new1 + @($p1, "--ref") + $ref3b + @($p3b)
+            $g = Gate "loop" (Join-Path $C2 "gate_loop.json") $gla -Soft
+        }
+        if ($g.lever -ne "go") {
+            $null = Mark-Done "3c2" @{ lever = "stop"; why = "loop gate: $($g.lever)"; best_it = 1 }
+        } else {
+            $carry1 = Join-Path $C2 "carry_it1.jsonl"         # 3c-1's kept rows (sft_render's copy is the next round's output)
+            $RftTrain = Join-Path $Sft "rft_train.jsonl"
+            if (-not (Test-Path -LiteralPath $carry1) -and (Test-Path -LiteralPath $RftTrain)) { Copy-Item -LiteralPath $RftTrain -Destination $carry1 }
+            $best = @{ it = 1; pack = "$($S3c.pack)"; prev = (@($new1) + @($p1)); work = $Rft1 }
+            $carry = @(); if (Test-Path -LiteralPath $carry1) { $carry += $carry1 }
+            $easy = @($Rft1)
+            $lever = "continue"
+            $LoopCurr = @{ 2 = "1:0.5,2:0.5"; 3 = "1:0.4,2:0.4,3:0.2" }     # the plan's easy-to-hard prompt mix
+            for ($n = 2; $n -lt (2 + [Math]::Min($RftIters, 2)); $n++) {
+                if ($lever -ne "continue") { break }
+                $Dit = Join-Path $C2 "it$n"
+                $work = Join-Path $Rft1 "it$n"
+                $ra = @("training\local\round3_suite.py", "run", "--pack", "$($best.pack)", "--", "training\local\make_rft_data.py",
+                        "--prompts", (Join-Path $R4 "wired_jobs_records.jsonl"), (Join-Path $R4 "state_records.jsonl"), "--n", "$RftPrompts",
+                        "--k", "8", "--rule", "strict", "--minutes", "$RftMinutes", "--pairs", "5000", "--state-processes",
+                        (Join-Path $R4 "state\state_processes.jsonl"), "--work", $work, "--seed", "$(2025 + $n)", "--exclude",
+                        (Join-Path $C2 "probe_records.jsonl"), "--exclude-easy") + $easy
+                $curr = $LoopCurr[$n]
+                if ($curr) { $ra += @("--curriculum", $curr) }
+                $ra += @("--seq-cap", "3", "--carry") + $carry
+                $sampled = Rft-Sample $Dit $work $ra "3c2 round $n 1/6: the best model so far (round $($best.it)) writes 8 answers to $RftPrompts fresh prompts (probe set and easy prompts left out)" "3c2 round $n 2/6: reward audit (b) on its answers"
+                if ([int]$sampled.rc -ne 0) { $lever = "stop"; Write-Host "3c2 round $n`: strict keep kept no answer: the round before stays best" -ForegroundColor Yellow; break }
+                if (-not (Test-Path -LiteralPath (Join-Path $Dit "trained.json"))) {
+                    Write-Step "3c2 round $n 3/6: own-fix rows from its failed answers (the 4jobs data again; CPU)"
+                    $lite = @(); if ($Probe.plan_lite) { $lite = @("--plan-lite") }
+                    if ($Probe.lever -eq "kill_g1") { $lite += "--no-g1" }
+                    $ss = Join-Path $work "state_samples.jsonl"
+                    if (Test-Path -LiteralPath $ss) { $lite += @("--state-samples", $ss) }
+                    $rc = Run-Py "data_4jobs.txt" (@("training\local\make_round3_data.py", "--stage", "4jobs", "--workers", "$Workers",
+                                                      "--samples", (Join-Path $work "failures.jsonl")) + $lite)
+                    if ($rc -ne 0) { Stop-Run "the own-fix data step stopped (see above). Run this script again to continue it." }
+                }
+                Write-Step "3c2 round $n 4/6: retraining from 3b on the kept rows of every round (recipe 4rft)"
+                $t = Train-Stage "3c2" "it$n" "4rft" "$($S3b.pack)\nanochat_base" @()
+                if ($t.no_result) { $lever = "stop"; Write-Host "3c2 round $n`: no chunk beat the 3b model on validation: the round before stays best" -ForegroundColor Yellow; break }
+                Write-Step "3c2 round $n 5/6: its own suite (289, wired_jobs, step), loop stats and probe"
+                $nums = Suite "3c2_it$n" "$($t.pack)" (Join-Path $Dit "suite") @("289", "wired_jobs", "step")
+                $stN = Loop-Stats $work (Join-Path $Dit "stats.json")
+                $prN = Loop-Probe "round $n" "$($t.pack)" (Join-Path $C2 "probe_it$n")
+                Write-Step "3c2 round $n 6/6: the round gate (continue / keep / stop / revert)"
+                $prevN = $best.prev
+                $gia = @("--new", $nums, $stN, $prN, "--prev") + $prevN + @("--ref") + $ref3b
+                $gi = Gate "3c-iter" (Join-Path $Dit "gate_iter.json") $gia -Soft
+                $lever = "$($gi.lever)"
+                if ($lever -eq "continue" -or $lever -eq "keep") { $best = @{ it = $n; pack = "$($t.pack)"; prev = @($nums, $stN, $prN); work = $work } }
+                $easy += $work
+                $carry += (Join-Path $work "rft_train.jsonl")
+            }
+            if ($best.it -eq 1) {
+                $null = Mark-Done "3c2" @{ lever = "stop"; why = "no extra round beat 3c-1 (last round: $lever)"; best_it = 1 }
+            } else {
+                $it = $best.it
+                $bp = "$($best.pack)"
+                Write-Step "3c2: round $it is the best; the whole eval suite on it, then the 3c gate against 3b"
+                $n = Suite "3c2_it$it`_full" $bp (Join-Path $C2 "it$it\suite") @()
+                $refs = @("$($S3b.numbers)"); if ($S3b.numbers2) { $refs += "$($S3b.numbers2)" }
+                $gca = @("--runs", "--new", $n, "--ref") + $refs
+                $g = Gate "3c" (Join-Path $C2 "gate.json") $gca
+                $n2 = ""
+                if ($g.lever -eq "keep") {
+                    $n2 = Seed2 "3c2_it$it" $bp (Join-Path $C2 "it$it\suite_seed2")
+                    $gca = @("--runs", "--new", $n, $n2, "--ref") + $refs
+                    $g = Gate "3c" (Join-Path $C2 "gate.json") $gca
+                }
+                $sampledB = Read-Json (Join-Path $C2 "it$it\sampled.json")
+                $null = Mark-Done "3c2" @{ lever = "$($g.lever)"; pack = $bp; gate = (Join-Path $C2 "gate.json"); numbers = $n;
+                                           numbers2 = $n2; run_3d = [bool]$g.run_3d; audit_b = [bool]$sampledB.audit_b; best_it = $it;
+                                           pairs = (Join-Path "$($best.work)" "dpo_pairs.jsonl") }
+            }
+        }
+    }
+}
+$S3c2 = Stage-Done "3c2"
+
+# ================================================================================================ 3d: DPO (only if needed)
+if ($S3c2 -and (Stage-Wanted "3d") -and -not (Stage-Done "3d")) {
+    Enter-Stage "3d"
+    $Dd = Stage-Dir "3d"
+    # the best 3c round: an extra round (3c2) that the loop kept, else 3c-1; DPO runs on that round's pairs
+    $Loop = [bool]($S3c2.pairs -and ([int]$S3c2.best_it -ge 2))
+    $Sbest = if ($Loop) { $S3c2 } else { $S3c }
+    $Pairs = if ($Loop) { "$($S3c2.pairs)" } else { Join-Path $Rpa "train_data\rft\dpo_pairs.jsonl" }
+    $why = $null
+    if (-not $Sbest.numbers) { $why = "3c has no model ($($Sbest.lever))" }
+    elseif (-not $Sbest.run_3d) { $why = "loops and overrun do not persist after 3c" }
+    elseif (-not $Sbest.audit_b) { $why = "reward audit (b) did not pass" }
     if ($why) {
         $null = Mark-Done "3d" @{ lever = "skipped"; why = $why }
     } else {
-        $base = if ($S3c.lever -eq "keep") { $S3c } else { $S3b }      # a killed 3c reverts to 3b
-        Write-Step "3d 1/2 DPO from the $(if ($S3c.lever -eq 'keep') { '3c' } else { '3b' }) model on the 3c pairs (about 1.5 hours)"
+        # a killed round reverts: the best round when it passed its 3c gate, else 3c-1 when it did, else 3b
+        $base = if ($Sbest.lever -eq "keep") { $Sbest } elseif ($S3c.lever -eq "keep") { $S3c } else { $S3b }
+        $bname = if ($Sbest.lever -eq "keep") { if ($Loop) { "3c2" } else { "3c" } } elseif ($S3c.lever -eq "keep") { "3c" } else { "3b" }
+        Write-Step "3d 1/2 DPO from the $bname model on the pairs of 3c round $(if ($Loop) { $S3c2.best_it } else { 1 }) (about 1.5 hours)"
         $work = Join-Path $Dd "dpo"
-        $a = @("training\local\dpo_pc.py", "--model", "$($base.pack)\nanochat_base", "--pairs",
-               (Join-Path $Rpa "train_data\rft\dpo_pairs.jsonl"), "--work", $work)
+        $a = @("training\local\dpo_pc.py", "--model", "$($base.pack)\nanochat_base", "--pairs", $Pairs, "--work", $work)
         $started = Join-Path $Dd "started.json"
         if (-not (Test-Path -LiteralPath $started)) { $a += "--restart"; Write-Json $started @{ time = (Get-Date -Format s) } }
         Cool 120
@@ -847,20 +1095,71 @@ if ($S3c -and (Stage-Wanted "3d") -and -not (Stage-Done "3d")) {
 }
 $S3d = Stage-Done "3d"
 
+# ================================================================================================ selfcheck: the install gate
+# notes/RECURSIVE_PLAN.md idea 2 on the checkpoint final installs (the best that passed its gate, else the model
+# installed now): the frozen pair / cue table first (training-family data and the best 3c round's samples only, made
+# once before any self-check scoring), then 289 + wired-composed with the self-check off and on, 2 seeds, and its gate
+if ($S3d -and (Stage-Wanted "selfcheck") -and -not (Stage-Done "selfcheck")) {
+    Enter-Stage "selfcheck"
+    $ScDir = Stage-Dir "selfcheck"
+    if ($SkipSelfCheck) {
+        $null = Mark-Done "selfcheck" @{ lever = "skipped"; why = "-SkipSelfCheck" }
+    } else {
+        Write-Step "selfcheck 1/4 the checkpoint final installs (the best that passed its gate, else the model installed now)"
+        $pick = Best-Pick (Join-Path $ScDir "best.json")
+        if ($pick -and $pick.pack) { $ScPack = "$($pick.pack)"; $ScName = "$($pick.pick)" }
+        else {
+            $ScPack = Join-Path $ScDir "pack_installed"; $ScName = "installed"
+            if (-not (Test-Path -LiteralPath (Join-Path $ScPack "pack.json"))) { Make-Pack $D8 $ScPack (Join-Path $Rpa "sft") "" }
+        }
+        $Table = Join-Path $ScDir "self_check_pairs.json"
+        $made = $true
+        if (-not (Test-Path -LiteralPath $Table)) {
+            Write-Step "selfcheck 2/4 the frozen pair / cue table, from training-family data and the 3c samples only"
+            $W = if ($S3c2 -and $S3c2.pairs -and ([int]$S3c2.best_it -ge 2)) { Split-Path -Parent "$($S3c2.pairs)" } else { Join-Path $Rpa "train_data\rft" }
+            $smp = Join-Path $W "samples.jsonl"
+            $a = @("training\build_selfcheck_pairs.py", "--out", $Table)
+            if (Test-Path -LiteralPath $smp) { $a += @("--samples", $smp) }
+            $rc = Run-Py "selfcheck.txt" $a
+            if ($rc -ne 0 -or -not (Test-Path -LiteralPath $Table)) {
+                $made = $false
+                $null = Mark-Done "selfcheck" @{ lever = "no_table"; why = "the pair table was not made (exit $rc)"; pack = $ScPack; pick = $ScName }
+            }
+        }
+        if ($made) {
+            Write-Step "selfcheck 3/4 the self-check off and on, 2 seeds each, on $ScName (289 and wired-composed sets, job by job)"
+            $env:OOA_SELFCHECK_PAIRS = $Table
+            Cool 60
+            $Runs = Join-Path $ScDir "runs"
+            $a = @("training\local\round3_suite.py", "selfcheck", "--pack", $ScPack, "--out", $Runs, "--seeds", "2", "--minutes",
+                   "$SuiteMinutes", "--threads", "$([Math]::Max(2, $Workers))")
+            if (Test-Path -LiteralPath $EvalDir) { $a += @("--eval-dir", $EvalDir) }
+            $OffFrom = Join-Path (Split-Path -Parent $ScPack) "suite"
+            if (Test-Path -LiteralPath $OffFrom) { $a += @("--off-from", $OffFrom) }
+            $rc = Run-Py "selfcheck.txt" $a
+            Remove-Item Env:OOA_SELFCHECK_PAIRS -ErrorAction SilentlyContinue
+            if ($rc -eq 4) { Stop-Run "the self-check scoring did not finish (time limit). Run this script again to continue it." }
+            if ($rc -eq 2) {
+                $null = Mark-Done "selfcheck" @{ lever = "no_table"; why = "round3_suite found no pair table"; pack = $ScPack; pick = $ScName }
+            } elseif ($rc -ne 0) {
+                Stop-Run "the self-check scoring stopped (exit $rc). Run this script again to continue it."
+            } else {
+                Write-Step "selfcheck 4/4 the install gate (composed +6, 289 down 1 at most, p90 time up 20 s at most)"
+                $sca = @("--runs", "--ref", (Join-Path $Runs "off_s0\numbers.json"), (Join-Path $Runs "off_s1\numbers.json"), "--new",
+                         (Join-Path $Runs "on_s0\numbers.json"), (Join-Path $Runs "on_s1\numbers.json"))
+                $g = Gate "selfcheck" (Join-Path $ScDir "gate.json") $sca -Soft
+                $null = Mark-Done "selfcheck" @{ lever = "$($g.lever)"; pack = $ScPack; pick = $ScName; gate = (Join-Path $ScDir "gate.json"); table = $Table }
+            }
+        }
+    }
+}
+$Ssc = Stage-Done "selfcheck"
+
 # ================================================================================================ final: install the best
-if ($S3d -and (Stage-Wanted "final") -and -not (Stage-Done "final")) {
+if ($Ssc -and (Stage-Wanted "final") -and -not (Stage-Done "final")) {
     Enter-Stage "final"
     Write-Step "final: the best checkpoint that passed its gate"
-    $ga = @()
-    foreach ($s in "3b", "3c", "3d") {
-        $x = Stage-Done $s
-        if ($x -and $x.pack -and $x.gate) { $ga += "$s=$($x.gate)=$($x.pack)" }
-    }
-    $pick = $null
-    if ($ga.Count) {
-        & $Py training\local\round3_suite.py best --gate @ga --out (Join-Path (Stage-Dir "final") "best.json") | Out-Host
-        $pick = Read-Json (Join-Path (Stage-Dir "final") "best.json")
-    }
+    $pick = Best-Pick (Join-Path (Stage-Dir "final") "best.json")
     $installed = "none"
     if ($pick -and $pick.pack) {
         $stepOn = ($S3b.step -eq "keep") -and [bool](Read-Json (Join-Path "$($pick.pack)" "pack.json")).step_task
@@ -874,9 +1173,23 @@ if ($S3d -and (Stage-Wanted "final") -and -not (Stage-Done "final")) {
             $installed = "$($pick.pick)"
         }
     } else { Write-Host "no 3b-3d stage passed its gate: the model installed by 3a (or before) stays" -ForegroundColor Yellow }
+    # the self-check: on only when its gate passed on this very checkpoint (selfcheck-install writes the setting the
+    # server reads, settings.selfcheck, and copies the frozen table beside the installed model)
+    $scOn = "off"
+    $same = [bool]$Ssc.pack -and ((($installed -ne "none") -and ("$($Ssc.pick)" -eq $installed)) -or
+                                  (($installed -eq "none") -and ("$($Ssc.pick)" -eq "installed")))
+    if ($Ssc.lever -eq "on" -and $same -and -not $NoInstall) {
+        $env:OOA_SELFCHECK_PAIRS = "$($Ssc.table)"
+        & $Py training\local\round3_suite.py selfcheck-install --gate "$($Ssc.gate)" --pack "$($Ssc.pack)" | Out-Host
+        $rcS = $LASTEXITCODE
+        Remove-Item Env:OOA_SELFCHECK_PAIRS -ErrorAction SilentlyContinue
+        $rr = Read-Json (Join-Path $Rpa "sft\render_report.json")
+        if ($rcS -eq 0 -and $rr -and $rr.settings -and ($rr.settings.selfcheck -eq $true)) { $scOn = "on" }
+    }
+    Write-Host "self-check at answer time: $scOn (its gate: $($Ssc.lever))"
     # -NoInstall: no stamp, so a later run without it installs the pick (score-only never stands for an install)
     if (-not ($NoInstall -and $pick -and $pick.pack)) {
-        $null = Mark-Done "final" @{ lever = $installed; pick = $(if ($pick) { "$($pick.pick)" } else { "" }) }
+        $null = Mark-Done "final" @{ lever = $installed; pick = $(if ($pick) { "$($pick.pick)" } else { "" }); selfcheck = $scOn }
     }
 }
 
@@ -885,7 +1198,7 @@ if ($Until -and $Until -ne "final") { Write-Host "`nstopped after stage $Until (
 else { Write-Host "`nDONE." -ForegroundColor Green }
 foreach ($s in $Stages) {
     $x = Stage-Done $s
-    Write-Host ("  {0,-6} {1}" -f $s, $(if ($x) { "done ($(if ($x.lever) { $x.lever } else { 'ok' }))" } else { "not done" }))
+    Write-Host ("  {0,-9} {1}" -f $s, $(if ($x) { "done ($(if ($x.lever) { $x.lever } else { 'ok' }))" } else { "not done" }))
 }
 Write-Host "Restart the assistant (start_assistant.bat) so it uses the installed model."
 } finally { End-Safe }

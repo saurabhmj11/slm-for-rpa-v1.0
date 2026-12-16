@@ -57,7 +57,8 @@ RUN_RC = "round3_run_rc.json"        # in /kaggle/working: how the last run ende
 RUN_LOG = "kaggle_run_log.txt"       # in round3_results: every session's run output
 RESULTS_ZIP = "round3_results.zip"
 MODEL_ZIP = "round3_model.zip"
-STAGES = ("3a", "audit", "probe", "3b", "3c", "3d", "final")
+STAGES = ("3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final")
+STAMP_AFTER = {"probe": "audit"}     # probes is a side branch: probe's stamp still names audit's (as round3_run)
 SKIP_NAMES = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
 SKIP_SUFFIXES = (".pyc",)
 SESSION_HOURS = 12.0                 # Kaggle stops a session after 12 hours
@@ -263,13 +264,14 @@ def find_previous(inp=None, working=None):
 # ---------------------------------------------------------------------------------------------- stages
 def stages_status(rpa):
     """{stage: its stamp or None}, read as RUN_ROUND3.ps1's Stage-Done: a stamp counts only when its "after" is the
-    id of the stage before it ("start" for 3a)."""
-    out, prev = {}, "start"
+    id of the stage before it ("start" for 3a; audit's for probe, STAMP_AFTER)."""
+    out, ids, prev = {}, {}, "start"
     for s in STAGES:
         st = read_json(Path(rpa) / "local_run" / "round3" / s / "stage_done.json")
-        ok = isinstance(st, dict) and prev and str(st.get("after")) == prev
+        want = ids.get(STAMP_AFTER[s], "") if s in STAMP_AFTER else prev
+        ok = isinstance(st, dict) and want and str(st.get("after")) == want
         out[s] = st if ok else None
-        prev = str(st.get("id")) if isinstance(st, dict) and st.get("id") else ""
+        prev = ids[s] = str(st.get("id")) if isinstance(st, dict) and st.get("id") else ""
     return out
 
 

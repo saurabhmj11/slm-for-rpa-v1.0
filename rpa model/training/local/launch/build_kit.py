@@ -85,7 +85,9 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                     # stage (retry offline probe, its probe pair table, the G0 logit lens and the action probe)
                     "training/pair2_drills.py", "training/local/selfcheck_offline.py",
                     "training/build_selfcheck_pairs.py", "training/local/loop_probe.py",
-                    "training/local/action_tf_probe.py", "training/retrieval.py"],
+                    "training/local/action_tf_probe.py", "training/retrieval.py",
+                    # the loop (stage 3c2: loop stats, the probe set) and the self-check (stage selfcheck, final)
+                    "training/local/rft_loop.py", "serving/self_check.py"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 

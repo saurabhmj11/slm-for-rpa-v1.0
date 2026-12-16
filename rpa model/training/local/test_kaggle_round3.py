@@ -325,7 +325,7 @@ def test_two_sessions_restore_save_and_carry_on():
         # session 2 finishes round 3 and installs a new model
         prev = "id-audit"
         for s in K.STAGES[2:]:
-            prev = _stamp(rpa2, s, prev)
+            prev = _stamp(rpa2, s, f"id-{K.STAMP_AFTER[s]}" if s in K.STAMP_AFTER else prev)
         _w(rpa2 / "nanochat_base/chatsft_checkpoints/d8/model_021500.pt", b"n" * 50, time.time())
         _w(rpa2 / "nanochat_base/chatsft_checkpoints/d8/meta_021500.json", "{}", time.time())
         st2 = K.save(work2)
@@ -584,6 +584,15 @@ def test_stage_chain_is_read_as_the_pc_kit_reads_it():
         assert st["3a"] and st["audit"] is None and st["probe"] is None
         _stamp(t, "audit", a)
         assert K.stages_status(t)["audit"]
+        # probes is a side branch (as round3_run's STAMP_AFTER): probe's stamp names audit's, done or not probes
+        p = _stamp(t, "probe", "id-audit")
+        assert K.stages_status(t)["probe"] and K.stages_status(t)["probes"] is None
+        _stamp(t, "probes", "id-audit")
+        _stamp(t, "3b", p)
+        st = K.stages_status(t)
+        assert st["probes"] and st["probe"] and st["3b"]
+        import round3_run as RR
+        assert tuple(RR.STAGES) == K.STAGES and RR.STAMP_AFTER == K.STAMP_AFTER
 
 
 # ---------------------------------------------------------------------------------------------- notebook, kit, text

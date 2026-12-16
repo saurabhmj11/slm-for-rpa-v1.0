@@ -298,6 +298,8 @@ def test_4rft_reads_each_kept_row_once_and_never_synth_train():
     assert T.epoch_steps({"v5_train.jsonl": (10, 10)}, P.TOKENS_PER_STEP) is None             # no kept rows yet
     more = dict(RFT_STATS, **{"rft_train.jsonl": (4800, 900)})
     assert T.epoch_steps(more, P.TOKENS_PER_STEP) > steps                                      # twice the rows: longer
+    huge = dict(RFT_STATS, **{"rft_train.jsonl": (12000, 2000)})                               # carried rows (3c2)
+    assert T.EPOCH_MAX_STEPS == 600 and T.epoch_steps(huge, P.TOKENS_PER_STEP) == 600          # RECURSIVE_PLAN cap
     assert T.epoch_steps({"rft_train.jsonl": (5, 10), "own_fix_train.jsonl": (5, 10)}, P.TOKENS_PER_STEP) == \
         T.EPOCH_MIN_STEPS
 

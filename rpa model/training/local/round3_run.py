@@ -40,7 +40,10 @@ import uuid
 import zipfile
 from pathlib import Path
 
-STAGES = ["3a", "audit", "probe", "3b", "3c", "3d", "final"]
+STAGES = ["3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final"]
+# a stage's stamp names the stamp of the stage before it, except where this says otherwise: the probes (diagnostics,
+# never blocking) are a side branch after audit, so probe (and everything after it) never waits for or redoes them
+STAMP_AFTER = {"probe": "audit"}
 KILLED = -1000                     # a child the runner stopped at a safe point for the time budget
 SEED2_SETS = ["289", "step", "oracle", "wired_composed"]
 SEED2_OFFSET = 100000
@@ -55,7 +58,15 @@ BUSY = ("train_pc", "eval_pc", "score_layers", "score_split", "make_big_dataflow
 # minutes per step before anything was measured (a P100 / T4 in float32; measured times replace them)
 EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 90, "eval3a": 300, "split": 240,
        "oracle": 240, "audit": 10, "before": 2, "pack": 3, "numbers": 1, "gate": 2, "data4": 45, "suite_min": 20,
-       "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3}
+       "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3,
+       # the recursive plan (notes/RECURSIVE_PLAN.md): probes (G0 logit lens, jobs-forced-to-ultra composed, the
+       # retry offline probe), the 3c2 loop (stats, probe set, a 500-prompt k=8 probe per model), the self-check
+       "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 45, "pairs": 10}
+PROBE_N, PROBE_MINUTES = 500, 120  # the loop's probe: prompts sampled (k = 8) by each round's model, minutes at most
+LOOP_SETS = ("289", "wired_jobs", "step")    # an extra 3c round's own suite (the best round gets the whole suite)
+LOOP_SEED = 2026                   # make_rft_data --seed of 3c-1; round n samples with LOOP_SEED + n - 1
+LOOP_CURRICULUM = {2: "1:0.5,2:0.5", 3: "1:0.4,2:0.4,3:0.2"}   # the plan's easy-to-hard prompt mix per round
+MAX_EXTRA_ROUNDS = 2
 L = "training/local/"
 CLEAN_ENV = ("OOA_INT8", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP")
 
@@ -296,6 +307,58 @@ def argv_rft(pack, r4, n, minutes):
             f"{r4}/wired_jobs_records.jsonl", f"{r4}/state_records.jsonl", "--n", str(n), "--k", "8", "--rule",
             "strict", "--minutes", ps(minutes), "--pairs", "5000", "--state-processes",
             f"{r4}/state/state_processes.jsonl"]
+
+
+def argv_rft_round(pack, r4, n, minutes, work, seed, exclude, easy, curriculum, carry):
+    """An extra 3c round (stage 3c2): argv_rft into its own work folder, fresh prompts, the probe set and the easy
+    prompts of the rounds before left out, the round's curriculum, at most 3 kept rows per sequence, the earlier
+    rounds' kept rows carried."""
+    a = argv_rft(pack, r4, n, minutes) + ["--work", work, "--seed", str(seed), "--exclude"] + list(exclude) + \
+        ["--exclude-easy"] + list(easy)
+    return a + (["--curriculum", curriculum] if curriculum else []) + ["--seq-cap", "3", "--carry"] + list(carry)
+
+
+def argv_rft_probe(pack, probe, work):
+    return [L + "round3_suite.py", "run", "--pack", pack, "--", L + "make_rft_data.py", "--prompts", probe, "--n",
+            str(PROBE_N), "--k", "8", "--rule", "strict", "--minutes", str(PROBE_MINUTES), "--work", work, "--probe"]
+
+
+def argv_loop_stats(work, out):
+    return [L + "rft_loop.py", "stats", "--work", work, "--out", out]
+
+
+def argv_probe_set(r4, exclude, eval_dir, out):
+    a = [L + "rft_loop.py", "probe-set", "--records", f"{r4}/wired_jobs_records.jsonl", f"{r4}/state_records.jsonl",
+         "--exclude", exclude, "--n", str(PROBE_N), "--out", out]
+    return a + (["--eval-dir", eval_dir] if eval_dir else [])
+
+
+def argv_g0(out):
+    return [L + "loop_probe.py", "--model", "installed", "--rows", "300", "--out", out]
+
+
+def argv_ultra(pack, out, minutes, workers):
+    return [L + "round3_suite.py", "score", "--pack", pack, "--out", out, "--minutes", ps(minutes), "--threads",
+            str(max(2, workers)), "--only", "composed", "--eval-mode", "ultra"]
+
+
+def argv_retry_probe(scores, out, ultra=None, ultra_ref=None):
+    a = [L + "selfcheck_offline.py", "--scores"] + list(scores) + ["--out", out]
+    return a + (["--ultra", ultra, "--ultra-ref", ultra_ref] if ultra and ultra_ref else [])
+
+
+def argv_pairs(out, samples=None):
+    return ["training/build_selfcheck_pairs.py", "--out", out] + (["--samples", samples] if samples else [])
+
+
+def argv_selfcheck(pack, out, minutes, workers, eval_dir=None, off_from=None):
+    a = [L + "round3_suite.py", "selfcheck", "--pack", pack, "--out", out, "--seeds", "2", "--minutes", ps(minutes),
+         "--threads", str(max(2, workers))]
+    return a + (["--eval-dir", eval_dir] if eval_dir else []) + (["--off-from", off_from] if off_from else [])
+
+
+def argv_selfcheck_install(gate, pack):
+    return [L + "round3_suite.py", "selfcheck-install", "--gate", gate, "--pack", pack]
 
 
 def argv_answers(samples, out):
@@ -616,7 +679,7 @@ class Run:
         i = STAGES.index(s)
         if i <= 0:
             return "start"
-        p = read_json(self.stamp_file(STAGES[i - 1]))
+        p = read_json(self.stamp_file(STAMP_AFTER.get(s, STAGES[i - 1])))
         return ps(p.get("id")) if p else ""
 
     def stage_done(self, s):
@@ -1225,6 +1288,70 @@ class Run:
             raise Stop(f"the reward audit (a) did not pass (exit {rc}): no GPU stage runs. Send round3_results.zip.")
         self.mark_done("audit", {"lever": "pass"})
 
+    # ---- probes (notes/RECURSIVE_PLAN.md step 1: the cheap probes on the model installed after 3a; never blocking)
+    def stage_probes(self):
+        if not self.stage_wanted("probes") or self.stage_done("probes"):
+            return
+        a = self.a
+        self.enter_stage("probes")
+        P = self.stage_dir("probes")
+        steps_f = P / "steps.json"
+        steps = read_json(steps_f) or {}
+        # the installed model's own answers of 3a's double scoring: the 3jobs model's when 3a installed it
+        which = "new_model" if self.own3a else "installed_model"
+        scores = [self.out / "eval_round3" / f"{which}{x}.json" for x in ("", "_#2")]
+        scores = [str(f) for f in scores if f.exists()]
+        if "g0" not in steps:
+            self.step("probes 1/3 G0: the logit lens and layers 6-11 run twice on 300 held-out composed rows "
+                      "(diagnostic only; no training)")
+            self.need("probes/G0", "g0")
+            rc = self.py_run("probes.txt", argv_g0(self.rel(P / "g0_loop_probe.json")), key="g0")
+            steps["g0"] = rc
+            write_json(steps_f, steps)
+        if a.skip_ultra:
+            steps.setdefault("ultra", "skipped")
+        if "ultra" not in steps:
+            self.step("probes 2/3 the composed set with every job forced to ultra (critic + best of 4), the model "
+                      "installed now")
+            pk = P / "pack_installed"
+            if not (pk / "pack.json").exists():
+                self.make_pack(self.d8, pk, self.rpa / "sft", "")
+            if scores:
+                self.py_run(None, argv_numbers(scores[0], self.rel(P / "ref_numbers.json")))
+            minutes, capped = self.capped(a.suite_minutes)
+            if minutes is None:
+                raise BudgetStop("probes/ultra")
+            self.cool(60)
+            rc = self.py_run("probes.txt", argv_ultra(self.rel(pk), self.rel(P / "ultra"), minutes, a.workers))
+            if rc == 4 and capped:
+                raise BudgetStop("probes/ultra")
+            steps["ultra"] = rc
+            write_json(steps_f, steps)
+        if "retry" not in steps:
+            self.step("probes 3/3 the retry offline probe: the serving self-check's flags on the saved answers (CPU)")
+            ultra = P / "ultra" / "numbers.json"
+            ref = P / "ref_numbers.json"
+            if scores:
+                self.need("probes/retry", "retry")
+                rc = self.py_run("probes.txt", argv_retry_probe(scores, self.rel(P / "retry_probe.json"),
+                                                                self.rel(ultra) if ultra.exists() else None,
+                                                                self.rel(ref) if ref.exists() else None), key="retry")
+            else:
+                log("no saved answers of 3a's scoring (round3_results/eval_round3): the retry probe is not run")
+                rc = "no answers"
+            steps["retry"] = rc
+            write_json(steps_f, steps)
+        copy_files(P, self.out / "probes", patterns=("*.json",))
+        copy_files(P / "ultra", self.out / "probes" / "ultra", patterns=("numbers*.json",))
+        retry = (read_json(P / "retry_probe.json") or {}).get("gate") or {}
+        g0 = (read_json(P / "g0_loop_probe.json") or {}).get("g0") or {}
+        ug = ((read_json(P / "retry_probe.json") or {}).get("ultra") or {}).get("composed_gain")
+        log(f"probes: retry offline {retry.get('verdict') or 'not run'}, G0 {g0.get('verdict') or 'not run'} (only "
+            f"\"go\" may schedule a looped-layer trial), jobs forced to ultra: "
+            f"{'not scored' if ug is None else f'{ug:+d} composed'}")
+        self.mark_done("probes", {"lever": "done", "retry": ps(retry.get("verdict")), "g0": ps(g0.get("verdict")),
+                                  "ultra_gain": ps(ug)})
+
     # ---- probe
     def stage_probe(self):
         if not self.stage_wanted("probe") or self.stage_done("probe"):
@@ -1352,6 +1479,51 @@ class Run:
         self.mark_done("3b", {"lever": ps(g.get("lever")), "pack": pack, "gate": self.rel(gf), "numbers": n,
                               "numbers2": n2, "step": ps(gs.get("lever")), "g1": probe.get("lever") == "go"})
 
+    def rft_sample(self, s, D, work, argv_fn, log_name, title, title_b):
+        """make_rft_data on one model (3c, or an extra 3c round): sampling split over sessions under a budget
+        (D/rft_progress.json counts the minutes spent on the answers still there), then reward audit (b) on the
+        answers. -> D/sampled.json {rc, audit_b} (written once both are done)."""
+        a = self.a
+        sampled = read_json(D / "sampled.json")
+        if sampled:
+            return sampled
+        prog_f = D / "rft_progress.json"
+        prog = read_json(prog_f) or {}
+        samples_stamp = work / "samples_stamp.json"
+        stamp0 = read_text(samples_stamp)
+        # minutes spent count only for the answers still there (another model or other requests start over)
+        spent = float(prog.get("spent") or 0)
+        if prog.get("stamp") and (prog["stamp"] != stamp0 or not (work / "samples.jsonl").exists()):
+            spent = 0.0
+        left = max(0, a.rft_minutes - spent)
+        self.step(title)
+        minutes, capped = left, False
+        if self.budget.on:
+            room = self.budget.room() - STATE_MINUTES - EST["answers"] - EST["audit_b"]
+            if room < EST["rft_min"]:
+                raise BudgetStop(f"{s}/sampling")
+            if room < left:
+                minutes, capped = int(room), True
+        began = time.time()
+        self.cool(60)
+        rc = self.py_run(log_name, argv_fn(minutes))
+        if capped:                         # sampling continues next time (samples.jsonl is appended to)
+            stamp1 = read_text(samples_stamp)
+            write_json(prog_f, {"spent": (0.0 if stamp0 and stamp1 != stamp0 else spent) + minutes, "stamp": stamp1,
+                                "time": now_s()})
+            raise BudgetStop(f"{s}/sampling")
+        rep = work / "report.json"
+        fresh = rep.exists() and rep.stat().st_mtime > began - 1
+        if rc != 0 and not fresh:
+            raise Stop(f"the sampling step stopped (exit {rc}). Run this script again to continue it.")
+        self.step(title_b)
+        ans = D / "answers.jsonl"
+        self.py_run(None, argv_answers(self.rel(work / "samples.jsonl"), self.rel(ans)))
+        rc_b = self.py_run("reward_audit.txt", argv_audit_b(self.rel(ans), self.rel(self.sft / "catalog.jsonl"),
+                                                            self.rel(D / "reward_audit_b.json")))
+        write_json(D / "sampled.json", {"rc": rc, "audit_b": rc_b == 0})
+        return read_json(D / "sampled.json")
+
     # ---- 3c: strict rejection sampling
     def stage_3c(self, probe, s3b):
         if not (s3b and self.stage_wanted("3c") and not self.stage_done("3c")):
@@ -1365,46 +1537,12 @@ class Run:
         pack3b = self.rel(self.at(s3b.get("pack")))
         r4 = self.rpa / "train_data" / "round3" / "4jobs" / "records"
         rft = self.rpa / "train_data" / "rft"
-        sampled = read_json(C / "sampled.json")
-        if not sampled:
-            prog_f = C / "rft_progress.json"
-            prog = read_json(prog_f) or {}
-            samples_stamp = rft / "samples_stamp.json"
-            stamp0 = read_text(samples_stamp)
-            # minutes spent count only for the answers still there (another model or other requests start over)
-            spent = float(prog.get("spent") or 0)
-            if prog.get("stamp") and (prog["stamp"] != stamp0 or not (rft / "samples.jsonl").exists()):
-                spent = 0.0
-            left = max(0, a.rft_minutes - spent)
-            self.step(f"3c 1/5 the 3b model writes 8 answers to each of {a.rft_prompts} job and state prompts (at most "
-                      f"{a.rft_minutes} min; strict keep, DPO pairs)")
-            minutes, capped = left, False
-            if self.budget.on:
-                room = self.budget.room() - STATE_MINUTES - EST["answers"] - EST["audit_b"]
-                if room < EST["rft_min"]:
-                    raise BudgetStop("3c/sampling")
-                if room < left:
-                    minutes, capped = int(room), True
-            began = time.time()
-            self.cool(60)
-            argv = argv_rft(pack3b, self.rel(r4), a.rft_prompts, minutes)
-            rc = self.py_run("rft_3c.txt", argv)
-            if capped:                         # sampling continues next time (samples.jsonl is appended to)
-                stamp1 = read_text(samples_stamp)
-                write_json(prog_f, {"spent": (0.0 if stamp0 and stamp1 != stamp0 else spent) + minutes, "stamp": stamp1,
-                                    "time": now_s()})
-                raise BudgetStop("3c/sampling")
-            rep = rft / "report.json"
-            fresh = rep.exists() and rep.stat().st_mtime > began - 1
-            if rc != 0 and not fresh:
-                raise Stop(f"the sampling step stopped (exit {rc}). Run this script again to continue it.")
-            self.step("3c 2/5 reward audit (b): reward_v4 against whole-right on these answers (blocking for 3d)")
-            ans = C / "answers.jsonl"
-            self.py_run(None, argv_answers(self.rel(rft / "samples.jsonl"), self.rel(ans)))
-            rc_b = self.py_run("reward_audit.txt", argv_audit_b(self.rel(ans), self.rel(self.sft / "catalog.jsonl"),
-                                                                self.rel(C / "reward_audit_b.json")))
-            write_json(C / "sampled.json", {"rc": rc, "audit_b": rc_b == 0})
-            sampled = read_json(C / "sampled.json")
+        sampled = self.rft_sample("3c", C, rft, lambda m: argv_rft(pack3b, self.rel(r4), a.rft_prompts, m),
+                                  "rft_3c.txt",
+                                  f"3c 1/5 the 3b model writes 8 answers to each of {a.rft_prompts} job and state "
+                                  f"prompts (at most {a.rft_minutes} min; strict keep, DPO pairs)",
+                                  "3c 2/5 reward audit (b): reward_v4 against whole-right on these answers (blocking "
+                                  "for 3d)")
         rc = int(sampled.get("rc") or 0)
         audit_b = bool(sampled.get("audit_b"))
         if rc != 0:
@@ -1438,24 +1576,161 @@ class Run:
         self.mark_done("3c", {"lever": ps(g.get("lever")), "pack": t["pack"], "gate": self.rel(C / "gate.json"),
                               "numbers": n, "numbers2": n2, "run_3d": bool(g.get("run_3d")), "audit_b": audit_b})
 
-    # ---- 3d: DPO
-    def stage_3d(self, s3b, s3c):
-        if not (s3c and self.stage_wanted("3d") and not self.stage_done("3d")):
+    # ---- 3c2: the loop (notes/RECURSIVE_PLAN.md idea 1): at most --rft-iters more 3c rounds, only on its gates
+    def loop_probe(self, name, pack, d):
+        """The loop's probe: pack samples the fixed probe set (k = 8, scored only). -> its report.json (relative)."""
+        rep = d / "report.json"
+        done = read_json(d / "probe_done.json")
+        if done and rep.exists() and ps(done.get("pack")) == self.pack_id(pack):
+            return self.rel(rep)
+        self.step(f"3c2: the {name} model samples the {PROBE_N} probe prompts (8 answers each; scored, never kept)")
+        self.need(f"3c2/probe {name}", "rft_probe")
+        self.cool(60)
+        rc = self.py_run("loop_3c2.txt", argv_rft_probe(self.rel(pack), self.rel(self.stage_dir("3c2") /
+                                                                                  "probe_records.jsonl"),
+                                                       self.rel(d)), key="rft_probe")
+        if rc != 0 or not rep.exists():
+            raise Stop(f"the {name} probe sampling stopped (exit {rc}). Run this script again to continue it.")
+        write_json(d / "probe_done.json", {"pack": self.pack_id(pack), "time": now_s()})
+        return self.rel(rep)
+
+    def loop_stats(self, work, out):
+        if not out.exists():
+            self.need("3c2/stats", "loop_stats")
+            self.py_run("loop_3c2.txt", argv_loop_stats(self.rel(work), self.rel(out)), key="loop_stats")
+        return self.rel(out)
+
+    def stage_3c2(self, probe, s3b, s3c):
+        if not (s3c and self.stage_wanted("3c2") and not self.stage_done("3c2")):
             return
-        self.enter_stage("3d")
-        D = self.stage_dir("3d")
+        a = self.a
+        self.enter_stage("3c2")
+        C2 = self.stage_dir("3c2")
         why = None
         if not s3c.get("numbers"):
             why = f"3c has no model ({ps(s3c.get('lever'))})"
-        elif not s3c.get("run_3d"):
+        elif a.rft_iters < 1:
+            why = "--rft-iters 0"
+        if why:
+            self.mark_done("3c2", {"lever": "skipped", "why": why, "best_it": 1})
+            return
+        r4 = self.rpa / "train_data" / "round3" / "4jobs" / "records"
+        rft1 = self.rpa / "train_data" / "rft"
+        pack3b = self.rel(self.at(s3b.get("pack")))
+        ref3b = [self.rel(self.at(s3b["numbers"]))]
+        self.step("3c2 the loop's 0-GPU gates on 3c-1's own samples (pass@8 - pass@1, hard kept rows, confusion hits)")
+        st1 = self.loop_stats(rft1, C2 / "stats_it1.json")
+        new1 = [self.rel(self.at(s3c["numbers"])), st1]
+        g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + ["--ref"] + ref3b, soft=True)
+        p1 = ""
+        if g.get("lever") == "probe":
+            pf = C2 / "probe_records.jsonl"
+            if not pf.exists():
+                self.need("3c2/probe set", "probe_set")
+                if self.py_run("loop_3c2.txt", argv_probe_set(self.rel(r4), self.rel(rft1 / "requests.jsonl"),
+                                                              self.rel(self.eval_dir) if self.eval_dir.exists() else None,
+                                                              self.rel(pf))) != 0 or not pf.exists():
+                    raise Stop("the loop's probe set could not be made (see above)")
+            p3b = self.loop_probe("3b", s3b["pack"], C2 / "probe_3b")
+            p1 = self.loop_probe("3c-1", s3c["pack"], C2 / "probe_it1")
+            g = self.gate("loop", C2 / "gate_loop.json", ["--new"] + new1 + [p1] + ["--ref"] + ref3b + [p3b], soft=True)
+        if g.get("lever") != "go":
+            self.mark_done("3c2", {"lever": "stop", "why": f"loop gate: {ps(g.get('lever'))}", "best_it": 1})
+            return
+        carry1 = C2 / "carry_it1.jsonl"          # 3c-1's kept rows (sft_render's copy is the next round's output)
+        if not carry1.exists() and (self.sft / "rft_train.jsonl").exists():
+            shutil.copy2(self.sft / "rft_train.jsonl", carry1)
+        best = {"it": 1, "pack": s3c["pack"], "prev": new1 + [p1], "work": rft1}
+        carry, easy, lever = [self.rel(carry1)] if carry1.exists() else [], [self.rel(rft1)], "continue"
+        for n in range(2, 2 + min(a.rft_iters, MAX_EXTRA_ROUNDS)):
+            if lever != "continue":
+                break
+            D, work = C2 / f"it{n}", rft1 / f"it{n}"
+            prev_pack = self.rel(self.at(best["pack"]))
+            argv_fn = (lambda m, n=n, work=work, prev_pack=prev_pack, easy=list(easy), carry=list(carry):
+                       argv_rft_round(prev_pack, self.rel(r4), a.rft_prompts, m, self.rel(work), LOOP_SEED + n - 1,
+                                      [self.rel(C2 / "probe_records.jsonl")], easy, LOOP_CURRICULUM.get(n), carry))
+            sampled = self.rft_sample("3c2", D, work, argv_fn, "loop_3c2.txt",
+                                      f"3c2 round {n} 1/6: the best model so far (round {best['it']}) writes 8 answers "
+                                      f"to {a.rft_prompts} fresh prompts (probe set and easy prompts left out)",
+                                      f"3c2 round {n} 2/6: reward audit (b) on its answers")
+            if int(sampled.get("rc") or 0) != 0:
+                lever = "stop"
+                log(f"3c2 round {n}: strict keep kept no answer: the round before stays best")
+                break
+            if not (D / "trained.json").exists():
+                self.step(f"3c2 round {n} 3/6: own-fix rows from its failed answers (the 4jobs data again)")
+                ss = work / "state_samples.jsonl"
+                self.need("3c2/own-fix data", "data4")
+                argv = argv_data4(a.workers, lite=bool(probe and probe.get("plan_lite")),
+                                  no_g1=bool(probe and probe.get("lever") == "kill_g1"),
+                                  samples=self.rel(work / "failures.jsonl"),
+                                  state_samples=self.rel(ss) if ss.exists() else None)
+                if self.py_run("data_4jobs.txt", argv, key="data4") != 0:
+                    raise Stop("the own-fix data step stopped (see above). Run this script again to continue it.")
+            self.step(f"3c2 round {n} 4/6: retraining from 3b on the kept rows of every round (recipe 4rft)")
+            t = self.train_stage("3c2", f"it{n}", "4rft", f"{pack3b}/nanochat_base")
+            if t.get("no_result"):
+                lever = "stop"
+                log(f"3c2 round {n}: no chunk beat the 3b model on validation: the round before stays best")
+                break
+            self.step(f"3c2 round {n} 5/6: its own suite ({', '.join(LOOP_SETS)}), loop stats and probe")
+            nums = self.suite(f"3c2_it{n}", t["pack"], C2 / f"it{n}" / "suite", list(LOOP_SETS))
+            st = self.loop_stats(work, D / "stats.json")
+            pr = self.loop_probe(f"round {n}", t["pack"], C2 / f"probe_it{n}")
+            self.step(f"3c2 round {n} 6/6: the round gate (continue / keep / stop / revert)")
+            gi = self.gate("3c-iter", D / "gate_iter.json", ["--new", nums, st, pr, "--prev"] + best["prev"] +
+                           ["--ref"] + ref3b, soft=True)
+            lever = ps(gi.get("lever"))
+            if lever in ("continue", "keep"):
+                best = {"it": n, "pack": t["pack"], "prev": [nums, st, pr], "work": work}
+            easy.append(self.rel(work))
+            carry.append(self.rel(work / "rft_train.jsonl"))
+        if best["it"] == 1:
+            self.mark_done("3c2", {"lever": "stop", "why": f"no extra round beat 3c-1 (last round: {lever})",
+                                   "best_it": 1})
+            return
+        it = best["it"]
+        self.step(f"3c2: round {it} is the best; the whole eval suite on it, then the 3c gate against 3b")
+        sd = C2 / f"it{it}" / "suite"
+        n = self.suite(f"3c2_it{it}_full", best["pack"], sd)
+        refs = [self.rel(self.at(s3b["numbers"]))] + ([self.rel(self.at(s3b["numbers2"]))] if s3b.get("numbers2")
+                                                      else [])
+        gf = C2 / "gate.json"
+        g = self.gate("3c", gf, ["--runs", "--new", n, "--ref"] + refs)
+        n2 = ""
+        if g.get("lever") == "keep":
+            n2 = self.seed2(f"3c2_it{it}", best["pack"], C2 / f"it{it}" / "suite_seed2")
+            g = self.gate("3c", gf, ["--runs", "--new", n, n2, "--ref"] + refs)
+        sampled = read_json(C2 / f"it{it}" / "sampled.json") or {}
+        self.mark_done("3c2", {"lever": ps(g.get("lever")), "pack": best["pack"], "gate": self.rel(gf), "numbers": n,
+                               "numbers2": n2, "run_3d": bool(g.get("run_3d")), "audit_b": bool(sampled.get("audit_b")),
+                               "best_it": it, "pairs": self.rel(best["work"] / "dpo_pairs.jsonl")})
+
+    # ---- 3d: DPO
+    def stage_3d(self, s3b, s3c, s3c2=None):
+        if not (s3c2 and self.stage_wanted("3d") and not self.stage_done("3d")):
+            return
+        self.enter_stage("3d")
+        D = self.stage_dir("3d")
+        # the best 3c round: an extra round (3c2) that the loop kept, else 3c-1; DPO runs on that round's pairs
+        loop = bool(s3c2.get("pairs") and int(s3c2.get("best_it") or 1) >= 2)
+        sc = s3c2 if loop else s3c
+        pairs = self.at(s3c2["pairs"]) if loop else self.rpa / "train_data" / "rft" / "dpo_pairs.jsonl"
+        why = None
+        if not sc.get("numbers"):
+            why = f"3c has no model ({ps(sc.get('lever'))})"
+        elif not sc.get("run_3d"):
             why = "loops and overrun do not persist after 3c"
-        elif not s3c.get("audit_b"):
+        elif not sc.get("audit_b"):
             why = "reward audit (b) did not pass"
         if why:
             self.mark_done("3d", {"lever": "skipped", "why": why})
             return
-        base = s3c if s3c.get("lever") == "keep" else s3b
-        self.step(f"3d 1/2 DPO from the {'3c' if s3c.get('lever') == 'keep' else '3b'} model on the 3c pairs")
+        base = sc if sc.get("lever") == "keep" else s3c if s3c.get("lever") == "keep" else s3b
+        bname = ("3c2" if loop else "3c") if sc.get("lever") == "keep" else "3c" if s3c.get("lever") == "keep" \
+            else "3b"
+        self.step(f"3d 1/2 DPO from the {bname} model on the pairs of 3c round {s3c2.get('best_it') if loop else 1}")
         work = D / "dpo"
         started = D / "started.json"
         restart = not started.exists()
@@ -1463,8 +1738,7 @@ class Run:
         self.budget.need("3d/DPO", EST["dpo_resume"] if has_resume else self.budget.est("dpo"))
         if restart:
             write_json(started, {"time": now_s()})
-        argv = argv_dpo(f"{self.rel(self.at(base['pack']))}/nanochat_base",
-                        self.rel(self.rpa / "train_data" / "rft" / "dpo_pairs.jsonl"), self.rel(work), restart)
+        argv = argv_dpo(f"{self.rel(self.at(base['pack']))}/nanochat_base", self.rel(pairs), self.rel(work), restart)
         self.cool(120)
         rc = self.py_run("dpo_3d.txt", argv, watch=DpoWatch(self.budget, work),
                          key=None if has_resume else "dpo")
@@ -1486,23 +1760,90 @@ class Run:
         self.mark_done("3d", {"lever": ps(g.get("lever")), "pack": self.rel(D / "pack"),
                               "gate": self.rel(D / "gate.json"), "numbers": n, "numbers2": n2})
 
-    # ---- final
-    def stage_final(self, s3b, s3d):
-        if not (s3d and self.stage_wanted("final") and not self.stage_done("final")):
-            return
-        self.enter_stage("final")
-        self.step("final: the best checkpoint that passed its gate")
+    # ---- the pick (selfcheck and final)
+    def best_pick(self, out):
+        """round3_suite best over the stages that passed their gate (3b, 3c, 3c2, 3d). -> best.json or None."""
         gates = []
-        for s in ("3b", "3c", "3d"):
+        for s in ("3b", "3c", "3c2", "3d"):
             x = self.stage_done(s)
             if x and x.get("pack") and x.get("gate"):
                 gates.append(f"{s}={self.rel(self.at(x['gate']))}={self.rel(self.at(x['pack']))}")
-        pick = None
-        best = self.stage_dir("final") / "best.json"
-        if gates:
-            self.need("final/best", "best")
-            self.py_run(None, argv_best(gates, self.rel(best)))
-            pick = read_json(best)
+        if not gates:
+            return None
+        self.need("best", "best")
+        self.py_run(None, argv_best(gates, self.rel(out)))
+        return read_json(out)
+
+    # ---- selfcheck (notes/RECURSIVE_PLAN.md idea 2): the serving self-check's install gate on the final checkpoint
+    def stage_selfcheck(self, s3d):
+        if not (s3d and self.stage_wanted("selfcheck") and not self.stage_done("selfcheck")):
+            return
+        a = self.a
+        self.enter_stage("selfcheck")
+        S = self.stage_dir("selfcheck")
+        if a.skip_selfcheck:
+            self.mark_done("selfcheck", {"lever": "skipped", "why": "--skip-selfcheck"})
+            return
+        self.step("selfcheck 1/4 the checkpoint final installs (the best that passed its gate, else the model "
+                  "installed now)")
+        pick = self.best_pick(S / "best.json")
+        if pick and pick.get("pack"):
+            pack, name = self.at(pick["pack"]), ps(pick.get("pick"))
+        else:
+            pack, name = S / "pack_installed", "installed"
+            if not (pack / "pack.json").exists():
+                self.make_pack(self.d8, pack, self.rpa / "sft", "")
+        table = S / "self_check_pairs.json"
+        if not table.exists():
+            self.step("selfcheck 2/4 the frozen pair / cue table, from training-family data and the 3c samples only "
+                      "(made once, before any self-check scoring)")
+            s3c2 = self.stage_done("3c2") or {}
+            work = self.at(s3c2["pairs"]).parent if s3c2.get("pairs") and int(s3c2.get("best_it") or 1) >= 2 \
+                else self.rpa / "train_data" / "rft"
+            smp = work / "samples.jsonl"
+            self.need("selfcheck/pairs", "pairs")
+            rc = self.py_run("selfcheck.txt", argv_pairs(self.rel(table), self.rel(smp) if smp.exists() else None),
+                             key="pairs")
+            if rc != 0 or not table.exists():
+                self.mark_done("selfcheck", {"lever": "no_table", "why": f"the pair table was not made (exit {rc})",
+                                             "pack": self.rel(pack), "pick": name})
+                return
+        env = {"OOA_SELFCHECK_PAIRS": str(table.resolve())}
+        self.step(f"selfcheck 3/4 the self-check off and on, 2 seeds each, on {name} (289 and wired-composed sets, "
+                  "job by job)")
+        minutes, capped = self.capped(a.suite_minutes, parts=4, least=EST["suite_min"] / 4)
+        if minutes is None:
+            raise BudgetStop("selfcheck/scoring")
+        off_from = pack.parent / "suite"
+        self.cool(60)
+        runs = S / "runs"
+        rc = self.py_run("selfcheck.txt", argv_selfcheck(self.rel(pack), self.rel(runs), minutes, a.workers,
+                                                         self.rel(self.eval_dir) if self.eval_dir.exists() else None,
+                                                         self.rel(off_from) if off_from.is_dir() else None), env=env)
+        if rc == 4 and capped:
+            raise BudgetStop("selfcheck/scoring")
+        if rc == 4:
+            raise Stop("the self-check scoring did not finish (time limit). Run this script again to continue it.")
+        if rc == 2:
+            self.mark_done("selfcheck", {"lever": "no_table", "why": "round3_suite found no pair table",
+                                         "pack": self.rel(pack), "pick": name})
+            return
+        if rc != 0:
+            raise Stop(f"the self-check scoring stopped (exit {rc}). Run this script again to continue it.")
+        self.step("selfcheck 4/4 the install gate (composed +6, 289 down 1 at most, p90 time up 20 s at most)")
+        rn = lambda sw, k: self.rel(runs / f"{sw}_s{k}" / "numbers.json")        # noqa: E731
+        g = self.gate("selfcheck", S / "gate.json", ["--runs", "--ref", rn("off", 0), rn("off", 1), "--new",
+                                                     rn("on", 0), rn("on", 1)], soft=True)
+        self.mark_done("selfcheck", {"lever": ps(g.get("lever")), "pack": self.rel(pack), "pick": name,
+                                     "gate": self.rel(S / "gate.json"), "table": self.rel(table)})
+
+    # ---- final
+    def stage_final(self, s3b, ssc):
+        if not (ssc and self.stage_wanted("final") and not self.stage_done("final")):
+            return
+        self.enter_stage("final")
+        self.step("final: the best checkpoint that passed its gate")
+        pick = self.best_pick(self.stage_dir("final") / "best.json")
         installed = "none"
         if pick and pick.get("pack"):
             pk = self.at(pick["pack"])
@@ -1516,8 +1857,20 @@ class Run:
                 installed = ps(pick.get("pick"))
         else:
             log("no 3b-3d stage passed its gate: the model installed by 3a (or before) stays")
+        # the self-check: on only when its gate passed on this very checkpoint (selfcheck-install writes the setting
+        # the server reads, settings.selfcheck, and copies the frozen table beside the installed model)
+        sc = "off"
+        same = bool(ssc.get("pack")) and ((installed != "none" and ps(ssc.get("pick")) == installed) or
+                                          (installed == "none" and ps(ssc.get("pick")) == "installed"))
+        if ssc.get("lever") == "on" and same and not self.a.no_install:
+            self.need("final/selfcheck", "install")
+            rc = self.py_run(None, argv_selfcheck_install(self.rel(self.at(ssc["gate"])), self.rel(self.at(ssc["pack"]))),
+                             env={"OOA_SELFCHECK_PAIRS": str(self.at(ssc["table"]).resolve())})
+            sc = "on" if rc == 0 and ((read_json(self.rpa / "sft" / "render_report.json") or {}).get("settings") or
+                                      {}).get("selfcheck") is True else "off"
+        log(f"self-check at answer time: {sc} (its gate: {ps(ssc.get('lever'))})")
         if not (self.a.no_install and pick and pick.get("pack")):
-            self.mark_done("final", {"lever": installed, "pick": ps(pick.get("pick")) if pick else ""})
+            self.mark_done("final", {"lever": installed, "pick": ps(pick.get("pick")) if pick else "", "selfcheck": sc})
 
     # ---- the whole run
     def run(self):
@@ -1527,15 +1880,20 @@ class Run:
         if not self.stage_3a():
             return 0
         self.stage_audit()
+        self.stage_probes()
         self.stage_probe()
         probe = self.stage_done("probe")
         self.stage_3b(probe)
         s3b = self.stage_done("3b")
         self.stage_3c(probe, s3b)
         s3c = self.stage_done("3c")
-        self.stage_3d(s3b, s3c)
+        self.stage_3c2(probe, s3b, s3c)
+        s3c2 = self.stage_done("3c2")
+        self.stage_3d(s3b, s3c, s3c2)
         s3d = self.stage_done("3d")
-        self.stage_final(s3b, s3d)
+        self.stage_selfcheck(s3d)
+        ssc = self.stage_done("selfcheck")
+        self.stage_final(s3b, ssc)
         self.pack_results()
         if self.a.until and self.a.until != "final":
             log(f"\nstopped after stage {self.a.until} (--until). Run without --until to continue.")
@@ -1547,7 +1905,7 @@ class Run:
     def summary(self):
         for s in STAGES:
             x = self.stage_done(s)
-            log(f"  {s:<6} " + (f"done ({x.get('lever') or 'ok'})" if x else "not done"))
+            log(f"  {s:<9} " + (f"done ({x.get('lever') or 'ok'})" if x else "not done"))
 
 
 def build_parser():
@@ -1571,6 +1929,10 @@ def build_parser():
     ap.add_argument("--suite-minutes", type=int, default=600)
     ap.add_argument("--rft-prompts", type=int, default=6000)
     ap.add_argument("--rft-minutes", type=int, default=180)
+    ap.add_argument("--rft-iters", type=int, default=1, help="3c2: extra 3c rounds at most (each only on its gates; "
+                    f"0: none, at most {MAX_EXTRA_ROUNDS})")
+    ap.add_argument("--skip-ultra", action="store_true", help="probes: not the jobs-forced-to-ultra composed scoring")
+    ap.add_argument("--skip-selfcheck", action="store_true", help="no self-check install gate (it stays off)")
     ap.add_argument("--allow-cpu", "--cpu-only", dest="allow_cpu", action="store_true",
                     help="no GPU: everything on the CPU (train_pc --allow-cpu)")
     ap.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16"],

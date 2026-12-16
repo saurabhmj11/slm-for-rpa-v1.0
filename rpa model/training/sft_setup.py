@@ -838,7 +838,8 @@ REFINE4RFT_REPLAY4 = 0.40                       # the 4jobs mix's named files as
 REFINE4RFT_RECIPES = ("4rft",)
 REFINE4RFT_EPOCHS = 1
 EPOCH_MIN_STEPS = 150                           # a run shorter than this is noise (3 chunks of 50 steps)
-EPOCH_MAX_STEPS = 4300                          # never longer than the 4jobs run itself
+EPOCH_MAX_STEPS = 600                           # RECURSIVE_PLAN idea 1: one epoch capped at 600 steps (the carried
+                                                # kept rows grow round by round; past the cap the rows are read < once)
 REFINE4RFT_MIN_VIEWS = 0.0005                   # a one-epoch run is short: a big base file's 1% would swamp its share
 RECIPE_NEEDS["4rft"] = ("rft_train.jsonl", "own_fix_train.jsonl") + RECIPE_NEEDS["4jobs"]
 SPLIT_RECIPES = SPLIT_RECIPES + REFINE4RFT_RECIPES  # 4rft replays the 4jobs split / job / state rows:

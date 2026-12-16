@@ -46,6 +46,18 @@ Stage gates (notes/ROUND_4_PLAN.md D, the round-4 plan run as round 3 stages 3a-
          round3_suite.py selfcheck-install): composed +6 or more per 150, 289 right and verified each down by 1 or less,
          loops at most the off level, actions/needed <= 1.25, p90 time up by 20 s or less, wired-composed no worse;
          kill: composed gain under +3 or 289 down by 3 or more; between: off (keep it off, re-test after 3d)
+  loop   whether 3c runs one more round (notes/RECURSIVE_PLAN.md idea 1, stage 3c2): --new 3c-1's numbers and
+         rft_loop.py stats of its samples (+ its probe report.json), --ref 3b's numbers (+ 3b's probe report.json).
+         stop when 3c-1 lost more than 2 on the 289 set, or the 0-GPU gates fail: pass@8 - pass@1 under 10 points
+         (under 5 on 2+ part or on state rows), fewer than 1,500 hard kept rows, confusion-hit rate under 30%. With
+         both probe reports: go when 3c-1's probe pass@1 beats 3b's by 3 points or more, else stop; without them:
+         probe (the 0-GPU gates passed: sample the probe set with both models, then read this gate again)
+  3c-iter  one more 3c round (--new it_n's numbers, stats and probe report; --prev the round before; --ref 3b):
+         revert (the round before stays best) when 289 is more than 2 below 3b or loops rose over 50%; stop (the
+         round before stays) when the probe gain is under 2 points, hard kept rows under 300 or a check fails;
+         continue (this round is best, another may follow) when the probe gain is 3 or more, wired-job exact not
+         down, 289 >= 3b - 2, loops <= 3b + 2, actions/needed 0.90-1.15 and distinct kept sequences >= 85% of the
+         round before; keep (this round is best, no more rounds) with a gain of 2 to 3 and every check passed
   null   the noise rule alone: within +-3 of the reference on the 289 set and on composed is a null result (3b and 3c
          report it too); --ref missing: the plan's base (83 of 289, composed 20 with split)
 
@@ -222,11 +234,18 @@ DPO_MIN_ACC, DPO_GAIN, DPO_SHORT_DROP = 0.65, 5, 2
 SC_GAIN, SC_KILL_GAIN = 6, 3   # self-check: composed gain per 150 to install / under which it is killed
 SC_289_DROP, SC_KILL_289 = 1, 3   # 289 right / verified may drop by this much; this much down kills
 SC_APN, SC_P90_UP = 1.25, 20.0    # actions per needed at most; p90 seconds up by at most this
-STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null", "selfcheck")
+# the loop (notes/RECURSIVE_PLAN.md idea 1): 0-GPU gates on 3c-1's own samples, the probe, each extra round
+LOOP_GAP, LOOP_GAP_PART, LOOP_HARD, LOOP_HIT = 10.0, 5.0, 1500, 0.30
+LOOP_PROBE_GAIN, LOOP_PROBE_STOP, LOOP_MIN_KEPT = 3.0, 2.0, 300
+LOOP_289_DROP, LOOP_LOOPS_UP, LOOP_LOOP_RISE = 2, 2, 0.5
+LOOP_APN_LO, LOOP_APN_HI, LOOP_DISTINCT = 0.90, 1.15, 0.85
+STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null", "selfcheck", "loop", "3c-iter")
 
 KEYS = ("s289", "composed_split", "composed_step", "composed_oracle", "composed_whole", "composed_n", "loops",
         "actions_per_needed", "short_solved", "step_early_stop_rate", "wired_job_exact_pct", "heldout_pair_accuracy",
-        "s289_verified", "p90_seconds", "median_seconds", "wired_composed_right", "wired_composed_n")
+        "s289_verified", "p90_seconds", "median_seconds", "wired_composed_right", "wired_composed_n",
+        "pass_gap_pts", "pass_gap_multi_pts", "pass_gap_state_pts", "hard_kept", "confusion_hit_rate",
+        "distinct_sequences", "probe_pass1_pct")
 ALIASES = {"289": "s289", "right_289": "s289", "score_289": "s289", "composed": "composed_split",
            "split_right": "composed_split", "step_right": "composed_step", "oracle_right": "composed_oracle",
            "composed_requests": "composed_n", "apn": "actions_per_needed", "actions_needed": "actions_per_needed",
@@ -254,6 +273,13 @@ STAGE_DECISIONS = {
                          "settings.selfcheck true).",
     ("selfcheck", "off"): "Self-check between the bars (+3 to +6 composed): keep it off by default; re-test after 3d.",
     ("selfcheck", "kill"): "Kill the self-check: composed gain under +3 or the 289 set down by 3 or more; it stays off.",
+    ("loop", "go"): "Loop: run one more 3c round (3c2).",
+    ("loop", "probe"): "The 0-GPU loop gates passed: sample the probe set with 3b and 3c-1, then read this gate again.",
+    ("loop", "stop"): "No more 3c rounds: 3c-1 stands (3d on its pairs).",
+    ("3c-iter", "continue"): "This round is the best so far; another round may follow (within the round limit).",
+    ("3c-iter", "keep"): "This round is the best; no more rounds.",
+    ("3c-iter", "stop"): "No clear gain: the round before stays best; no more rounds.",
+    ("3c-iter", "revert"): "Worse than the round before (289 or loops): the round before stays best; no more rounds.",
     ("null", "signal"): "Outside the noise band: a real difference (re-run a promising checkpoint with 2 seeds).",
 }
 
@@ -552,7 +578,87 @@ def gate_selfcheck(new, ref):
     return "on", why
 
 
-def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False):
+def gate_loop(new, ref):
+    """(lever, why): one more 3c round? new: 3c-1's numbers + rft_loop stats (+ probe report), ref: 3b's (+ probe)."""
+    miss = _missing(new, ("pass_gap_pts", "hard_kept"))
+    if miss:
+        return "incomplete", [f"missing: {', '.join(miss)} (rft_loop.py stats of 3c-1's samples)"]
+    why, fails = [], []
+    if new.get("s289") is not None and ref.get("s289") is not None:
+        why.append(f"289: 3b {ref['s289']:g} -> 3c-1 {new['s289']:g} (no loop when more than {LOOP_289_DROP} down)")
+        if ref["s289"] - new["s289"] > LOOP_289_DROP:
+            return "stop", why + ["3c-1 lost on the 289 set: do not loop"]
+    why.append(f"pass@k - pass@1 {new['pass_gap_pts']:g} points (needs {LOOP_GAP:g})")
+    if new["pass_gap_pts"] < LOOP_GAP:
+        fails.append("pass gap")
+    for k, name in (("pass_gap_multi_pts", "2+ part rows"), ("pass_gap_state_pts", "state rows")):
+        if new.get(k) is None:
+            why.append(f"{name}: no such prompts sampled (not judged)")
+            continue
+        why.append(f"{name}: gap {new[k]:g} points (needs {LOOP_GAP_PART:g})")
+        if new[k] < LOOP_GAP_PART:
+            fails.append(f"{name} gap")
+    why.append(f"hard kept rows {new['hard_kept']:g} (needs {LOOP_HARD})")
+    if new["hard_kept"] < LOOP_HARD:
+        fails.append("hard kept rows")
+    hit = new.get("confusion_hit_rate")
+    why.append(f"confusion-hit rate {'not measured' if hit is None else f'{hit:.0%}'} (needs {LOOP_HIT:.0%})")
+    if hit is None or hit < LOOP_HIT:
+        fails.append("confusion hits")
+    if fails:
+        return "stop", why + ["0-GPU gates failed: " + ", ".join(fails)]
+    if new.get("probe_pass1_pct") is None or ref.get("probe_pass1_pct") is None:
+        return "probe", why + ["0-GPU gates passed; the probe (500 prompts, k = 8) decides"]
+    gain = new["probe_pass1_pct"] - ref["probe_pass1_pct"]
+    why.append(f"probe pass@1 3b {ref['probe_pass1_pct']:g}% -> 3c-1 {new['probe_pass1_pct']:g}% ({gain:+.1f}; needs "
+               f"+{LOOP_PROBE_GAIN:g})")
+    return ("go" if gain >= LOOP_PROBE_GAIN else "stop"), why
+
+
+def gate_3c_iter(new, prev, ref):
+    """(lever, why): an extra 3c round (new) against the round before (prev) and 3b (ref)."""
+    miss = [f"new {k}" for k in _missing(new, ("probe_pass1_pct", "s289", "loops", "actions_per_needed", "hard_kept"))]
+    miss += [f"prev {k}" for k in _missing(prev, ("probe_pass1_pct",))] + [f"3b {k}" for k in _missing(ref, ("s289", "loops"))]
+    if miss:
+        return "incomplete", [f"missing: {', '.join(miss)}"]
+    why, fails = [], []
+    why.append(f"289 {new['s289']:g} vs 3b {ref['s289']:g} (at most {LOOP_289_DROP} below)")
+    if ref["s289"] - new["s289"] > LOOP_289_DROP:
+        return "revert", why + ["289 more than 2 below 3b"]
+    pl = prev.get("loops")
+    if pl:
+        rise = (new["loops"] - pl) / pl
+        why.append(f"loops {pl:g} -> {new['loops']:g} ({rise:+.0%}; revert over +{LOOP_LOOP_RISE:.0%})")
+        if rise > LOOP_LOOP_RISE:
+            return "revert", why + ["loops rose more than 50%"]
+    gain = new["probe_pass1_pct"] - prev["probe_pass1_pct"]
+    why.append(f"probe pass@1 {prev['probe_pass1_pct']:g}% -> {new['probe_pass1_pct']:g}% ({gain:+.1f}; continue at "
+               f"+{LOOP_PROBE_GAIN:g}, stop under +{LOOP_PROBE_STOP:g})")
+    why.append(f"hard kept rows {new['hard_kept']:g} (stop under {LOOP_MIN_KEPT})")
+    if gain < LOOP_PROBE_STOP or new["hard_kept"] < LOOP_MIN_KEPT:
+        return "stop", why + ["no clear gain: the round before stays best"]
+    if new.get("wired_job_exact_pct") is not None and prev.get("wired_job_exact_pct") is not None:
+        why.append(f"wired-job exact {prev['wired_job_exact_pct']:g}% -> {new['wired_job_exact_pct']:g}% (not down)")
+        if new["wired_job_exact_pct"] < prev["wired_job_exact_pct"]:
+            fails.append("wired-job exact")
+    why.append(f"loops {new['loops']:g} vs 3b {ref['loops']:g} (at most +{LOOP_LOOPS_UP})")
+    if new["loops"] > ref["loops"] + LOOP_LOOPS_UP:
+        fails.append("loops")
+    apn = new["actions_per_needed"]
+    why.append(f"actions/needed {apn:g} ({LOOP_APN_LO}-{LOOP_APN_HI})")
+    if not LOOP_APN_LO <= apn <= LOOP_APN_HI:
+        fails.append("actions/needed")
+    if new.get("distinct_sequences") is not None and prev.get("distinct_sequences"):
+        why.append(f"distinct kept sequences {prev['distinct_sequences']:g} -> {new['distinct_sequences']:g} (at least "
+                   f"{LOOP_DISTINCT:.0%})")
+        if new["distinct_sequences"] < LOOP_DISTINCT * prev["distinct_sequences"]:
+            fails.append("diversity")
+    if fails:
+        return "stop", why + ["failed: " + ", ".join(fails) + ": the round before stays best"]
+    return ("continue" if gain >= LOOP_PROBE_GAIN else "keep"), why
+
+
+def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False, prev=None):
     """(lever, why, extra) of one stage gate."""
     ref = ref or {}
     if stage == "start":
@@ -575,6 +681,12 @@ def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False):
     elif stage == "selfcheck":
         lever, why = gate_selfcheck(new, ref)
         return lever, why, {}
+    elif stage == "loop":
+        lever, why = gate_loop(new, ref)
+        return lever, why, {}
+    elif stage == "3c-iter":
+        lever, why = gate_3c_iter(new, prev or {}, ref)
+        return lever, why, {}
     elif stage == "null":
         null, why = null_result(new, ref)
         return ("incomplete" if null is None else "null" if null else "signal"), why, {"null_result": null}
@@ -591,6 +703,7 @@ def stage_main(argv):
     ap.add_argument("--new", nargs="*", default=[], help="numbers of the model judged (JSON files, merged in order)")
     ap.add_argument("--ref", nargs="*", default=[], help="numbers of the reference model (start: 2e2's)")
     ap.add_argument("--lite", nargs="*", default=[], help="probe: the plan-lite run's numbers")
+    ap.add_argument("--prev", nargs="*", default=[], help="3c-iter: the round before's numbers, stats, probe report")
     ap.add_argument("--set", nargs="*", default=[], help="KEY=NUMBER for the judged model (after the files)")
     ap.add_argument("--ref-set", nargs="*", default=[])
     ap.add_argument("--lite-set", nargs="*", default=[])
@@ -611,13 +724,18 @@ def stage_main(argv):
         new, bad_n = merge_scores(a.new, a.set)
         ref, bad_r = merge_scores(a.ref, a.ref_set)
     lite, bad_l = merge_scores(a.lite, a.lite_set)
-    lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done)
+    prev, bad_p = merge_scores(a.prev)
+    bad_l = bad_l + bad_p
+    lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done, prev)
     rep = {"stage": a.stage, "lever": lever,
            "decision": STAGE_DECISIONS.get((a.stage, lever), "Numbers missing: the gate cannot be read."),
            "why": why, "new": new, "ref": ref, "unreadable": bad_n + bad_r + bad_l,
            "inputs": {"new": a.new, "ref": a.ref, "lite": a.lite}, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     if a.lite or a.lite_set:
         rep["lite"] = lite
+    if a.prev:
+        rep["prev"] = prev
+        rep["inputs"]["prev"] = a.prev
     rep.update(extra)
     if runs:
         rep["runs"] = runs

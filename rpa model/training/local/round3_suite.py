@@ -71,7 +71,7 @@ for _p in (str(TRAINING), str(HERE)):
         sys.path.insert(0, _p)
 
 COMPOSED = "composed"            # eval_pc's label of the composed set
-PASS = {"3b": ("go",), "3c": ("keep",), "3d": ("keep",)}    # gate levers that pass a stage
+PASS = {"3b": ("go",), "3c": ("keep",), "3c2": ("keep",), "3d": ("keep",)}    # gate levers that pass a stage
 SHORT_FLOOR = 2                  # keep-best: short set at most this below the best of the passing stages
 EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_eval.jsonl")   # make_round3_data
 EVAL_MODES = ("auto", "fast", "smart", "ultra", "none")   # eval_pc OOA_EVAL_MODE (serving MODE_NAMES; none: no mode)
@@ -236,8 +236,11 @@ SAMPLES_PACK = "samples_pack.json"   # beside make_rft_data's samples.jsonl: the
 
 def run_main(rpa, pack, script, args):
     use_pack(rpa, pack)
-    if Path(script).name == "make_rft_data.py":     # its work folder is fixed: train_data/rft
-        write_json(Path(rpa) / "train_data" / "rft" / SAMPLES_PACK,
+    if Path(script).name == "make_rft_data.py":     # its work folder: train_data/rft, or --work (a loop round)
+        args = list(args)
+        work = Path(args[args.index("--work") + 1]) if "--work" in args[:-1] else Path("train_data") / "rft"
+        work = work if work.is_absolute() else Path(rpa) / work
+        write_json(work / SAMPLES_PACK,
                    {"pack": str(pack), "catalog": str(pack_paths(pack)[2]), "time": time.strftime("%Y-%m-%d %H:%M:%S")})
     sys.argv = [str(script)] + list(args)
     try:

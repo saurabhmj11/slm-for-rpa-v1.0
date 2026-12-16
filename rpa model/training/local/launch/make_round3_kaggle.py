@@ -21,8 +21,8 @@ INTRO = """
 # Round 3 on Kaggle
 
 The PC's round-3 kit (`RUN_ROUND3.ps1`) on a free Kaggle GPU: `round3_run.py` runs the stages
-(3a, audit, probe, 3b, 3c, 3d, final) with the same stamps and folders as the PC, and carries on where the PC (or the
-last Kaggle session) stopped.
+(3a, audit, probes, probe, 3b, 3c, 3c2, 3d, selfcheck, final) with the same stamps and folders as the PC, and
+carries on where the PC (or the last Kaggle session) stopped.
 
 **Before you start** (details in `READ_ME_KAGGLE.txt`)
 1. Right panel: **Session options > Accelerator > GPU T4 x2** (or GPU P100). GPUs need a phone-verified account.
@@ -34,7 +34,7 @@ last Kaggle session) stopped.
 Each session runs up to about 11 hours (less when the week's GPU hours run out first) and then saves. The last cell
 says **FINISHED** (download `round3_results.zip` from the Output tab and send it back) or **RUN AGAIN** (what to
 click). T4 / P100 have no bfloat16 and v7 overflows in float16, so everything runs in float32 here: slower than the
-PC's RTX 4060. The whole round takes several sessions over 2-4 weeks of the free GPU hours.
+PC's RTX 4060. The whole round takes several sessions over 4-6 weeks of the free GPU hours.
 """
 
 CELL1 = '''
@@ -43,7 +43,7 @@ import importlib, json, os, sys, zipfile
 HOURS = 11      # the run stops itself after this long (a Kaggle session ends at 12 h; the save needs a few minutes)
 GPU_HOURS_LEFT = None   # SET THIS every session: the GPU hours Kaggle shows as left this week, e.g. 18.5
                         # (Kaggle stops a session when they run out, before the save cell; None: 12 h assumed)
-EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 3b")
+EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 3b"; "--skip-ultra" saves about 8 h)
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
 

@@ -1,16 +1,21 @@
 Round 3 on Kaggle (free GPU notebooks) instead of the PC
 =========================================================
 
-What this does: the rest of round 3 (audit, probe, 3b, 3c, 3d, final) runs on a free Kaggle GPU, from where your PC
+What this does: the rest of round 3 (audit, probes, probe, 3b, 3c, 3c2, 3d, selfcheck, final) runs on a free Kaggle
+GPU, from where your PC
 stopped (stage 3a is done on the PC; Kaggle carries on from it). It is the same run as RUN_ROUND3.ps1, with the same
 stamps and folders, so it can also come back to the PC later. Nothing is downloaded on Kaggle: the code, the models,
 the data and the Python wheels all come from what you upload.
 
 Speed and how long it takes: Kaggle's T4 / P100 GPUs have no bfloat16 and the v7 model overflows in float16, so
 everything runs in float32 there: roughly 2-3 times slower than the PC's RTX 4060 for training, and the scoring has
-only 4 CPU cores. On the PC the stages after 3a take about 25-45 hours; on Kaggle plan for about 6-12 sessions of up
-to 12 hours. Kaggle gives about 30 GPU hours a WEEK, so that is about 2-4 weeks: run 2-3 sessions a week, then wait
+only 4 CPU cores. On the PC the stages after 3a take about 35-70 hours; on Kaggle plan for about 9-16 sessions of up
+to 12 hours. Kaggle gives about 30 GPU hours a WEEK, so that is about 4-6 weeks: run 2-3 sessions a week, then wait
 for the weekly reset; the run always continues where it stopped.
+The newer stages: probes (diagnostics, about 1 h, plus about 8 h for the jobs-forced-to-ultra scoring), 3c2 (at most
+2 more 3c rounds, about 8-10 h each, only when the loop's gates say go) and selfcheck (the self-check scored off and
+on, 2 seeds, about 8-10 h; final turns it on only when it passed). To save GPU hours, set in cell 1
+EXTRA = "--skip-ultra" (no ultra scoring), and/or add "--rft-iters 0" (no extra 3c rounds) or "--skip-selfcheck".
 
 You need: this kit folder (unzipped round3_kit.zip), the v7 folder on the PC, about 10 GB free disk beside it, and
 internet on the PC for the upload.

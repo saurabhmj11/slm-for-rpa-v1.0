@@ -44,7 +44,18 @@ round 2e's composed processes and the 2c2 single processes), 70% composed. Never
 (rl_setup.LeakCheck).
 
 Resumable: every prompt's answers are appended to train_data/rft/samples.jsonl as they finish; a stopped run
-continues. Writes train_data/sft_render/rft_train.jsonl and train_data/rft/report.json (+ failures / pairs)."""
+continues. Writes train_data/sft_render/rft_train.jsonl and train_data/rft/report.json (+ failures / pairs).
+
+Loop rounds (notes/RECURSIVE_PLAN.md idea 1, round 3 stage 3c2; every option is off by default):
+  --work DIR           the round's own folder (default train_data/rft): requests, samples, report, failures, pairs
+                       and a copy of this round's kept rows (rft_train.jsonl), so a later round never overwrites them
+  --exclude FILE ...   records ({request, done, stop}) whose prompts are never picked (the loop's probe set)
+  --exclude-easy DIR   earlier rounds' work folders: their prompts whose k answers all passed are never picked
+  --curriculum S       prompt shares by part count, e.g. "1:0.5,2:0.5" (3 = three parts or more)
+  --seq-cap N          at most N kept rows per real action sequence (a guard against collapse)
+  --carry FILE ...     earlier rounds' kept rows, merged after this round's (a prompt kept now wins), CARRY_CAP in all
+  --probe              score only: the answers are scored (report.json with probe_pass1_pct) and nothing is kept,
+                       written into sft_render, or turned into fix rows or pairs (the loop's go / stop probe)."""
 import argparse
 import copy
 import json
@@ -73,6 +84,7 @@ RETRAIN_RECIPE = "4rft"           # train_pc --recipe 4rft (sft_setup.refine4rft
 RETRAIN_EPOCHS = 1
 STATE_N = 3000                    # --state-processes: processes the model answers whole (one long answer each)
 STATE_BATCH = 8                   # processes answered together
+CARRY_CAP = 12000                  # --carry: kept rows of all rounds together at most this many
 SAMPLES_FORMAT = "rft-2"           # samples rows keep the reward_v4 gold, ended and tokens per answer
 V4_FIELDS = ("total", "label", "V", "exact", "actions", "gold_actions", "loops", "gold_loops", "duplicates", "ended",
              "solved", "kind", "answer_kind")
@@ -147,8 +159,42 @@ def _prompt_key(r):
             bool(r.get("stop")))
 
 
-def pick_prompts(rpa, files, n, seed, log=MB.log, leak=None):
-    """Up to n job / state records (a flow to write, or a state row's stop), test-close requests out, no repeats."""
+def n_parts(r):
+    """A record's part count for the curriculum (1, 2, 3 = three or more)."""
+    p = r.get("parts")
+    k = len(p) if isinstance(p, list) else int(p) if isinstance(p, int) else 1
+    return max(1, min(3, k))
+
+
+def parse_curriculum(spec):
+    """"1:0.5,2:0.5" -> {1: 0.5, 2: 0.5} (shares made to sum to 1); "" -> None."""
+    if not spec:
+        return None
+    out = {}
+    for part in str(spec).split(","):
+        k, _, v = part.partition(":")
+        out[max(1, min(3, int(k)))] = float(v)
+    tot = sum(out.values())
+    if tot <= 0:
+        raise SystemExit(f"--curriculum {spec!r}: the shares must be positive")
+    return {k: v / tot for k, v in out.items()}
+
+
+def easy_keys(work):
+    """Prompt keys of an earlier round's work folder whose answers all passed strict (requests.jsonl by "i")."""
+    work = Path(work)
+    recs = read_rows(work / "requests.jsonl")
+    keys = set()
+    for s in read_rows(work / "samples.jsonl"):
+        v4s, i = s.get("v4"), s.get("i")
+        if isinstance(i, int) and 0 <= i < len(recs) and v4s and s.get("texts") and all(strict_ok(v) for v in v4s):
+            keys.add(_prompt_key(recs[i]))
+    return keys
+
+
+def pick_prompts(rpa, files, n, seed, log=MB.log, leak=None, exclude=None, curriculum=None):
+    """Up to n job / state records (a flow to write, or a state row's stop), test-close requests out, no repeats.
+    exclude: prompt keys never picked; curriculum: {parts: share} (a short bucket is filled from the others)."""
     if leak is None:
         import rl_setup as RL
         leak = RL.LeakCheck([], RL.eval_prompts(str(Path(rpa) / "eval")))
@@ -164,20 +210,43 @@ def pick_prompts(rpa, files, n, seed, log=MB.log, leak=None):
             if not (isinstance(r.get("flow"), dict) and r["flow"].get("steps")) and not r.get("stop"):
                 continue
             k = _prompt_key(r)
-            if k in seen:
+            if k in seen or (exclude and k in exclude):
                 continue
             seen.add(k)
             pool.append(r)
     rng.shuffle(pool)
     out, ok = [], {}
-    for r in pool:
-        if len(out) >= n:
-            break
+
+    def fine(r):
         req = r["request"]
         if req not in ok:
             ok[req] = leak.ok(req)
-        if ok[req]:
-            out.append(r)
+        return ok[req]
+    if curriculum:
+        want = {b: int(round(n * curriculum.get(b, 0.0))) for b in (1, 2, 3)}
+        got = {1: [], 2: [], 3: []}
+        for r in pool:
+            b = n_parts(r)
+            if len(got[b]) < want[b] and fine(r):
+                got[b].append(r)
+            if all(len(got[x]) >= want[x] for x in got):
+                break
+        out = got[1] + got[2] + got[3]
+        taken = {id(r) for r in out}
+        for r in pool:                      # a short bucket: filled from the others, in the pool's order
+            if len(out) >= n:
+                break
+            if id(r) not in taken and fine(r):
+                out.append(r)
+        rng.shuffle(out)
+        log(f"   curriculum {curriculum}: " + ", ".join(f"{b} part(s) {sum(1 for r in out if n_parts(r) == b)}"
+                                                    for b in (1, 2, 3)))
+    else:
+        for r in pool:
+            if len(out) >= n:
+                break
+            if fine(r):
+                out.append(r)
     st = sum(1 for r in out if r.get("kind") == "continue" or "done" in r)
     log(f"   {len(out)} prompts: {st} state rows ({sum(1 for r in out if r.get('stop'))} stop), {len(out) - st} job rows")
     return out
@@ -330,10 +399,12 @@ def cap_easy(hard, easy, share, rng):
     return hard + easy[:cap], max(0, len(easy) - cap)
 
 
-def select_strict(samples, easy_share=EASY_SHARE["strict"], min_kept=MIN_KEPT, seed=2026):
+def select_strict(samples, easy_share=EASY_SHARE["strict"], min_kept=MIN_KEPT, seed=2026, seq_cap=0, seq_fn=None):
     """(training rows, failures rows, report) from samples rows with "v4" scores (strict rule, see the module doc).
-    A sample row: {"i", "user", "gold_v4", "texts", "v4", "ended"?, "tokens"?, "source"?}."""
+    A sample row: {"i", "user", "gold_v4", "texts", "v4", "ended"?, "tokens"?, "source"?}. seq_cap (with seq_fn(s,
+    text) -> the answer's real action sequence): at most seq_cap kept rows per sequence (the rest count as capped)."""
     hard, easy, failures, rest = [], [], [], []
+    per_seq, capped = {}, 0
     rep = {"prompts": 0, "strict_kept": 0, "equal_kept": 0, "pass_at_1": 0, "pass_at_k": 0, "failed_answers": 0}
     for s in samples:
         if "v4" not in s or not s.get("texts"):
@@ -345,8 +416,14 @@ def select_strict(samples, easy_share=EASY_SHARE["strict"], min_kept=MIN_KEPT, s
         rep["pass_at_1"] += bool(v4s and strict_ok(v4s[0]))
         if best is not None:
             rep["pass_at_k"] += 1
-            rep["strict_kept"] += 1
-            (easy if n_ok == len(texts) else hard).append(_row(s["user"], texts[best]))
+            key = tuple(seq_fn(s, texts[best]) or ()) if seq_cap and seq_fn else None
+            if key is not None and per_seq.get(key, 0) >= seq_cap:
+                capped += 1
+            else:
+                if key is not None:
+                    per_seq[key] = per_seq.get(key, 0) + 1
+                rep["strict_kept"] += 1
+                (easy if n_ok == len(texts) else hard).append(_row(s["user"], texts[best]))
         else:
             rest.append(s)
         failed = [t for t, v in zip(texts, v4s) if v.get("ended") and not strict_ok(v)]
@@ -369,6 +446,8 @@ def select_strict(samples, easy_share=EASY_SHARE["strict"], min_kept=MIN_KEPT, s
     rng.shuffle(rows)
     rep.update(hard_kept=len(hard), easy_kept=len(easy) - dropped, easy_dropped=dropped, rows=len(rows),
                failure_prompts=len(failures), easy_share=easy_share, min_kept=min_kept)
+    if seq_cap:
+        rep.update(seq_cap=seq_cap, seq_capped=capped, distinct_sequences=len(per_seq))
     n = max(1, rep["prompts"])
     rep["pass_at_1"] = round(rep["pass_at_1"] / n, 4)
     rep["pass_at_k"] = round(rep["pass_at_k"] / n, 4)
@@ -598,6 +677,26 @@ def state_samples(a, work, root, prompt_fn, model, stamp, log=MB.log):
     return n
 
 
+def carry_rows(rows, files, cap=CARRY_CAP, seed=2026):
+    """This round's rows, then earlier rounds' rows whose prompt (the user turn) is not among them (newest file
+    first), at most cap rows in all. -> (rows, report)."""
+    seen = {r["messages"][0]["content"] for r in rows if r.get("messages")}
+    out, carried, dropped = list(rows), 0, 0
+    for f in reversed([str(x) for x in files]):
+        for r in read_rows(f):
+            m = r.get("messages") or []
+            u = m[0].get("content") if m and isinstance(m[0], dict) else None
+            if not u or u in seen or len(out) >= cap:
+                dropped += 1
+                continue
+            seen.add(u)
+            out.append(r)
+            carried += 1
+    random.Random(seed).shuffle(out)
+    return out, {"files": [str(x) for x in files], "carried": carried, "dropped": dropped, "rows": len(out),
+                 "cap": cap}
+
+
 def record_key(p, rpa):
     """A record file as the same on every machine: its path inside "rpa model" with "/" (the PC kit passes absolute
     Windows paths, a notebook paths relative to "rpa model"), else the path as given."""
@@ -619,7 +718,7 @@ def same_meta(old, new, rpa):
     except ValueError:
         return False
     key = (lambda m: (m.get("n"), m.get("seed"), bool(m.get("prompts")),
-                      [record_key(f, rpa) for f in m.get("records") or []]))
+                      [record_key(f, rpa) for f in m.get("records") or []], m.get("exclude_n"), m.get("curriculum")))
     return key(o) == key(n)
 
 
@@ -653,12 +752,24 @@ def main(argv=None):
     ap.add_argument("--state-n", type=int, default=STATE_N, help="processes answered whole (--state-processes)")
     ap.add_argument("--state-minutes", type=float, default=45, help="--state-processes: at most this long (on top of "
                                                                     "--minutes)")
+    ap.add_argument("--work", default="", help="this round's folder (default train_data/rft; relative: in --rpa)")
+    ap.add_argument("--exclude", nargs="*", default=[], help="records whose prompts are never picked (probe set)")
+    ap.add_argument("--exclude-easy", nargs="*", default=[], help="earlier rounds' work folders: prompts whose "
+                                                                  "answers all passed there are never picked")
+    ap.add_argument("--curriculum", default="", help='prompt shares by part count, e.g. "1:0.5,2:0.5"')
+    ap.add_argument("--seq-cap", type=int, default=0, help="at most this many kept rows per real action sequence")
+    ap.add_argument("--carry", nargs="*", default=[], help="earlier rounds' kept rows (rft_train.jsonl copies)")
+    ap.add_argument("--probe", action="store_true", help="score only: no rows, fix rows, pairs or state answers")
     a = ap.parse_args(argv)
     easy_share = EASY_SHARE[a.rule] if a.easy_share is None else a.easy_share
     t0 = time.time()
     rpa = Path(a.rpa)
-    work = rpa / "train_data" / "rft"
+    work = Path(a.work) if a.work else rpa / "train_data" / "rft"
+    if not work.is_absolute():
+        work = rpa / work
     work.mkdir(parents=True, exist_ok=True)
+    if a.probe:
+        a.pairs, a.state_processes = 0, None
     sft = rpa / "train_data" / "sft_render"
     files = a.prompts or a.records or [str(rpa / "train_data" / "round2e" / "records.jsonl"),  # 2e's composed (if run)
                                        str(rpa / "train_data" / "compose" / "records.jsonl"),  # 2d's composed
@@ -675,13 +786,22 @@ def main(argv=None):
 
     req_f = work / "requests.jsonl"
     meta_f = work / "requests_meta.json"
-    meta = json.dumps({"n": a.n, "seed": a.seed, "records": [str(f) for f in files], "prompts": bool(a.prompts)})
+    exclude = set()
+    for f in a.exclude or ():
+        exclude |= {_prompt_key(r) for r in read_rows(f) if r.get("request")}
+    for d in a.exclude_easy or ():
+        exclude |= easy_keys(d if Path(d).is_absolute() else rpa / d)
+    curriculum = parse_curriculum(a.curriculum)
+    meta = {"n": a.n, "seed": a.seed, "records": [str(f) for f in files], "prompts": bool(a.prompts)}
+    if exclude or curriculum:                     # (absent for a plain run: its old meta files stay the same)
+        meta.update(exclude_n=len(exclude), curriculum=curriculum and {str(k): v for k, v in curriculum.items()})
+    meta = json.dumps(meta)
     if req_f.exists() and (not meta_f.exists() or not same_meta(meta_f.read_text(encoding="utf-8"), meta, rpa)):
         req_f.unlink()                    # another --n or other record files: pick again (old answers go too)
     if not req_f.exists():
         if a.prompts:
             MB.log(f"[1/4] picking {a.n} job / state prompts (none close to a test prompt)")
-            MB.write_jsonl(req_f, pick_prompts(rpa, files, a.n, a.seed))
+            MB.write_jsonl(req_f, pick_prompts(rpa, files, a.n, a.seed, exclude=exclude, curriculum=curriculum))
         else:
             MB.log(f"[1/4] picking {a.n} requests (70% composed, none close to a test prompt)")
             MB.write_jsonl(req_f, pick_requests(rpa, files, a.n, a.seed))
@@ -757,13 +877,23 @@ def main(argv=None):
     added = sum(rescore(s, a.rule, v4=a.pairs > 0) for s in samples if "texts" in s)
     if added:
         MB.log(f"   {added} sampled prompts scored now (sampled before this rule's scores existed)")
+    rep = {"rule": a.rule, "k": a.k, "temperature": a.temperature, "work": str(work)}
+    if a.probe:                   # the loop's probe: scored, never kept or trained on
+        _rows, _f, r3 = select_strict(samples, easy_share, a.min_kept, a.seed)
+        rep.update({k: r3[k] for k in ("prompts", "pass_at_1", "pass_at_k", "hard_kept", "failed_answers")},
+                   probe=True, probe_pass1_pct=round(100 * r3["pass_at_1"], 2),
+                   probe_passk_pct=round(100 * r3["pass_at_k"], 2), minutes=round((time.time() - t0) / 60, 1))
+        (work / "report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
+        MB.log(f"probe: {rep['prompts']} prompts | right with 1 answer {r3['pass_at_1']:.1%}, with {a.k} answers "
+               f"{r3['pass_at_k']:.1%} (scored only) -> {work / 'report.json'}")
+        return 0 if rep["prompts"] else 1
     sft.mkdir(parents=True, exist_ok=True)
     out = sft / "rft_train.jsonl"
-    rep = {"rule": a.rule, "k": a.k, "temperature": a.temperature}
     if a.rule == "strict":
         MB.log("[3/4] keeping the shortest answer that is whole-right by reward_v4 (V, exact, no padding, loops, "
                "duplicates, ended)")
-        rows, failures, r3 = select_strict(samples, easy_share, a.min_kept, a.seed)
+        seq_fn = (lambda s_, t_: (real_sequence(s_["gold_v4"], t_)[0] or [])) if a.seq_cap else None
+        rows, failures, r3 = select_strict(samples, easy_share, a.min_kept, a.seed, a.seq_cap, seq_fn)
         rep.update(r3)
         MB.write_jsonl(work / "failures.jsonl", failures)
         rep["failures_file"] = str(work / "failures.jsonl")
@@ -771,6 +901,12 @@ def main(argv=None):
         MB.log("[3/4] keeping the best correct answer of each request (the rule before round 3)")
         rows, r3 = select_superset(samples, easy_share, a.seed)
         rep.update(r3)
+    if work.resolve() != (rpa / "train_data" / "rft").resolve() or a.carry:
+        MB.write_jsonl(work / "rft_train.jsonl", rows)     # this round's own rows (a later round carries them)
+    if a.carry:
+        rows, rep["carry"] = carry_rows(rows, a.carry, CARRY_CAP, a.seed)
+        MB.log(f"   carried from earlier rounds: {rep['carry']['carried']} row(s) ({rep['carry']['dropped']} "
+               f"dropped: same prompt or over {CARRY_CAP})")
     MB.write_jsonl(out, rows)
     if a.pairs > 0:
         MB.log(f"[4/4] DPO pairs (up to {a.pairs}; {ANCHOR_SHARE:.0%} short anchors)")

@@ -18,6 +18,10 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
           recognised as done: nothing is trained or scored again, only the oracle-split diagnostic runs (up to
           2 x -SplitMinutes), then the script goes on to audit.
   audit   the reward check (CPU, a few minutes). If it fails the script stops before any more GPU work: send the zip.
+  probes  cheap checks on the model installed now (notes/RECURSIVE_PLAN.md step 1), reports in round3_results\probes;
+          they never stop the run and the stages after them never wait for them: G0 (how close the right action
+          was where the model picked a wrong one; about 30 min), the composed set with every job in ultra mode
+          (about 2-4 hours; -SkipUltra leaves it out) and the self-check's offline probe (CPU, minutes).
   probe   picks the start model (3jobs if it is at least as good as the model you had before round 3 on the 289
           set AND on the composed set answered job by job, both runs of 3a averaged; else the model before round 3,
           found in d8_backup_before_round3 or nanochat_base\old_model_<date>), makes the 4jobs data
@@ -36,13 +40,21 @@ Stages (each one is stamped when it ends; a stage that stops or fails is never t
           also answers 3,000 long requests whole, and about 30% of the state rows are cut from those answers. Then
           it is retrained for one epoch: kept answers 40%, fix rows 20%, 4jobs replay 40% (recipe 4rft; about 3-4
           hours in all), then the eval suite and the 3c gate.
-  3d      only if loops or overlong answers persist after 3c and reward check (b) passed: DPO (about 1.5 hours),
-          the eval suite and the 3d gate.
+  3c2     one more 3c round, only when 3c's own answers show room for it (checked by code, no GPU) and the 3c model
+          beats 3b on 500 fixed probe prompts (about 1 hour of sampling): fresh prompts, retrained from 3b on the
+          kept answers of every round, then its gate (about 4-6 hours a round). -RftIters 0: never; -RftIters 2: a
+          second extra round, only when the first gained 3 probe points. The best round gets the full suite.
+  3d      only if loops or overlong answers persist after the best 3c round and reward check (b) passed: DPO on
+          that round's pairs (about 1.5 hours), the eval suite and the 3d gate.
+  selfcheck  the assistant's self-check (it checks its own answer by code and fixes a suspect step) on the model
+          final installs: off and on, 2 seeds each (about 4-5 hours). It is turned on only when it gains 6 or more
+          composed requests without losing on the 289 set or slowing answers by over 20 s. -SkipSelfCheck: off.
   final   the best model that passed its gate is installed with "split": true ("step" only when the step-path gate
-          passed). A stage the gate killed is never installed. If none passed, the model from 3a (or before) stays.
+          passed; "selfcheck" only when the selfcheck gate passed on it). A stage the gate killed is never installed. If none passed, the model from 3a (or before) stays.
           With -NoInstall the pick is only shown and final is not stamped: run again without -NoInstall to install.
           Then round3_results.zip is packed.
-In all: about 1.5-2.5 days if every stage runs. You can stop any time and continue later.
+In all: about 2-3.5 days if every stage runs (probes, 3c2 and selfcheck add up to about 1 day). You can stop any
+time and continue later.
 
 Steps
 1. Unzip round3_kit.zip anywhere (for example on the Desktop).
@@ -89,7 +101,8 @@ Another PC, or a PC without a GPU
   On a CPU-only PC, -Until probe (or 3b) and running the rest on a GPU PC later is usually the better plan.
 
 Options
-  -Until 3a         stop after this stage (3a, audit, probe, 3b, 3c, 3d, final); run again without it to go on
+  -Until 3a         stop after this stage (3a, audit, probes, probe, 3b, 3c, 3c2, 3d, selfcheck, final); run again
+                    without it to go on
   -Redo 3b          run this stage again and every stage after it (once: running the same line again continues;
                     to redo it once more, delete round3_results\redo_3b.txt)
   -Restart          train a new 3jobs model in 3a even when one finished (once); the later stages follow it.
@@ -103,5 +116,8 @@ Options
   -SuiteMinutes 600 eval suite: at most this long per set; a set cut by it is continued on the next run
   -RftPrompts 6000  3c: prompts sampled (8 answers each)
   -RftMinutes 180   3c: sampling stops after this long (what is done is used)
+  -RftIters 1       3c2: extra 3c rounds at most (0: none, 2 at most; each only when its gate passes)
+  -SkipUltra        probes: leave out the composed set in ultra mode (saves 2-4 hours)
+  -SkipSelfCheck    no self-check gate (saves 4-5 hours; the self-check stays off)
   -Workers 4        more CPU processes for the data steps and scoring (faster, hotter; default 2)
   -Kit "<folder that holds rpa model>"   when the v7 folder is not in Documents\v7_kit\v7_laptop_kit
