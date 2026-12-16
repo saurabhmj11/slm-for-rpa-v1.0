@@ -29,6 +29,7 @@ steps = [
     ("Reward without a gold flow + data diversity check", [str(HERE / "training/test_coverage_diversity.py")], "coverage + diversity tests passed"),
     ("Server + router tests (8 end-to-end, fake models)", [str(HERE / "serving/test_server.py"), str(PLATFORM)], "ALL SERVER TESTS PASSED"),
     ("Long requests answered job by job (splitter + joiner)", [str(HERE / "serving/test_request_split.py"), str(PLATFORM)], "ALL SPLIT TESTS PASSED"),
+    ("Self-check and retry at answer time (pair table, prefix route)", [str(HERE / "serving/test_self_check.py"), str(PLATFORM)], "ALL SELF-CHECK TESTS PASSED"),
     ("Autoresearch search-loop tests", [str(HERE / "training/autoresearch/test_loop.py")], "ALL LOOP TESTS PASSED"),
     ("Retrieval on real flows (expect ~10% at top-10)", [str(HERE / "training/eval_retrieval.py"), str(PLATFORM)], "top-10"),
 ]

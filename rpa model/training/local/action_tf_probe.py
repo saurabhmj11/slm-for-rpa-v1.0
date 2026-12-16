@@ -23,6 +23,10 @@ args hold the reference): step i of k is in the first half when 2 i < k.
 model's recorded score (every run) and, from its train_pc state.json, its validation bpb; the installed model gets
 the scores recorded for it. Each found checkpoint is probed and printed next to score and bpb, with the rank
 correlation of score against T1 and against bpb (does T1 track score better than bpb?).
+Top-2 (notes/RECURSIVE_PLAN.md idea 3, probe G0): at every target the real predictor also gives the top-2 tokens,
+the margin (top-1 minus top-2 log-probability, nats) and the gold's rank and gap (top-1 minus gold log-probability);
+"top2" in each set's result counts the wrong action tokens whose gold is at rank 2 with a gap under MARGIN_NAT
+(1 nat: a near tie that DPO, a forced-action retry or more depth could flip) and the margins of the right ones.
 Writes --out (default local_run/action_tf_probe.json) and prints one table. GPU when there is one (bfloat16 as the
 checkpoint was trained), else the CPU in float32. Nothing is trained or changed."""
 import argparse
@@ -45,6 +49,7 @@ import eval_pc as E                                            # noqa: E402  (cu
 ACTION_RE = re.compile(r'"action"\s*:\s*"([^"]+)"')
 VAR_RE = re.compile(r"\$([A-Za-z_][\w.]*)\$")
 KINDS, HALVES = ("action", "var"), ("first", "second")
+MARGIN_NAT = 1.0                   # a wrong pick whose gold is rank 2 within this many nats is a near tie
 
 
 # ------------------------------------------------------------------------------------------- rows and targets
@@ -159,30 +164,85 @@ def batches(lengths, batch_tokens):
     return out + ([cur] if cur else [])
 
 
+def top1_of(got):
+    """The top-1 token of a prediction: a token id, or a dict {"top": [t1, t2], "margin", "gold_rank", "gap"}."""
+    return got["top"][0] if isinstance(got, dict) else got
+
+
+def top2_summary(cells, margin_nat=MARGIN_NAT):
+    """{"wrong", "wrong_rank2", "wrong_rank2_close" (rank 2 and gap < margin_nat), "close_share" (of the wrong ones),
+    "gold_rank" histogram of the wrong ones, "right", "right_margin_median", "right_low_margin" (margin < margin_nat)}
+    over the action targets' prediction dicts (cells: [(dict, right?)]); None when the predictor gave no top-2."""
+    cells = [(d, ok) for d, ok in cells if isinstance(d, dict)]
+    if not cells:
+        return None
+    wrong = [d for d, ok in cells if not ok]
+    right = [d for d, ok in cells if ok]
+    r2 = [d for d in wrong if d.get("gold_rank") == 2]
+    close = [d for d in r2 if (d.get("gap") if d.get("gap") is not None else 99) < margin_nat]
+    hist = {"2": 0, "3-5": 0, "6+": 0}
+    for d in wrong:
+        rk = d.get("gold_rank") or 99
+        hist["2" if rk == 2 else "3-5" if rk <= 5 else "6+"] += 1
+    ms = sorted(float(d["margin"]) for d in right if d.get("margin") is not None)
+    return {"wrong": len(wrong), "wrong_rank2": len(r2), "wrong_rank2_close": len(close),
+            "close_share": round(len(close) / len(wrong), 4) if wrong else None, "gold_rank": hist,
+            "right": len(right), "right_margin_median": round(ms[len(ms) // 2], 4) if ms else None,
+            "right_low_margin": sum(1 for m in ms if m < margin_nat), "margin_nat": margin_nat}
+
+
 def score(prepared, predict, tok, show=20):
-    """predict(seqs, wants) -> top-1 token per wanted position (wants: positions p, predicted from p - 1)."""
+    """predict(seqs, wants) -> per wanted position (wants: positions p, predicted from p - 1) the top-1 token, or a
+    dict with the top-2 ("top", "margin", "gold_rank", "gap": torch_predictor's)."""
     tally = {k: {h: [0, 0] for h in HALVES} for k in KINDS}
-    misses = []
+    misses, act_cells = [], []
     preds = predict([r["ids"] for r in prepared], [[p for p, *_ in r["pos"]] for r in prepared])
     for r, pr in zip(prepared, preds):
         for (p, kind, half, step), got in zip(r["pos"], pr):
             gold = r["ids"][p]
+            top = top1_of(got)
             tally[kind][half][1] += 1
-            if got == gold:
+            if kind == "action":
+                act_cells.append((got, top == gold))
+            if top == gold:
                 tally[kind][half][0] += 1
             elif len(misses) < show:
-                misses.append({"row": r["row"], "kind": kind, "half": half, "step": step,
-                               "gold": token_bytes(tok, gold).decode("utf-8", "replace"),
-                               "pred": token_bytes(tok, got).decode("utf-8", "replace")})
+                miss = {"row": r["row"], "kind": kind, "half": half, "step": step,
+                        "gold": token_bytes(tok, gold).decode("utf-8", "replace"),
+                        "pred": token_bytes(tok, top).decode("utf-8", "replace")}
+                if isinstance(got, dict):
+                    miss.update(second=token_bytes(tok, got["top"][1]).decode("utf-8", "replace")
+                                if len(got.get("top") or []) > 1 else None,
+                                gold_rank=got.get("gold_rank"), gap=got.get("gap"), margin=got.get("margin"))
+                misses.append(miss)
     res = {}
     for k in KINDS:
         cells = dict(tally[k], all=[sum(tally[k][h][0] for h in HALVES), sum(tally[k][h][1] for h in HALVES)])
         res[k] = {h: {"hit": c[0], "n": c[1], "acc": round(c[0] / c[1], 5) if c[1] else None}
                   for h, c in cells.items()}
+    t2 = top2_summary(act_cells)
+    if t2 is not None:
+        res["top2"] = t2
     return res, misses
 
 
-def torch_predictor(model, device, batch_tokens):
+def top2_of(logits_rows, golds):
+    """Per row of logits (k, V) and its gold token: {"top": [t1, t2], "margin", "gold_rank", "gap"} (log-probs, nats)."""
+    import torch
+    lp = torch.log_softmax(logits_rows.float(), dim=-1)
+    v, i = lp.topk(2, dim=-1)
+    g = torch.tensor(golds, device=lp.device)
+    glp = lp.gather(1, g.view(-1, 1)).squeeze(1)
+    rank = (lp > glp.view(-1, 1)).sum(-1) + 1
+    out = []
+    for k in range(lp.size(0)):
+        out.append({"top": [int(i[k, 0]), int(i[k, 1])], "margin": round(float(v[k, 0] - v[k, 1]), 4),
+                    "gold_rank": int(rank[k]), "gap": round(float(v[k, 0] - glp[k]), 4)})
+    return out
+
+
+def torch_predictor(model, device, batch_tokens, top2=True):
+    """predict(seqs, wants) for score(): with top2 (default) a dict per position (top2_of), else the top-1 id."""
     import torch
 
     def predict(seqs, wants):
@@ -200,7 +260,8 @@ def torch_predictor(model, device, batch_tokens):
             for b, i in enumerate(grp):
                 if wants[i]:
                     idx = torch.tensor([p - 1 for p in wants[i]], device=logits.device)
-                    out[i] = logits[b, idx].argmax(-1).tolist()
+                    rows = logits[b, idx]
+                    out[i] = top2_of(rows, [seqs[i][p] for p in wants[i]]) if top2 else rows.argmax(-1).tolist()
             del logits
         return out
     return predict
@@ -468,6 +529,13 @@ def main(argv=None, probe=None):
             models.append(dict(done[key], label=label, d8=str(d8), step=step))
     print()
     print(table(models))
+    for m in models:
+        for name, s in m["sets"].items():
+            t2 = s.get("top2")
+            if t2 and t2.get("wrong"):
+                print(f"  {m['label'][:34]} {name}: {t2['wrong']} wrong action tokens, gold at rank 2 within "
+                      f"{t2['margin_nat']:g} nat: {t2['wrong_rank2_close']} ({100 * (t2['close_share'] or 0):.0f}%); "
+                      f"gold rank histogram {t2['gold_rank']}; right ones' median margin {t2['right_margin_median']}")
     for m in models:
         lo = min((t1(m, half=h, set_name=s) for s in m["sets"] for h in HALVES
                   if t1(m, half=h, set_name=s) is not None), default=None)

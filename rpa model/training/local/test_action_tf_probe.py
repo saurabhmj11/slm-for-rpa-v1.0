@@ -108,6 +108,40 @@ def test_score_counts_halves_and_misses():
     assert misses[0]["gold"] == "core/log" and misses[0]["pred"] == "ooa.csv/read" and misses[0]["half"] == "second"
 
 
+def test_top2_counts_near_ties_and_keeps_top1():
+    """A predictor that gives the top-2 (torch_predictor's dicts): top-1 accuracy as before, and "top2" counts the
+    wrong action tokens whose gold is rank 2 within MARGIN_NAT (plan G0 / the retry probe read it)."""
+    tok = StubTok()
+    prep, _ = A.prepare(tok, [("r1", ROW), ("r2", ROW)])
+    second = {(i, p) for i, r in enumerate(prep) for p, k, h, _ in r["pos"] if k == "action" and h == "second"}
+    wrong = tok.vocab["core/log"]
+    flip = []
+
+    def pred(seqs, wants):
+        out = []
+        for i, (s, w) in enumerate(zip(seqs, wants)):
+            row = []
+            for p in w:
+                if (i, p) in second and s[p] != wrong:
+                    flip.append(1)
+                    gap = 0.4 if len(flip) % 2 else 2.5            # half of them near ties
+                    row.append({"top": [wrong, s[p]], "margin": gap, "gold_rank": 2, "gap": gap})
+                else:
+                    row.append({"top": [s[p], wrong], "margin": 3.0, "gold_rank": 1, "gap": 0.0})
+            out.append(row)
+        return out
+    res, misses = A.score(prep, pred, tok, show=2)
+    assert res["action"]["second"]["acc"] < 1.0 and res["action"]["first"]["acc"] == 1.0
+    t2 = res["top2"]
+    assert t2["wrong"] == res["action"]["all"]["n"] - res["action"]["all"]["hit"] == len(flip)
+    assert t2["wrong_rank2"] == t2["wrong"] and t2["wrong_rank2_close"] == (len(flip) + 1) // 2
+    assert t2["gold_rank"]["2"] == t2["wrong"] and t2["right_margin_median"] == 3.0 and t2["right_low_margin"] == 0
+    assert misses[0]["second"] == misses[0]["gold"] and misses[0]["gold_rank"] == 2
+    res1, _ = A.score(prep, perfect, tok)                             # top-1 only: no top2 block
+    assert "top2" not in res1
+    assert A.top2_summary([]) is None
+
+
 def test_batches_fit_the_budget():
     lens = [5, 300, 40, 41, 900, 2000, 7]
     groups = A.batches(lens, 1000)

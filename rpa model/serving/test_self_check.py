@@ -4,7 +4,7 @@ flags (pair + cue word, List/Table type), the prefix route (the partner action f
 keep rule (verified and strictly better by code score, never a dropped step), the bounds and the result's records.
 
 Needs the platform flow schema: OOA_PLATFORM or OOA_SCHEMA (skipped without it).
-Run: python test_self_check.py   (or OOA_PLATFORM=... python -m pytest test_self_check.py)"""
+Run: python test_self_check.py PLATFORM_REPO   (or OOA_PLATFORM=... python -m pytest test_self_check.py)"""
 import copy, json, os, shutil, sys, tempfile
 from pathlib import Path
 
@@ -15,8 +15,9 @@ sys.path.insert(0, str(HERE.parent / "assistant"))
 import ooa_format as F          # noqa: E402
 import self_check as SC         # noqa: E402
 
-PLATFORM = os.environ.get("OOA_PLATFORM", "") or (str(Path(os.environ["OOA_SCHEMA"]).parents[2])
-                                                   if os.environ.get("OOA_SCHEMA") else "")
+PLATFORM = next((a for a in sys.argv[1:] if os.path.isfile(os.path.join(a, "contracts", "flow-schema", "flow.v1.json"))),
+                None) or os.environ.get("OOA_PLATFORM", "") or (str(Path(os.environ["OOA_SCHEMA"]).parents[2])
+                                                                if os.environ.get("OOA_SCHEMA") else "")
 CATALOG = str(HERE.parent / "data/catalog/catalog.jsonl")
 ENV = ("OOA_SELFCHECK", "OOA_SELFCHECK_PAIRS", "OOA_SELFCHECK_MAX", "OOA_SELFCHECK_SECONDS", "OOA_SPLIT", "OOA_STEP",
        "OOA_STEADY")
