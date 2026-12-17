@@ -790,6 +790,27 @@ def test_two_gpus_failing_at_the_start_fall_back_to_one():
 
 
 
+def test_two_gpus_out_of_memory_after_some_steps_fall_back_to_one():
+    """Kaggle T4 x2: rank 1 ran out of memory at step 4 of chunk 1 (float32, window 4096). The chunk is trained again on
+    one GPU (chat_sft saves only at a chunk's end, so nothing half-done is kept) and the run stays on one GPU."""
+    oom = {"steps": 3, "oom": "[rank1]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 304.00 MiB."}
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, oom) if c["world"] > 1 else None)
+        assert rc == 0, out
+        assert [c["world"] for c in calls] == [2, 1, 1] and "(out of memory)" in out and "ONE GPU" in out
+        fb = _state(rpa)["gpus_fallback"]
+        assert fb["confirmed"] and fb["why"].startswith("out of memory on several GPUs")
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        data = fake_train_setup(rpa)
+        # out of memory on one GPU as well: the usual error, no fallback kept
+        rc, calls, out = _gpu_run(rpa, data, ["--gpus", "2"], fail=lambda c: (1, dict(oom, steps=0)))
+        assert isinstance(rc, SystemExit) and [c["world"] for c in calls] == [2, 1]
+        assert "gpus_fallback" not in _state(rpa)
+
+
 def test_copy_tree_when_windows_refuses_the_rename(tmp_path, monkeypatch):
     """Windows can refuse renaming a just-copied folder (antivirus / editor watching it): copy straight into place."""
     import setup_pc

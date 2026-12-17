@@ -988,13 +988,16 @@ def main(argv=None):
         t0 = time.time()
         watch = {}
         rc, sps = run_chunk(cmd, nano, env, log, a.steps, bounds[k], prio, watch)
-        if world_k > 1 and rc != 0 and not watch.get("nan") and not watch.get("steps") and not retried_on_one:
-            # several GPUs failed before the first step: this chunk again on one GPU, and the run stays there
-            why = watch.get("ddp_fail") or f"exit code {rc} before the first step"
+        if world_k > 1 and rc != 0 and not watch.get("nan") and (not watch.get("steps") or watch.get("oom")) \
+                and not retried_on_one:
+            # several GPUs failed before the first step, or ran out of memory (each GPU holds a whole model, its
+            # activations and the collectives' buffers): this chunk again on one GPU, and the run stays there
+            why = ("out of memory on several GPUs: " + watch["oom"]) if watch.get("oom") else (
+                watch.get("ddp_fail") or f"exit code {rc} before the first step")
             state["gpus_fallback"] = {"chunk": k, "gpus": world_k, "why": why, "confirmed": False,
                                       "time": time.strftime("%Y-%m-%d %H:%M")}
             write_state(state_f, state)
-            print(f"   chunk {k + 1} on {world_k} GPUs failed before its first step ({why}; the end of {log}): it is "
+            print(f"   chunk {k + 1} on {world_k} GPUs failed {'(out of memory)' if watch.get('oom') else 'before its first step'} ({why}; the end of {log}): it is "
                   "trained again on ONE GPU, and this run stays on one GPU", flush=True)
             retried_on_one = True
             continue

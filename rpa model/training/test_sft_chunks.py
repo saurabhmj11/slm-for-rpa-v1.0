@@ -847,6 +847,12 @@ def test_follow_names_a_multi_gpu_failure_only_before_the_first_step():
     assert w["steps"] == 1 and "ddp_fail" not in w                     # after the first step: not a start failure
     w = {}
     assert SC.follow(_Proc(["loading\n", nccl], 0), io.StringIO(), [], 100, 0, w) == 0 and "ddp_fail" not in w
+    w = {}
+    oom = "[rank1]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 304.00 MiB.\n"
+    step = "step 00001 (1.00%) | loss: 0.5 | lrm: 1.00 | dt: 5400.00ms | tok/sec: 1\n"
+    assert SC.follow(_Proc([step, oom], 1), io.StringIO(), [], 100, 0, w) == 1
+    assert w["steps"] == 1 and w["oom"].startswith("[rank1]: torch.OutOfMemoryError")
+    assert SC.DDP_ENV["TORCH_NCCL_AVOID_RECORD_STREAMS"] == "1"
 
 
 def test_stop_process_ends_ranks_in_their_own_sessions():

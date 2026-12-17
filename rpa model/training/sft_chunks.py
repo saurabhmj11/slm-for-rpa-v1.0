@@ -243,7 +243,10 @@ def chunk_command(python, seq, device_batch, tokens_per_step, steps_k, span, fro
 #    per step), which NCCL routes over PCIe / host memory itself when the GPUs have no peer access (two T4s on Kaggle,
 #    no NVLink). An environment that needs it (a peer-to-peer hang: the chunk then fails at its first collective
 #    after OOA_NCCL_TIMEOUT and falls back to one GPU) can set it before train_pc starts; it is passed on.
-DDP_ENV = {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "1", "OOA_NCCL_TIMEOUT": str(T.DDP_TIMEOUT)}
+DDP_ENV = {"TORCH_NCCL_ASYNC_ERROR_HANDLING": "1", "OOA_NCCL_TIMEOUT": str(T.DDP_TIMEOUT),
+           # less GPU memory for the collectives (a T4 in float32 at window 4096 runs within ~0.3 GB of its limit)
+           "TORCH_NCCL_AVOID_RECORD_STREAMS": "1", "NCCL_BUFFSIZE": str(1 << 21)}
+OOM_RE = re.compile(r"OutOfMemoryError|CUDA out of memory", re.I)
 
 
 def ddp_env(env, world):
@@ -590,6 +593,8 @@ def follow(p, lf, dts, total_steps, step_offset, watch=None, every=10):
     for line in p.stdout:
         lf.write(line)
         lf.flush()
+        if OOM_RE.search(line):
+            watch["oom"] = line.strip()[:300]           # a GPU ran out of memory (train_pc: several GPUs -> one)
         m = STEP_RE.match(line)
         if m:
             steps_seen += 1

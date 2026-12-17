@@ -409,13 +409,17 @@ def gpu_info():
 def gpu_works(device="cuda"):
     """None when a small computation runs on the GPU (device: "cuda" or "cuda:<k>"), else the error: a PyTorch build
     without kernels for this GPU (newer builds dropped the P100's capability 6.0) fails here, not hours later."""
+    # in a child process: a CUDA context made here would stay in the notebook for the whole session and hold about
+    # 0.14 GB on that GPU, which training (within ~0.3 GB of a T4's limit) needs
+    code = ("import torch\nx = torch.arange(64, dtype=torch.float32, device=%r)\nfloat((x @ x).item())\n" % device)
     try:
-        import torch
-        x = torch.arange(64, dtype=torch.float32, device=device)
-        float((x @ x).item())
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"{type(e).__name__}: {e}"[:200]
+    if r.returncode == 0:
         return None
-    except Exception as e:                            # noqa: BLE001
-        return f"{type(e).__name__}: {str(e).strip().splitlines()[0][:200] if str(e).strip() else ''}"
+    err = [l for l in (r.stderr or "").strip().splitlines() if l.strip()]
+    return (err[-1] if err else f"exit code {r.returncode}")[:200]
 
 
 MAX_GPUS = 2                         # the run uses at most this many (Kaggle's T4 x2)
