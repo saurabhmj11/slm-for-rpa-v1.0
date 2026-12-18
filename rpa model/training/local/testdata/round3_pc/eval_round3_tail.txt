@@ -1,0 +1,3 @@
+  over 2 runs: new 115 / 106 right vs installed model 103 / 101 (needed: +5 in every run)
+  the previous model (step 18000) and its catalog / examples are kept in C:\Users\owner\Documents\v7_kit\v7_laptop_kit\rpa model\nanochat_base\old_model_20261212_215426
+  INSTALLED model_020000.pt + C:\Users\owner\Documents\v7_kit\v7_laptop_kit\rpa model\sft/catalog.jsonl, examples.jsonl, render_report.json (split task: on). Restart the assistant to use it.
