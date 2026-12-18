@@ -119,6 +119,35 @@ def test_step_only_never_falls_back_and_logs_how_it_ended():
         shutil.rmtree(d, ignore_errors=True)
 
 
+
+def test_a_failed_later_block_keeps_the_verified_blocks_before_it():
+    """Round 4 fix plan 5.3: block 1 verified, block 2 fails twice: the step path ends with block 1 (step.partial),
+    not a failure that throws block 1 away; OOA_STEP_PARTIAL=0 turns it off (the failure as before)."""
+    SV = TP._server()
+    if SV is None:
+        return
+    a, b = TP._flows()
+    first = "Plan:\n" + "\n".join(TP.F.plan_from_flow(a, TP.CAT())) + "\nFlow:\n" + TP.F.compact(a)
+    with _Env():
+        os.environ.update(OOA_STEP="1", OOA_STEP_ONLY="1", OOA_SPLIT="1")
+        ex = _pack_with_report({"settings": {}})
+
+        def run():
+            r = _router(SV, TP.StepModel(lambda k: first if k == 0 else "{not json"), ex)
+            with TP.Fixed(r.cat):
+                return r.run(TP.REQUEST, mode="fast")
+        old = os.environ.pop("OOA_STEP_PARTIAL", None)
+        try:
+            res = run()
+            assert res["verified"] and res["step"] == {"blocks": 1, "ended": "block 2 failed", "partial": True}, res
+            os.environ["OOA_STEP_PARTIAL"] = "0"
+            res = run()
+            assert not res["verified"] and res["step"]["ended"] == "failed"
+        finally:
+            os.environ.pop("OOA_STEP_PARTIAL", None)
+            if old is not None:
+                os.environ["OOA_STEP_PARTIAL"] = old
+
 if __name__ == "__main__":
     n = 0
     for name, fn in list(globals().items()):

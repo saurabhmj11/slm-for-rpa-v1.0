@@ -273,6 +273,42 @@ MIN_JOB_SECONDS = 8.0
 SPLIT_JOB_MODES = ("fast", "same")
 
 
+# Round 4 fix plan 5.2: a job is given the variables earlier jobs made only when it refers back to them. Given every
+# earlier variable, the round-3 model dropped the job's own read on independent jobs (csv/read missed in 17 of 40).
+# a short pronoun points back only near the start ("Email them to ...", "Save it as csv"; "... and log it" is the
+# job's own result); a phrase that names an earlier thing counts anywhere
+_REFERS_BACK = re.compile(r"^(?:\S+\s+){0,3}(?:it|its|them|their|those|these|uska|usko|unka|unko|unke|unhe|inhe|inka|"
+                          r"inko|isko|isse|ye|yeh|wahi)\b", re.I)
+_REFERS_BACK_ANY = re.compile(r"\b(?:that file|this file|those files|these files|that one|the same file|the results?|"
+                              r"the output)\b", re.I)
+_GENERIC_NAME_WORDS = {"file", "path", "folder", "name", "value", "text", "input", "output", "item", "the", "and",
+                       "new", "old", "data", "info",
+                       # a file format names the kind of file, not an earlier result ("read orders.csv" vs out_csv)
+                       "csv", "xlsx", "xls", "xlsm", "json", "pdf", "txt", "xml", "docx", "doc", "excel", "word", "zip"}
+
+
+def split_vars_mode():
+    """OOA_SPLIT_VARS: "selective" (default) or "all" (every earlier variable to every job, as before 18 Dec)."""
+    m = os.environ.get("OOA_SPLIT_VARS", "selective")
+    return m if m in ("selective", "all") else "selective"
+
+
+def _name_words(name):
+    parts = re.findall(r"[A-Za-z][a-z]*|[0-9]+", str(name).replace("_", " "))
+    return {p.lower() for p in parts if len(p) >= 3} - _GENERIC_NAME_WORDS
+
+
+def vars_for_job(job, made):
+    """The earlier jobs' variables a job is given: all of them when its text refers back (a pronoun in its first
+    words: "Email them ...", Hinglish "Phir uska ..."; or "that file", "the result" anywhere), else those whose name's own words appear in the job ("the invoices table" ->
+    invoices_table), else none."""
+    if _REFERS_BACK.search(job) or _REFERS_BACK_ANY.search(job):
+        return list(made)
+    words = set(re.findall(r"[a-z0-9]+", job.lower()))
+    words |= {w[:-1] for w in words if w.endswith("s") and len(w) > 3}
+    return [v for v in made if _name_words(v.get("name")) & words]
+
+
 def split_job_mode():
     """OOA_SPLIT_JOB_MODE: "fast" (default: fast, one smart retry) or "same" (each job in the request's mode, as
     before 18 Dec)."""
@@ -1581,9 +1617,15 @@ class Router:
         sub = copy.copy(self)
         sub._in_split = True
         sub.policy = replace(self.policy, allow_escalation=False)
-        have = [dict(v) for v in existing or [] if isinstance(v, dict)]
+        given = [dict(v) for v in existing or [] if isinstance(v, dict)]
+        have = list(given)
+        made = []                                 # what earlier jobs declared (selective mode picks from it)
+        selective = split_vars_mode() == "selective"
         flows, tried, plan, agents = [], [], [], []
         for n, job in enumerate(jobs, 1):
+            if selective:
+                shown = {v.get("name") for v in given}
+                have = given + [dict(v) for v in vars_for_job(job, made) if v.get("name") not in shown]
             one = sub
             if until is not None:
                 now, left = time.time(), len(jobs) - n + 1
@@ -1601,10 +1643,28 @@ class Router:
                     log.extend(tried)
                     log.append({"source": "split", "ok": False, "jobs": len(jobs), "job": n})
                 return None
+            if selective:
+                # a name an earlier job declared that this job was NOT shown is this job's own (another file,
+                # another recipient): renamed, so merge_flows does not make both jobs share one variable
+                taken = {v.get("name") for v in made} | {v.get("name") for v in given}
+                shown = {v.get("name") for v in have}
+                for v in list(flow.get("variables") or []):
+                    old = v.get("name") if isinstance(v, dict) else None
+                    if old and old in taken and old not in shown:
+                        k, new = 2, f"{old}_{n}"
+                        while new in taken or any(x.get("name") == new for x in flow.get("variables") or []):
+                            k, new = k + 1, f"{old}_{n}_{k}"
+                        flow = F.rename_variable(flow, old, new)
+                        taken.add(new)
+                known = {v.get("name") for v in made} | {v.get("name") for v in given}
+                made += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name")
+                         not in known]
             flows.append(flow)
             plan += list(r.get("plan") or [])
-            names = {v.get("name") for v in have}
-            have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name") not in names]
+            if not selective:
+                names = {v.get("name") for v in have}
+                have += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict)
+                         and v.get("name") not in names]
         merged = F.merge_flows(flows, request)
         flow, info = self.verify(F.compact(merged), existing, None, request)
         mark = {"source": "split", "ok": flow is not None, "jobs": len(jobs)}
@@ -1671,6 +1731,7 @@ class Router:
         given = [dict(v) for v in existing or [] if isinstance(v, dict)]
         have, done, flows, plan, tried, seen = list(given), [], [], [], [], set()
         ended, names = "max steps", [v.get("name") for v in given]
+        keep_partial = os.environ.get("OOA_STEP_PARTIAL", "1") != "0"
 
         def fail(why, how="failed"):
             if log is not None:
@@ -1679,6 +1740,9 @@ class Router:
             return None
         for n in range(1, RS.STEP_MAX + 1):
             if until is not None and until - time.time() < MIN_JOB_SECONDS:
+                if flows and keep_partial:
+                    ended = "out of time"
+                    break
                 return fail("out of time")
             prompt = self.prompt(request, existing=have, state=RS.state_block(done, have, names))
             flow = stop = None
@@ -1698,6 +1762,11 @@ class Router:
                 ended = "stop"
                 break
             if flow is None:
+                if flows and keep_partial:
+                    # round 4 fix plan 5.3: the verified blocks so far are kept (99 of 150 step runs built 2 blocks
+                    # and lost them when block 3 failed); the joined flow is still checked as one
+                    ended = f"block {n} failed"
+                    break
                 return fail(f"block {n} failed")
             key = RS.block_key(flow.get("steps"))
             if key in seen:
@@ -1726,6 +1795,8 @@ class Router:
         res = r.done(request, flow, "local", tried, list(info) + [f"built as {len(flows)} blocks, step by step"], t0,
                      assistant, existing, plan=plan, parts=True, self_check=False)
         res["step"] = {"blocks": len(flows), "ended": ended}
+        if ended.startswith("block") or ended == "out of time":
+            res["step"]["partial"] = True          # the verified blocks before a failed one (OOA_STEP_PARTIAL)
         return res
 
     def _run(self, request, system=None, assistant=False, existing=None, full_user=None, deadline=None):

@@ -79,8 +79,13 @@ def test_long_request_answered_job_by_job(monkeypatch):
     assert res["verified"] and res["split"] == RS.split_request(LONG), res
     assert _actions(res) == [s["action"] for s in TL.CSV_TO_EXCEL["steps"]] + [s["action"] for s in LIST["steps"]]
     assert [F.request_of(p).rstrip(".") for p in m.prompts] == [TL.CSV_REQ, "List the files in a folder"]
-    # the second job is shown the variables the first one made, as the open agent's variables
+    # selective variables (default): the second job does not refer back, so it is shown none of the first's
+    assert "Variables:" not in m.prompts[1] and "Variables:" not in m.prompts[0]
+    monkeypatch.setenv("OOA_SPLIT_VARS", "all")                # as before 18 Dec: every earlier variable
+    m, r = _router(answer)
+    assert r.run(LONG, mode="fast")["verified"]
     assert "Variables:" in m.prompts[1] and "Variables:" not in m.prompts[0]
+    monkeypatch.delenv("OOA_SPLIT_VARS")
     assert res["split_tries"][-1]["source"] == "split" and res["split_tries"][-1]["ok"]
     assert all(t.get("source") != "split" for t in res["attempts"])        # the join is not a model call
 
@@ -494,3 +499,34 @@ def test_server_closes_a_workbook_left_open_and_the_switch_turns_it_off(monkeypa
     monkeypatch.delenv("OOA_REPAIR_CLOSE")
     flow, _ = r.verify(text, part=True)                                     # one part of a flow: never
     assert flow["steps"][-1]["action"] == "ooa.excel/row_count"
+
+
+
+# -- round 4 fix plan 5.2: selective variables, own names kept apart ---------------------------------------------------
+def test_vars_for_job_only_when_the_job_refers_back():
+    made = [{"name": "table"}, {"name": "invoices_table"}, {"name": "out_csv"}, {"name": "csv_path"}]
+    assert [v["name"] for v in S.vars_for_job("Email them to the finance team.", made)] == [v["name"] for v in made]
+    assert [v["name"] for v in S.vars_for_job("Email the invoices to boss@x.com.", made)] == ["invoices_table"]
+    assert S.vars_for_job("Read orders.csv and keep the Paid rows.", made) == []          # a format word is no noun
+    assert S.vars_for_job("Zip the Reports folder into Old.zip.", made) == []
+    assert S.vars_for_job("Phir uska total boss ko mail karo.", made) == made             # Hinglish back-reference
+
+
+def test_a_job_s_own_input_with_an_earlier_name_is_renamed_not_shared(monkeypatch):
+    """Two jobs that each read their own text file both declare 'path': the second was not shown the first's, so its
+    'path' is its own (path_2), not one input both jobs share."""
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_VARS", raising=False)
+    TXT = FakeModel.FLOWS["read a text file. the flow takes path as input. it returns text"]
+    req = "Read the text file notes.txt and log it. Then read the text file todo.txt and log it."
+
+    def answer(rq, prompt, attempt):
+        return plan_answer(TXT)
+    m, r = _router(answer)
+    res = r.run(req, mode="fast")
+    assert res["verified"] and res.get("split"), res
+    flow = json.loads(res["flow"])
+    names = [v["name"] for v in flow["variables"]]
+    assert "path" in names and "path_2" in names, names
+    reads = [s["args"]["path"] for s in flow["steps"] if s["action"] == "ooa.file/read_text"]
+    assert reads == ["$path$", "$path_2$"], reads

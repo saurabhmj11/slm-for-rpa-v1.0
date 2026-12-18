@@ -504,6 +504,10 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
         parts += ["split_job_mode", os.environ["OOA_SPLIT_JOB_MODE"]]
     if os.environ.get("OOA_REPAIR_CLOSE", "1") == "0":
         parts += ["repair_close", "0"]
+    if os.environ.get("OOA_SPLIT_VARS", "selective") not in ("", "selective"):
+        parts += ["split_vars", os.environ["OOA_SPLIT_VARS"]]
+    if os.environ.get("OOA_STEP_PARTIAL", "1") == "0":
+        parts += ["step_partial", "0"]
     if os.environ.get("OOA_LOOKUP", "") not in ("", "0"):     # copy decoding (assistant/constrained.py): kept apart
         parts += ["lookup", os.environ.get("OOA_LOOKUP"), os.environ.get("OOA_LOOKUP_K", "")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores
