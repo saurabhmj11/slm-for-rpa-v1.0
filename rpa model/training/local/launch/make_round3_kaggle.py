@@ -46,6 +46,7 @@ HOURS = 11      # the run stops itself after this long (a Kaggle session ends at
 GPU_HOURS_LEFT = None   # SET THIS every session: the GPU hours Kaggle shows as left this week, e.g. 18.5
                         # (Kaggle stops a session when they run out, before the save cell; None: 12 h assumed)
 EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 3b"; "--skip-ultra" saves about 8 h)
+                # "--code-check": score only the new serving code (a code update), no training: about 2-3 h
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
 

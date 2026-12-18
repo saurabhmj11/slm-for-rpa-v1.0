@@ -1284,3 +1284,24 @@ if __name__ == "__main__":
                 print(f"FAIL {name}: {e}")
     print("all passed" if not failed else f"{failed} failed")
     sys.exit(1 if failed else 0)
+
+
+def test_code_check_scores_the_new_serving_code_only_and_a_second_run_reuses_it():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = fresh_pc(t)
+        assert run(root, kit, Fake(), "--until", "3a")[0] == 0
+        fake = Fake()
+        rc, out = run(root, kit, fake, "--code-check")
+        assert rc == 0, out[-2000:]
+        sp = [c for c in fake.calls if c[0].endswith("score_split.py")]
+        su = [c for c in fake.calls if c[0].endswith("round3_suite.py") and c[1] == "score"]
+        assert len(sp) == 1 and "--split-only" in sp[0] and "--oracle" not in sp[0], sp
+        assert len(su) == 1 and su[0][su[0].index("--only") + 1:] == ["289"], su
+        assert not any(c[0].endswith(("train_pc.py", "make_round3_data.py")) for c in fake.calls)
+        rep = json.loads((Path(t) / "round3_results/code_check/report.json").read_text(encoding="utf-8"))
+        assert rep["code_id"] == R.serving_code_id(root / "rpa model") and rep["long_requests"] == 150
+        assert "--code-check: nothing trained" in out and (Path(t) / "round3_results.zip").exists()
+        again = Fake()
+        assert run(root, kit, again, "--code-check")[0] == 0
+        assert not any(c[0].endswith(("score_split.py", "eval_pc.py")) or
+                       (c[0].endswith("round3_suite.py") and c[1] == "score") for c in again.calls), again.calls

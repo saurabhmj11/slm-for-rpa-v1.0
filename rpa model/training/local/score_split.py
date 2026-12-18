@@ -232,6 +232,8 @@ def main(argv=None):
     ap.add_argument("--retries", type=int, default=2)
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--out", default="")
+    ap.add_argument("--split-only", action="store_true",
+                    help="score only the job-by-job run (the code check: the whole answers are known already)")
     ap.add_argument("--oracle", action="store_true",
                     help="model split vs the gold split on the requests whose gold split is known (round 3 step 0)")
     a = ap.parse_args(argv)
@@ -250,15 +252,16 @@ def main(argv=None):
     print(f"== installed model step {step}: {len(rows)} long requests that split into jobs", flush=True)
     os.environ["OOA_STEADY"] = "1"                 # no wall-clock limits: the same model gives the same answers
     res = {}
-    for name, switch in CONFIGS.items():
+    configs = {"split": CONFIGS["split"]} if a.split_only else CONFIGS
+    for name, switch in configs.items():
         print(f"\n== {name.upper()} ({len(rows)} requests)", flush=True)
         os.environ["OOA_SPLIT"] = switch
         res[name] = E.run_scoring(rpa, f"split {name}", root, cat, ex, fmt, rows, a.minutes, a.retries, platform,
                                   out / f"{name}.json", a.threads)
-    both = [i for i in ids if all(i in res[n] for n in CONFIGS)]
+    both = [i for i in ids if all(i in res[n] for n in configs)]
     summary = {"step": step, "requests": len(both), "configs": {}}
     print(f"\n== results on the {len(both)} requests both runs finished")
-    for name in CONFIGS:
+    for name in configs:
         r, v, text = E.summarize(res[name], both)
         used = sum(1 for i in both if res[name][i].get("split"))
         cut, loop = E.stop_counts(res[name], both)
@@ -266,10 +269,15 @@ def main(argv=None):
                                     "cut": cut, "loop": loop}
         print(f"  {name:5s}: {r}/{len(both)} right, {v} verified | {text}"
               + (f"\n         {used} answered job by job (the rest fell back to whole)" if name == "split" else ""))
-    gained = [i for i in both if res["split"][i]["right"] and not res["whole"][i]["right"]]
-    lost = [i for i in both if res["whole"][i]["right"] and not res["split"][i]["right"]]
-    summary.update(gained=gained, lost=lost)
-    print(f"  right only when split: {len(gained)}   right only when whole: {len(lost)}")
+    secs = sorted(float(res["split"][i].get("seconds") or 0) for i in both)
+    if secs and secs[-1] > 0:
+        summary["split_median_s"] = round(secs[len(secs) // 2], 1)
+        summary["split_p90_s"] = round(secs[min(len(secs) - 1, int(len(secs) * 0.9))], 1)
+    if "whole" in res:
+        gained = [i for i in both if res["split"][i]["right"] and not res["whole"][i]["right"]]
+        lost = [i for i in both if res["whole"][i]["right"] and not res["split"][i]["right"]]
+        summary.update(gained=gained, lost=lost)
+        print(f"  right only when split: {len(gained)}   right only when whole: {len(lost)}")
     (out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     return 0
 
