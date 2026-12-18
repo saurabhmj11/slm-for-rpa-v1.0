@@ -365,7 +365,8 @@ def test_a_failed_split_adds_no_attempt_in_steady_scoring(monkeypatch):
     assert res["verified"] and "split" not in res
     assert [t["source"] for t in res["attempts"]] == ["local"], res["attempts"]
     assert res["split_tries"][-1] == {"source": "split", "ok": False, "jobs": 2, "job": 2, "split_by": "rule"}, res
-    assert [(t["source"], t["job"]) for t in res["split_tries"][:-1]] == [("local", 1), ("local", 2)]
+    jobs = [(t["source"], t["job"]) for t in res["split_tries"][:-1]]
+    assert jobs[0] == ("local", 1) and len(jobs) >= 3 and all(j == ("local", 2) for j in jobs[1:])  # fast + smart retry
 
 
 
@@ -422,3 +423,74 @@ if __name__ == "__main__":
                 mp.undo()
             print("ok:", name)
     print("ALL SPLIT TESTS PASSED")
+
+
+
+# -- round 4 fix plan 5.1: split jobs in fast mode, one smart retry ---------------------------------------------------
+def test_split_jobs_run_fast_and_retry_once_in_smart_mode(monkeypatch):
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_JOB_MODE", raising=False)
+    seen = []
+    real = S.Router.run
+
+    def spy(self, request, *a, **k):
+        if self._in_split:
+            seen.append((request.rstrip("."), k.get("mode")))
+        return real(self, request, *a, **k)
+    monkeypatch.setattr(S.Router, "run", spy)
+    m, r = _router(_two_job_answer)
+    res = r.run(LONG, mode="ultra")
+    assert res["verified"] and res.get("split")
+    assert [md for _rq, md in seen] == ["fast", "fast"]                  # both jobs answered fast, no retry needed
+    calls = {}
+
+    def flaky(req, prompt, attempt):                                      # job 2 fails once, then is right
+        q = req.lower().rstrip(".")
+        calls[q] = calls.get(q, 0) + 1
+        if q.startswith("list the files") and calls[q] == 1:
+            return "{not json"
+        return _two_job_answer(req, prompt, attempt)
+    seen.clear()
+    m, r = _router(flaky)
+    res = r.run(LONG, mode="ultra")
+    assert res["verified"] and res.get("split"), res
+    assert [md for _rq, md in seen] == ["fast", "fast", "smart"]         # the failed job: one retry in smart mode
+
+
+def test_split_job_mode_same_keeps_the_requests_mode(monkeypatch):
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.setenv("OOA_SPLIT_JOB_MODE", "same")
+    seen = []
+    real = S.Router.run
+
+    def spy(self, request, *a, **k):
+        if self._in_split:
+            seen.append(k.get("mode"))
+        return real(self, request, *a, **k)
+    monkeypatch.setattr(S.Router, "run", spy)
+    m, r = _router(_two_job_answer)
+    assert r.run(LONG, mode="smart").get("split") and seen == ["smart", "smart"]
+    assert S.split_job_mode() == "same"
+    monkeypatch.setenv("OOA_SPLIT_JOB_MODE", "nonsense")
+    assert S.split_job_mode() == "fast"
+
+
+# -- round 4 fix plan 5.4: the server ends sessions the answer left open ----------------------------------------------
+def test_server_closes_a_workbook_left_open_and_the_switch_turns_it_off(monkeypatch):
+    text = json.dumps({"kind": "TaskBot", "id": "t", "name": "t",
+                       "variables": [{"name": "path", "type": "String", "direction": "input", "required": True},
+                                     {"name": "rows", "type": "Number", "direction": "output"}],
+                       "steps": [{"id": "s1", "action": "ooa.excel/open", "description": "o", "args": {"path": "$path"}},
+                                 {"id": "s2", "action": "ooa.excel/row_count", "description": "n", "args": {},
+                                  "out": {"count": "rows"}}]})
+    m, r = _router(_two_job_answer)
+    monkeypatch.delenv("OOA_REPAIR_CLOSE", raising=False)
+    flow, notes = r.verify(text)
+    assert flow is not None and flow["steps"][-1]["action"] == "ooa.excel/close", (flow, notes)
+    assert any("ooa.excel/close" in n for n in notes)
+    monkeypatch.setenv("OOA_REPAIR_CLOSE", "0")
+    flow, notes = r.verify(text)
+    assert flow is not None and flow["steps"][-1]["action"] == "ooa.excel/row_count"
+    monkeypatch.delenv("OOA_REPAIR_CLOSE")
+    flow, _ = r.verify(text, part=True)                                     # one part of a flow: never
+    assert flow["steps"][-1]["action"] == "ooa.excel/row_count"

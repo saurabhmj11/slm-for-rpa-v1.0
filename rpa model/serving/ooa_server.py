@@ -266,6 +266,18 @@ SPLIT_TOKENS, SPLIT_TOKENS_MAX = 40, 800   # the jobs answer re-cuts the request
 # MIN_JOB_SECONDS ends the split (the request is answered whole).
 SPLIT_SHARE = 0.75
 MIN_JOB_SECONDS = 8.0
+# Round 4 fix plan 5.1: the jobs of a split request run in fast mode (one planner + builder call), with at most one
+# retry in smart mode (self-correction) when the fast answer fails the checker or leaves a clause of the job uncovered.
+# Before, each job ran in the whole request's mode, so a long request made every job "ultra" (best-of-4, fixer rounds,
+# step builder, critic: median 13 calls, 24.5 s on a T4). Ultra still runs when the split fails (the whole answer).
+SPLIT_JOB_MODES = ("fast", "same")
+
+
+def split_job_mode():
+    """OOA_SPLIT_JOB_MODE: "fast" (default: fast, one smart retry) or "same" (each job in the request's mode, as
+    before 18 Dec)."""
+    m = os.environ.get("OOA_SPLIT_JOB_MODE", "fast")
+    return m if m in SPLIT_JOB_MODES else "fast"
 
 
 def wants_model_split(request):
@@ -756,6 +768,8 @@ class Router:
         if extra:
             flow = {**flow, "variables": list(flow.get("variables", [])) + extra}   # variables already in the user's open agent
         flow, notes = RP.repair(flow, self.cat, part=part)     # part: one part of a flow built in parts
+        if not part and os.environ.get("OOA_REPAIR_CLOSE", "1") != "0":     # serving only (round 4 fix plan 5.4)
+            RP.add_closers(flow, self.cat, notes)
         problems = R.problems(json.dumps(flow, separators=(",", ":"), ensure_ascii=False))
         problems += [f"The plan names {a} but no step of the flow uses it." for a in F.plan_coverage(plan, flow, self.cat)]
         problems += [f"The facts say {k} = {v} but no step of the flow uses it." for k, v in F.fact_coverage(facts, flow)]
@@ -1581,13 +1595,7 @@ class Router:
                     return None
                 one = copy.copy(sub)
                 one._job_deadline, one._job_hard = now + share, until - MIN_JOB_SECONDS * (left - 1)
-            r = one.run(job, assistant=False, existing=have, deadline=deadline, mode=mode)
-            tried += [dict(t, job=n) if isinstance(t, dict) else t for t in r.get("attempts") or []]
-            agents += [dict(a, job=n) for a in r.get("agents") or [] if isinstance(a, dict)]
-            try:
-                flow = json.loads(r["flow"]) if r.get("verified") else None
-            except Exception:
-                flow = None
+            r, flow = self._split_job(one, job, have, deadline, mode, tried, agents, n)
             if not isinstance(flow, dict):
                 if log is not None:
                     log.extend(tried)
@@ -1616,6 +1624,38 @@ class Router:
         res["split"] = jobs
         res["split_tries"] = list(res.get("split_tries") or []) + [mark]    # not a generation: never in "attempts"
         return res
+
+    def _split_job(self, one, job, have, deadline, mode, tried, agents, n):
+        """One job of a split request -> (result, flow dict or None). split_job_mode "fast": the job in fast mode;
+        when that answer fails the checker or leaves a clause of the job uncovered (ooa_format.uncovered_clauses, the
+        critic's test), ONE retry in smart mode (self-correction); a verified retry is kept when it covers more of the
+        job (fewer uncovered clauses), else the fast answer stays. "same": the job in the request's mode, as before.
+        Every generation goes to tried, every agent to agents, tagged with the job number."""
+        def attempt(m):
+            r = one.run(job, assistant=False, existing=have, deadline=deadline, mode=m)
+            tried.extend(dict(t, job=n) if isinstance(t, dict) else t for t in r.get("attempts") or [])
+            agents.extend(dict(a, job=n) for a in r.get("agents") or [] if isinstance(a, dict))
+            try:
+                f = json.loads(r["flow"]) if r.get("verified") else None
+            except Exception:
+                f = None
+            return r, (f if isinstance(f, dict) else None)
+
+        def gaps(f):
+            try:
+                return len(F.uncovered_clauses(job, f, self.index))
+            except Exception:
+                return 0
+        if split_job_mode() == "same" or mode not in MODE_NAMES:
+            return attempt(mode)
+        r, flow = attempt("fast")
+        miss = gaps(flow) if flow is not None else None
+        if flow is not None and not miss:
+            return r, flow
+        r2, flow2 = attempt("smart")
+        if flow2 is not None and (flow is None or gaps(flow2) < miss):
+            return r2, flow2
+        return (r, flow) if flow is not None else (r2, flow2)
 
     def _step_run(self, request, assistant, existing, mode, until=None, log=None, moded=None):
         """The step path (Policy.step_run / OOA_STEP): the WHOLE request answered one block at a time. Each step's

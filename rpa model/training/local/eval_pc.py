@@ -498,6 +498,12 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
             parts += ["pairs_env", content_id(os.environ["OOA_SELFCHECK_PAIRS"])]
     if os.environ.get("OOA_INT8", "0") == "1":     # int8 weights (assistant/quantize.py): never mixed with float scores
         parts += ["int8", os.environ.get("OOA_INT8_HEAD", "1"), content_id(Path(rpa) / "assistant" / "quantize.py")]
+    # round 4 fix plan switches (serving/ooa_server.py): their default answers are keyed by the server's code above;
+    # a run with one turned the other way never reuses those scores
+    if os.environ.get("OOA_SPLIT_JOB_MODE", "fast") not in ("", "fast"):
+        parts += ["split_job_mode", os.environ["OOA_SPLIT_JOB_MODE"]]
+    if os.environ.get("OOA_REPAIR_CLOSE", "1") == "0":
+        parts += ["repair_close", "0"]
     if os.environ.get("OOA_LOOKUP", "") not in ("", "0"):     # copy decoding (assistant/constrained.py): kept apart
         parts += ["lookup", os.environ.get("OOA_LOOKUP"), os.environ.get("OOA_LOOKUP_K", "")]
     if MODE:                                 # scores in a mode (the app's) never mix with the old no-mode scores

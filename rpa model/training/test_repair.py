@@ -1,5 +1,5 @@
 """Tests for repair.py. Run: python test_repair.py"""
-import json, os, sys
+import copy, json, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import repair
@@ -103,6 +103,29 @@ def test_open_and_save_added_inside_switch_case_and_state():
     assert [s["action"] for s in case] == ["ooa.excel/open", "ooa.excel/row_count"], case
     assert [s["action"] for s in f["steps"]][-1] == "ooa.word/save", f["steps"]     # the save goes at the end of the flow
     assert any("ooa.excel/open" in n for n in notes) and any("ooa.word/save" in n for n in notes), notes
+
+
+
+def test_add_closers_ends_sessions_where_they_started_and_only_at_serving():
+    loop = [{"id": "l", "action": "core/loop", "args": {"items": "$files", "as": "f"},
+             "children": [{"id": "o", "action": "ooa.excel/open", "args": {"path": "$f", "session": "wb"}},
+                          {"id": "r", "action": "ooa.excel/read_range", "args": {"session": "wb"}}]},
+            {"id": "c", "action": "ooa.email/connect", "args": {}},
+            {"id": "m", "action": "ooa.email/send", "args": {}}]
+    f = {"steps": copy.deepcopy(loop)}
+    notes = repair.add_closers(f, CAT)
+    assert f["steps"][0]["children"][-1] == {"id": "end_excel", "action": "ooa.excel/close",
+                                             "description": CAT["ooa.excel/close"]["description"][:140].rstrip("."),
+                                             "args": {"session": "wb"}}                # inside the loop, same session
+    assert f["steps"][-1]["action"] == "ooa.email/disconnect" and len(notes) == 2
+    again = copy.deepcopy(f)
+    assert repair.add_closers(again, CAT) == [] and again == f                          # nothing twice
+    closed = {"steps": [{"id": "a", "action": "ooa.excel/open", "args": {}},
+                        {"id": "b", "action": "ooa.excel/close", "args": {}}]}
+    assert repair.add_closers(closed, CAT) == [] and len(closed["steps"]) == 2
+    # repair() itself (training data, rewards) never adds them: only the server calls add_closers
+    f2, _ = repair.repair({"variables": [], "steps": copy.deepcopy(loop)}, CAT)
+    assert not any(s.get("action") in ("ooa.excel/close", "ooa.email/disconnect") for s in repair.walk(f2["steps"]))
 
 
 if __name__ == "__main__":
