@@ -181,15 +181,20 @@ CLOSE_OPENS = {"ooa.excel": ({"ooa.excel/open", "ooa.excel/create_workbook"}, "o
 
 def add_closers(flow, cat, notes=None):
     """SERVING ONLY (Router.verify, not the training generators): a session the flow starts and never ends gets its
-    ending step, at the end of the same step list as the step that started it (inside a loop when it was opened in the
-    loop): every <toolkit>/connect without a <toolkit>/disconnect, and Excel / Word / PowerPoint open or create without
-    a close. One ending per session name the starting steps give (args.session), else one with no args. Nothing is
-    added when the flow already ends that toolkit anywhere, or the catalog has no ending action. Returns notes."""
+    ending step: every <toolkit>/connect without a <toolkit>/disconnect, and Excel / Word / PowerPoint open or create
+    without a close. The ending goes at the end of the step list that holds the starting step (inside a loop when it
+    was opened in the loop), and only when no step of that toolkit is used outside that list (a session opened in one
+    branch and used after it is left alone: closing it in the branch would end it too early). One ending per session:
+    a session name equal to the catalog's default is the default session. Nothing is added when the flow (main steps,
+    subflows or onError) already ends that toolkit anywhere, or the catalog has no ending action. Returns notes."""
     notes = [] if notes is None else notes
-    steps = flow.get("steps")
-    if not isinstance(steps, list):
+    tops = [flow.get("steps")] + [sf.get("steps") for sf in flow.get("subflows") or [] if isinstance(sf, dict)]
+    if isinstance(flow.get("onError"), dict):
+        tops.append(flow["onError"].get("steps"))
+    tops = [t for t in tops if isinstance(t, list)]
+    if not tops:
         return notes
-    flat = list(walk(steps))
+    flat = [n for t in tops for n in walk(t)]
     acts = {n.get("action") for n in flat if isinstance(n.get("action"), str)}
     pairs = {}
     for a in acts:
@@ -201,6 +206,12 @@ def add_closers(flow, cat, notes=None):
             pairs[t] = (opens, close)
     used = {s.get("id") for s in flat}
 
+    def default_session(action):
+        for i in (cat.get(action) or {}).get("inputs") or []:
+            if i.get("name") == "session":
+                return i.get("default")
+        return None
+
     def visit(nodes):
         if not isinstance(nodes, list):
             return
@@ -208,16 +219,22 @@ def add_closers(flow, cat, notes=None):
             if isinstance(n, dict):
                 for b in bodies(n):
                     visit(b)
+        inside = {id(x) for x in walk(nodes)}
         for t, (opens, close) in pairs.items():
             if close not in cat or close in acts:
                 continue
             starts = [n for n in nodes if isinstance(n, dict) and n.get("action") in opens]
             if not starts:
                 continue
+            if any(id(x) not in inside and isinstance(x.get("action"), str) and x["action"].startswith(t + "/")
+                   for x in flat):
+                continue                       # the session is used outside this list: ending it here is too early
             sessions = []
             for n in starts:
                 sess = (n.get("args") or {}).get("session") if isinstance(n.get("args"), dict) else None
-                key = sess if isinstance(sess, str) and sess.strip() else None
+                key = sess.strip() if isinstance(sess, str) and sess.strip() else None
+                if key is not None and key == default_session(n.get("action")):
+                    key = None                 # the default session named: the same as not naming it
                 if key not in sessions:
                     sessions.append(key)
             for sess in sessions:
@@ -230,7 +247,8 @@ def add_closers(flow, cat, notes=None):
                               "description": cat[close]["description"][:140].rstrip("."),
                               "args": {"session": sess} if sess else {}})
                 notes.append(f"added the missing {close} step (the {t.split('.')[-1]} session was never ended)")
-    visit(steps)
+    for top in tops:
+        visit(top)
     return notes
 
 

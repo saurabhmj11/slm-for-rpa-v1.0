@@ -279,10 +279,14 @@ SPLIT_JOB_MODES = ("fast", "same")
 # job's own result); a phrase that names an earlier thing counts anywhere
 _REFERS_BACK = re.compile(r"^(?:\S+\s+){0,3}(?:it|its|them|their|those|these|uska|usko|unka|unko|unke|unhe|inhe|inka|"
                           r"inko|isko|isse|ye|yeh|wahi)\b", re.I)
-_REFERS_BACK_ANY = re.compile(r"\b(?:that file|this file|those files|these files|that one|the same file|the results?|"
-                              r"the output)\b", re.I)
+_REFERS_BACK_ANY = re.compile(r"^(?:\S+\s+){0,3}(?:that file|this file|those files|these files|that one|the same file|"
+                              r"the results?|the output)\b", re.I)   # near the start too: later it is the job's own
 _GENERIC_NAME_WORDS = {"file", "path", "folder", "name", "value", "text", "input", "output", "item", "the", "and",
                        "new", "old", "data", "info",
+                       # the words of common output names (row_count, table, files ...): nearly every data job says
+                       # them about its own data, so they never pick an earlier variable on their own
+                       "row", "rows", "table", "count", "list", "status", "result", "results", "record", "records",
+                       "items", "total", "files", "lines", "line", "number",
                        # a file format names the kind of file, not an earlier result ("read orders.csv" vs out_csv)
                        "csv", "xlsx", "xls", "xlsm", "json", "pdf", "txt", "xml", "docx", "doc", "excel", "word", "zip"}
 
@@ -1517,7 +1521,7 @@ class Router:
         t0 = time.time()
         chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
                                    has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
-        calls, notes, end = [], [], None
+        calls, notes, end, partial_res = [], [], None, None
         if not self._in_split and step_on(self.policy, self):
             taken = wants_steps(request) and not F.ask_first(request, has_variables=bool(existing))
             res = None
@@ -1526,9 +1530,15 @@ class Router:
                 until = t0 + SPLIT_SHARE * (end - t0) if end is not None else None
                 res = self._step_run(request, assistant, existing, mode, until=until, log=notes, moded=(chosen, why))
                 last = notes[-1] if notes and isinstance(notes[-1], dict) else {}
-                step_log(request, {"ok": True, **res["step"]} if res is not None else
+                partial = res is not None and bool(res["step"].get("partial"))
+                # a partial build is not the step path answering the request (round 3 counts it as a fallback)
+                step_log(request, {"ok": not partial, **res["step"]} if res is not None else
                          {"ok": False, "ended": last.get("ended") or "failed", "blocks": last.get("blocks", 0),
                           "why": last.get("why")})
+                if partial and not step_only():
+                    # the verified blocks are kept only for when the split path and the whole answer both fail:
+                    # returned now, they would drop the request's later clauses without the other paths trying
+                    partial_res, res = res, None
             elif step_only():
                 step_log(request, {"ok": False, "ended": "not taken", "blocks": 0,
                                    "why": "the step path does not take this request"})
@@ -1545,12 +1555,25 @@ class Router:
             res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes, (chosen, why))
             if res is not None:
                 return res
+        if partial_res is not None and end is None and step_on(self.policy, self):
+            end = self.split_budget(chosen, deadline, t0)
         r = copy.copy(self)
         r.policy, r.default_mode, r._agents = self.policy.for_mode(chosen), None, []
         r._mode = {"mode": chosen, "asked": mode, "why": why}
         if (calls or notes) and end is not None:   # the split spent time: the whole answer keeps to the request's limit
             r._job_deadline = r._job_hard = end
         res = r._run(request, system, assistant, existing, full_user, deadline)
+        if partial_res is not None and not res.get("verified") and not res.get("question"):
+            # neither the split path nor the whole answer built it: the step path's verified blocks, said to be partial
+            try:
+                left = F.uncovered_clauses(request, json.loads(partial_res["flow"]), self.index)
+            except Exception:
+                left = []
+            note = (f"Only {partial_res['step']['blocks']} part(s) of this request could be built"
+                    + (": still to do: " + "; ".join(left[:4]) if left else "") + ".")
+            partial_res["warnings"] = list(partial_res.get("warnings") or []) + [note]
+            partial_res["split_tries"] = list(partial_res.get("split_tries") or []) + list(notes)
+            return partial_res
         if calls:
             res["attempts"] = calls + list(res.get("attempts") or [])
         if notes:
@@ -1648,8 +1671,14 @@ class Router:
                 # another recipient): renamed, so merge_flows does not make both jobs share one variable
                 taken = {v.get("name") for v in made} | {v.get("name") for v in given}
                 shown = {v.get("name") for v in have}
+                made_dir = {v.get("name"): v.get("direction") for v in made}
                 for v in list(flow.get("variables") or []):
                     old = v.get("name") if isinstance(v, dict) else None
+                    # an INPUT named like something an earlier job MADE is this job reading that result (a back
+                    # reference vars_for_job did not recognise, e.g. "email the paid rows"): kept, so it links
+                    if old and old in made_dir and v.get("direction") == "input" \
+                            and made_dir[old] in ("local", "output", "in_out"):
+                        continue
                     if old and old in taken and old not in shown:
                         k, new = 2, f"{old}_{n}"
                         while new in taken or any(x.get("name") == new for x in flow.get("variables") or []):
@@ -1701,19 +1730,22 @@ class Router:
                 f = None
             return r, (f if isinstance(f, dict) else None)
 
-        def gaps(f):
-            try:
-                return len(F.uncovered_clauses(job, f, self.index))
+        def gaps(f, res):
+            try:                                     # as the critic: the plan's own lines count as covering
+                return len(F.uncovered_clauses(job, f, self.index, plan=res.get("plan")))
             except Exception:
                 return 0
         if split_job_mode() == "same" or mode not in MODE_NAMES:
             return attempt(mode)
         r, flow = attempt("fast")
-        miss = gaps(flow) if flow is not None else None
+        miss = gaps(flow, r) if flow is not None else None
         if flow is not None and not miss:
             return r, flow
+        dl = getattr(one, "_job_deadline", None)
+        if dl is not None and time.time() >= dl:    # the job's time share is used: the retry would take the next job's
+            return r, flow
         r2, flow2 = attempt("smart")
-        if flow2 is not None and (flow is None or gaps(flow2) < miss):
+        if flow2 is not None and (flow is None or gaps(flow2, r2) < miss):
             return r2, flow2
         return (r, flow) if flow is not None else (r2, flow2)
 
@@ -2392,8 +2424,10 @@ def cacheable(code, ooa):
     if code != 200 or not isinstance(ooa, dict):
         return False
     result = ooa.get("result") if isinstance(ooa.get("result"), dict) else {}
+    step = ooa.get("step") if isinstance(ooa.get("step"), dict) else {}
     return (ooa.get("verified") is True and result.get("status") == "flow" and not ooa.get("error")
-            and not ooa.get("question") and not _ran_out(ooa))
+            and not ooa.get("question") and not _ran_out(ooa)
+            and not step.get("partial"))          # only some parts built: the next ask may build them all
 
 
 class AnswerCache:

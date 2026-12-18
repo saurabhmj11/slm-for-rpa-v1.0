@@ -530,3 +530,44 @@ def test_a_job_s_own_input_with_an_earlier_name_is_renamed_not_shared(monkeypatc
     assert "path" in names and "path_2" in names, names
     reads = [s["args"]["path"] for s in flow["steps"] if s["action"] == "ooa.file/read_text"]
     assert reads == ["$path$", "$path_2$"], reads
+
+
+# -- the 18 Dec review's fixes ----------------------------------------------------------------------------------------
+def test_a_dependent_job_s_input_named_like_an_earlier_result_links_to_it(monkeypatch):
+    """'Email the paid rows ...' is not recognised as a back-reference; its input `table` must still read job 1's
+    `table` (relinked), not become a new unconnected input table_2."""
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_VARS", raising=False)
+    A = {"kind": "TaskBot", "id": "a", "name": "a",
+         "variables": [{"name": "csv_path", "type": "String", "direction": "input", "required": True},
+                       {"name": "table", "type": "Table", "direction": "output"}],
+         "steps": [{"id": "s1", "action": "ooa.csv/read", "description": "r", "args": {"path": "$csv_path"},
+                    "out": {"table": "table"}}]}
+    B = {"kind": "TaskBot", "id": "b", "name": "b",
+         "variables": [{"name": "table", "type": "Table", "direction": "input", "required": True}],
+         "steps": [{"id": "s1", "action": "ooa.email/send", "description": "m",
+                    "args": {"to": "finance@x.com", "subject": "paid", "body": "${table}"}}]}
+
+    def answer(req, prompt, attempt):
+        return plan_answer(A if req.lower().startswith("read") else B)
+    m, r = _router(answer)
+    res = r.run("Read orders.csv and keep the Paid rows. Then email the paid rows to finance@x.com.", mode="fast")
+    assert res["verified"] and res.get("split"), res
+    flow = json.loads(res["flow"])
+    assert [v["name"] for v in flow["variables"]].count("table") == 1
+    assert not any(v["name"].startswith("table_") for v in flow["variables"])
+    assert "$table$" in json.dumps(flow["steps"][-1]["args"])
+
+
+def test_back_references_only_near_the_start_and_common_output_words_do_not_count():
+    made = [{"name": "row_count"}, {"name": "table"}, {"name": "result"}]
+    assert S.vars_for_job("Clean up the tickets csv: dedupe on Ticket ID and save the result to a csv file.", made) == []
+    assert S.vars_for_job("Keep only rows where Region is West and save the sales table.", made) == []
+    assert S.vars_for_job("Save the result as report.csv in Reports.", made) == made        # at the start: refers back
+
+
+def test_a_partial_step_build_is_kept_only_when_the_other_paths_fail():
+    """Outside OOA_STEP_ONLY, the step path's partial build is a fallback: the split path / whole answer go first."""
+    res_ok = {"verified": True, "flow": "{}", "step": {"blocks": 1, "ended": "block 2 failed", "partial": True}}
+    assert S.cacheable(200, {**res_ok, "result": {"status": "flow"}}) is False                 # never cached
+    assert S.cacheable(200, {"verified": True, "result": {"status": "flow"}}) is True

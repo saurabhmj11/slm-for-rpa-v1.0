@@ -128,6 +128,20 @@ def test_add_closers_ends_sessions_where_they_started_and_only_at_serving():
     assert not any(s.get("action") in ("ooa.excel/close", "ooa.email/disconnect") for s in repair.walk(f2["steps"]))
 
 
+
+def test_add_closers_leaves_a_session_used_outside_its_branch_and_counts_the_default_session_once():
+    branch = {"steps": [{"id": "i", "action": "core/if", "args": {"condition": "$x"},
+                         "children": [{"id": "o", "action": "ooa.excel/open", "args": {"path": "$p"}}]},
+                        {"id": "r", "action": "ooa.excel/row_count", "args": {}}]}
+    assert repair.add_closers(branch, CAT) == []                     # closing in the branch would end it too early
+    named = {"steps": [{"id": "a", "action": "ooa.excel/open", "args": {"path": "$p", "session": "excel"}},
+                       {"id": "b", "action": "ooa.excel/open", "args": {"path": "$q"}}]}
+    assert len(repair.add_closers(named, CAT)) == 1                  # "excel" is the default session: one close
+    sub = {"steps": [{"id": "a", "action": "ooa.excel/open", "args": {"path": "$p"}}],
+           "subflows": [{"name": "x", "steps": [{"id": "c", "action": "ooa.excel/close", "args": {}}]}]}
+    assert repair.add_closers(sub, CAT) == []                        # closed in a subflow already
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
