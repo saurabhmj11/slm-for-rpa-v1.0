@@ -115,6 +115,23 @@ def _name_set(names, vocab=()):
     return out
 
 
+_NAMES_RX = {}
+
+
+def _names_rx(names):
+    """One pattern for a set of author names (longest first, whole words), built once per set: a pattern per name
+    per row made a 30,000-row run with 5,000 authors take hours."""
+    if not names:
+        return None
+    rx = _NAMES_RX.get(names)
+    if rx is None:
+        alt = "|".join(re.escape(n) for n in sorted(names, key=lambda n: (-len(n), n)))
+        rx = _NAMES_RX[names] = re.compile(r"(?<![\w@])(?:" + alt + r")(?!\w)")
+        if len(_NAMES_RX) > 8:
+            _NAMES_RX.pop(next(iter(_NAMES_RX)))
+    return rx
+
+
 def scrub(text, names=(), vocab=()):
     """(text with personal data replaced by placeholders, sorted list of placeholder kinds used)."""
     kinds = set()
@@ -145,8 +162,9 @@ def scrub(text, names=(), vocab=()):
         return "<PHONE>"
     t = PHONE.sub(phone, t)
 
-    for n in sorted(names if isinstance(names, set) else _name_set(names, vocab), key=len, reverse=True):     # source author names never stay in a request
-        t = sub(re.compile(r"(?<![\w@])" + re.escape(n) + r"(?!\w)"), "<NAME>", "NAME", t)
+    rx = _names_rx(frozenset(names if isinstance(names, set) else _name_set(names, vocab)))
+    if rx is not None:                            # source author names never stay in a request
+        t = sub(rx, "<NAME>", "NAME", t)
 
     def named(m, keep, word, strict=False):
         if not namey(m.group(word), strict):
