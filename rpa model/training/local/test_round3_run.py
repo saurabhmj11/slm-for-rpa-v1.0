@@ -1354,3 +1354,15 @@ def test_code_check_scores_the_new_serving_code_only_and_a_second_run_reuses_it(
         assert run(root, kit, again, "--code-check")[0] == 0
         assert not any(c[0].endswith(("score_split.py", "eval_pc.py")) or
                        (c[0].endswith("round3_suite.py") and c[1] == "score") for c in again.calls), again.calls
+
+
+def test_code_check_id_covers_every_file_an_answer_depends_on():
+    import round3_suite as S
+    assert set(S.ANSWER_CODE) <= set(R.SERVING_CODE)
+    with tempfile.TemporaryDirectory() as t:
+        for rel in R.SERVING_CODE:
+            (Path(t) / rel).parent.mkdir(parents=True, exist_ok=True)
+            (Path(t) / rel).write_text("x", encoding="utf-8")
+        before = R.serving_code_id(t)
+        (Path(t) / "assistant/model_backend.py").write_text("y", encoding="utf-8")
+        assert R.serving_code_id(t) != before

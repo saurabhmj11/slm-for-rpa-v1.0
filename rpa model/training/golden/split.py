@@ -191,7 +191,9 @@ def paraphrase_bank(train_reqs, verified_by_id, index, blocked=()):
         if len(bank[a]) >= PHRASES_PER_ACTION:
             continue
         bank[a].append(p)
-        sources[a].append(dict(phrase=p, **prov[(a, p)][0], also=len(prov[(a, p)]) - 1))
+        first = dict(prov[(a, p)][0])
+        first["license_sa"] = any(x["license_sa"] for x in prov[(a, p)])   # share-alike when ANY source is
+        sources[a].append(dict(phrase=p, **first, also=len(prov[(a, p)]) - 1))
     return dict(bank), dict(sources), shared
 
 

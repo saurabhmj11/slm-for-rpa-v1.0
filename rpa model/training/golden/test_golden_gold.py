@@ -248,6 +248,11 @@ def test_db_question_uses_the_source_sql():
     q = [s for s in got["flow"]["steps"] if s["action"] == "ooa.database/query"][0]
     assert q["args"]["sql"] == "SELECT count(*) FROM head WHERE age > 56"
     assert L.must_of(got["flow"]) == M.DB_SHAPE
+    # SQL the personal-data rule would rewrite (a long number, a name) is never made gold with a changed query
+    for sql in ("SELECT * FROM card WHERE card_number = 4560596484842",
+                "SELECT * FROM people WHERE name = 'Mr Smith'"):
+        if M.X.scrub(sql)[0] != sql:
+            assert M.db_flow(req, {"query": sql, "db_id": "d"}, pool) is None, sql
 
 
 def test_map_one_routes_unmatched_requests_to_review():

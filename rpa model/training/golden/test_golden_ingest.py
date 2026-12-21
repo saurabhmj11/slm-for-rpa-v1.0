@@ -279,6 +279,22 @@ def test_massive_labels_and_eval_split(tmp_path):
     assert all(r["split"] == "unknown" and r["eval_only"] for r in kept)
 
 
+def test_logicapps_ai_words_match_whole_words_only(tmp_path):
+    rows = [{"path": "blob-to-sharepoint/default", "title": "Copy new blobs from Azure Blob Storage to SharePoint",
+             "summary": "Average the order totals and keep the paragraph text."},
+            {"path": "rag-chat/default", "title": "RAG chat", "summary": "Answer with an LLM agent."}]
+    kept, rep = clean_rows(tmp_path, "logicapps_templates", {"s.jsonl": ("", rows)})
+    assert [r["src_id"] for r in kept] == ["blob-to-sharepoint/default"]
+    assert H.word_in("ai-", "use ai-search here") and not H.word_in("rag", "storage") and H.word_in("rag", "a rag app")
+
+
+def test_pnp_unknown_date_is_dropped(tmp_path):
+    m = {"name": "nodate", "title": "nodate", "shortDescription": "Send a weekly email with the list",
+         "url": "https://github.com/pnp/powerautomate-samples/tree/main/samples/nodate", "authors": [{"name": "A"}]}
+    kept, rep = clean_rows(tmp_path, "pnp_powerautomate", {"samples.json": ("", [m])})
+    assert kept == [] and rep["dropped"] == {"created_date_unknown": 1}
+
+
 def test_pnp_created_before_cutoff(tmp_path):
     meta = lambda n, d: {"name": n, "title": n, "shortDescription": f"Send a weekly email with the {n} list",
                          "url": f"https://github.com/pnp/powerautomate-samples/tree/main/samples/{n}",

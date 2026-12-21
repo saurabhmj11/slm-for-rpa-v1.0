@@ -225,6 +225,21 @@ def test_a_broken_cache_never_fails_a_request():
     assert code == 200 and out["ooa"]["verified"]
 
 
+def test_a_request_that_waited_behind_the_same_request_gets_its_answer():
+    """The PC app asks the cache before the model wait (cached_reply) and then calls chat_completion(looked=True):
+    an identical request answered during the wait is returned from the cache, not answered again, and the one
+    request counts one miss."""
+    m = counting()
+    r = TL.router(m)
+    body = {"messages": [{"role": "user", "content": TL.CSV_REQ}]}
+    assert S.cached_reply(r, body) is None               # missed before the wait ...
+    code, first = ask(r, TL.CSV_REQ)                     # ... while the first request is answered
+    calls, c = len(m.prompts), S.answer_cache(r)
+    misses = c.misses
+    code, again = S.chat_completion(r, body, looked=True)
+    assert code == 200 and again["ooa"].get("cached") and len(m.prompts) == calls and c.misses == misses
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
 

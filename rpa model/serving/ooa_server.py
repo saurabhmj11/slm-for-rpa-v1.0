@@ -2508,12 +2508,13 @@ class AnswerCache:
         except OSError:
             pass
 
-    def get(self, key):
-        """A copy of the cached response, or None."""
+    def get(self, key, count_miss=True):
+        """A copy of the cached response, or None. count_miss False: a second look after an already counted miss
+        (a request that waited behind the same request's answer), so one request is never two misses."""
         with self.lock:
             got = self.items.get(key)
             if got is None:
-                self.misses += 1
+                self.misses += 1 if count_miss else 0
                 return None
             self.items.move_to_end(key)
             self.hits += 1
@@ -2626,7 +2627,8 @@ def chat_completion(router, body, count_tokens=None, version=None, deadline=None
     deadline: time.time() after which no further retry attempt starts (see Router.run).
     mode_header: the X-OOA-Mode header's value; the mode comes from request_mode (body "mode", the header, the
     model name), else the router's default. The reply's "model" is the name asked for when it is one of ours.
-    looked: the caller already asked the cache (cached_reply) and missed: only the store after the answer is done."""
+    looked: the caller already asked the cache (cached_reply) and missed before waiting for the model: the cache is
+    asked again (an identical request answered during the wait is returned), its miss not counted twice."""
     quick = quick_reply(body, count_tokens, version)
     if quick is not None:
         return quick
@@ -2641,7 +2643,8 @@ def chat_completion(router, body, count_tokens=None, version=None, deadline=None
             ep = cache.epoch(request)
             key = cache_key(router, _cached_stamp(router), request, system, assistant, existing, full_user, mode,
                             version)
-            hit = None if looked else cache.get(key)
+            hit = cache.get(key, count_miss=not looked)   # looked: missed before the wait; the same request
+            #                                               answered meanwhile is in the cache now
         except Exception:
             key = hit = None
         if hit is not None:

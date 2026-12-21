@@ -519,12 +519,11 @@ class NanochatLocal:
         return (txt[t] if txt is not None and txt[t] else None) or self.tok.decode([t])
 
     def token_budget(self, prompt_ids, max_tokens):
-        """max_tokens, cut so prompt + answer stay inside the model's window (when known). The window cut never leaves
-        less than MIN_ANSWER, but the floor only applies to that cut: a caller's own smaller max_tokens is kept
-        (the split task asks for 40 + 2 per word)."""
+        """max_tokens, cut so prompt + answer stay inside the model's window (when known), never under MIN_ANSWER.
+        The floor also raises a caller's smaller max_tokens (the split task's 40 + 2 per word): every round-3 score
+        was measured that way, and a short cap can cut a job list full of long paths mid-line."""
         if self.sequence_len:
-            left = self.sequence_len - len(prompt_ids) - 1
-            return min(max_tokens, max(MIN_ANSWER, left))
+            return max(MIN_ANSWER, min(max_tokens, self.sequence_len - len(prompt_ids) - 1))
         return max_tokens
 
     def _run(self, text, max_tokens, temperature, seed, guard=None, on_token=None, attempt=0, flow=False, on_plan=None,
@@ -701,8 +700,8 @@ class NanochatLocal:
     def generate_text(self, prompt, max_tokens=200, prefix=None, temperature=0.0, seed=1000, deadline=None):
         """Free text for a task that is not a flow (the split task: "Jobs: ..."). The flow=False path of _run, so the
         'not a flow' stop never fires and the catalog lock never opens (it needs "{" or "Flow:"); the answer ends at
-        <|assistant_end|>. The window cut (token_budget) still applies (it never cuts below MIN_ANSWER, and never
-        raises a smaller max_tokens). prefix: the
+        <|assistant_end|>. The window cut (token_budget) still applies (it never leaves under MIN_ANSWER, a smaller
+        max_tokens included). prefix: the
         answer's given start; the text returned starts with it. temperature 0.0 picks the most likely token.
         deadline: time.time() at which decoding stops (stop "time"): the token cap alone does not bound the time, and
         the server must keep a split request inside its own limit."""

@@ -271,7 +271,11 @@ def argv_split(minutes, workers, out, oracle=False):
         ["--minutes", str(minutes), "--threads", str(max(2, workers)), "--out", out]
 
 
-SERVING_CODE = ("serving/ooa_server.py", "serving/request_split.py", "training/repair.py")
+# the code a served answer depends on: the server, the splitter, repair, and round3_suite.ANSWER_CODE (decoding,
+# format, reward, step builder); kept in step with that list by test_round3_run
+SERVING_CODE = ("serving/ooa_server.py", "serving/request_split.py", "training/repair.py",
+                "serving/step_builder.py", "serving/flow_graph.py", "training/ooa_format.py", "training/ooa_reward.py",
+                "assistant/constrained.py", "assistant/model_backend.py", "assistant/quantize.py")
 
 
 def serving_code_id(rpa):

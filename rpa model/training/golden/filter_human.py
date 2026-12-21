@@ -41,6 +41,14 @@ TAG_RX = re.compile(r"<[^>]+>")
 WS = re.compile(r"\s+")
 
 
+
+def word_in(word, text):
+    """word (lowercase) in text as a whole word or phrase: 'rag' matches 'RAG pipeline', never 'storage' or
+    'average'. A keyword ending in a non-letter ('ai-') needs only its start on a word boundary."""
+    import re
+    end = "" if not word[-1:].isalnum() else r"(?![a-z0-9])"
+    return re.search(r"(?<![a-z0-9])" + re.escape(word) + end, text) is not None
+
 def strip_html(s, limit=None):
     t = WS.sub(" ", html.unescape(TAG_RX.sub(" ", s or ""))).strip()
     return t[:limit] if limit else t
@@ -388,9 +396,13 @@ def apply_filters(sid, cfg, cutoff, items, keep_unknown_edit=False):
             elif m.get("last_edit") and not before(m["last_edit"], cutoff):
                 why["se_edited_after_cutoff"] += 1
                 continue
-        if f.get("created_before") and r["created"] and not before(r["created"], str(f["created_before"])):
-            why["created_after_cutoff"] += 1
-            continue
+        if f.get("created_before"):              # an unknown date is not known to be before the AI era: dropped,
+            if not r["created"]:                 # as the Stack Exchange rule drops an unknown edit date
+                why["created_date_unknown"] += 1
+                continue
+            if not before(r["created"], str(f["created_before"])):
+                why["created_after_cutoff"] += 1
+                continue
         if f.get("tags_any") and m.get("tags") is not None:
             if not set(t.lower() for t in m["tags"]) & set(f["tags_any"]):
                 why["se_tags_off_topic"] += 1
@@ -420,7 +432,7 @@ def apply_filters(sid, cfg, cutoff, items, keep_unknown_edit=False):
         if f.get("mslearn_drop_ai_usage") and m.get("ai_usage") is not None:
             why["mslearn_ai_usage_tag"] += 1
             continue
-        if f.get("logicapps_drop_ai") and any(w in m.get("blob", "") for w in f["logicapps_drop_ai"]):
+        if f.get("logicapps_drop_ai") and any(word_in(w, m.get("blob", "")) for w in f["logicapps_drop_ai"]):
             why["logicapps_ai_template"] += 1
             continue
         if f.get("require_pinned_revision") and m.get("revision") != cfg["revision"]:

@@ -373,7 +373,8 @@ def db_flow(req, extra, pool):
     sql = str((extra or {}).get("query") or "").strip()
     if not sql:
         return None
-    sql = X.scrub(sql)[0]                       # the same personal-data rule as the request text
+    if X.scrub(sql)[0] != sql:                  # the personal-data rule would rewrite the SQL (numbers, names
+        return None                             # into <PHONE> / <NAME>): a changed query is never gold
     base = next((r for r in pool.recs if L.must_of(r["flow"]) == DB_SHAPE), None) or \
         next((r for r in pool.recs if set(DB_SHAPE) <= set(L.must_of(r["flow"]))), None)
     if base is None:

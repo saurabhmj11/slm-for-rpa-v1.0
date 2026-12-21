@@ -352,5 +352,6 @@ def stable_frac(key, salt="golden"):
 def default_paths():
     import os
     cat = os.environ.get("OOA_CATALOG") or str(C.REPO / "data" / "catalog" / "catalog.jsonl")
-    schema = os.environ.get("OOA_SCHEMA") or str(C.REPO / "platform" / "contracts" / "flow-schema" / "flow.v1.json")
+    plat = os.environ.get("OOA_PLATFORM") or str(C.REPO / "platform")
+    schema = os.environ.get("OOA_SCHEMA") or str(Path(plat) / "contracts" / "flow-schema" / "flow.v1.json")
     return cat, schema
