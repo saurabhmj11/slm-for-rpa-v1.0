@@ -56,7 +56,7 @@ def http_get(url, timeout=60, tries=3):
                 break
         except Exception as e:  # network down, proxy refusal, timeout
             last = e
-        time.sleep(min(8, 1.5 * (i + 1)))
+        time.sleep(min(30, 1.5 * 2 ** i))
     raise FetchError(f"{url}: {last}")
 
 
@@ -97,7 +97,13 @@ def fetch_hf_rows(sid, cfg, dest, limit, timeout):
     while len(rows) < limit:
         q = urllib.parse.urlencode(dict(dataset=f["dataset"], config=f["config"], split=f["split"], offset=off,
                                         length=min(100, limit - len(rows))))
-        page = http_json(f"{ROWS_API}?{q}", timeout=timeout)
+        try:                                 # the rows server rate-limits long runs: more tries, longer waits
+            page = http_json(f"{ROWS_API}?{q}", timeout=timeout, tries=6)
+        except FetchError as e:
+            if not rows:
+                raise
+            note = (note + "; " if note else "") + f"partial: stopped at row {off} ({e})"[:300]
+            break                            # keep the rows already fetched: a late page never loses them
         got = page.get("rows") or []
         if not got:
             break

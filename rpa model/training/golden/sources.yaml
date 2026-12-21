@@ -29,7 +29,7 @@ sources:
       tagged: ["uipath", "power-automate", "openpyxl", "pdfplumber", "excel;vba"]
       todate: 1669766400            # 2022-11-30T00:00:00Z
       pagesize: 100
-      max_pages: 3
+      max_pages: 10                 # 5 tags x 10 pages = 50 calls (the keyless API allows 300 a day)
     reader: se_api
     filters:
       se_cutoff: true
@@ -55,7 +55,7 @@ sources:
       dataset: HuggingFaceTB/stackexchange_2025_md
       config: superuser.com
       split: train
-      limit: 3000
+      limit: 20000                  # Super User questions; the date and relevance filters cut most
       drop_columns: ["Answers", "Comments", "ThreadText", "Body"]
     reader: se_dump
     filters:
@@ -139,7 +139,7 @@ sources:
       dataset: xlangai/spider
       config: spider
       split: train
-      limit: 3000
+      limit: 7000                   # the whole train split (7,000 questions)
       drop_columns: ["query_toks", "query_toks_no_value", "question_toks"]
     reader: spider
     filters: {}
