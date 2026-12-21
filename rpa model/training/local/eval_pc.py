@@ -516,6 +516,14 @@ def score_cached(rpa, label, root, cat, ex, fmt, step, rows, ids, a, platform, w
     dec = [Path(rpa) / "assistant" / "constrained.py", Path(rpa) / "assistant" / "model_backend.py"]
     if all(p.exists() for p in dec):
         parts += ["decode"] + [content_id(p) for p in dec]
+    # the server's own code and its imports (the flow format, reward, flow graph, step builder) and the step-path
+    # switches, always: before they were keyed only beside the prompt layers / a mode, so a code change or an
+    # OOA_STEP / OOA_STEP_ONLY run could reuse stale scores of the installed or start model (this rescores old caches
+    # once)
+    parts += ["server"] + [content_id(Path(rpa) / f) for f in
+                           ("training/ooa_format.py", "training/ooa_reward.py", "serving/ooa_server.py",
+                            "serving/flow_graph.py", "serving/step_builder.py")]
+    parts += ["step", os.environ.get("OOA_STEP", ""), os.environ.get("OOA_STEP_ONLY", "0")]
     # the test requests themselves: ids are positions in their files, so a changed file never reuses old scores
     parts += ["sets"] + [content_id(Path(rpa) / "eval" / f) for f, _ in SETS]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]

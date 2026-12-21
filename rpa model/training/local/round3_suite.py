@@ -53,6 +53,17 @@ stage's eval runs on the checkpoint that stage made, never on whatever happens t
         compared by selfcheck_offline.py --ultra against the same set in auto. The mode goes into the stamp and
         numbers.json ("eval_mode"), so its answers never mix with auto ones.
 
+    python training/local/round3_suite.py score ... --real-limits
+        Round 4's CPU gate (OOA_SUITE_REAL_LIMITS=1 does the same; default off): every set the server answers is
+        scored with the app's real wall-clock limits (OOA_STEADY=0) instead of steady. The thread count and device go
+        into the stamp; numbers.json adds real_limits, threads and short_median_seconds / short_p90_seconds. Then:
+            round3_gate.py stage cpu --new REAL/numbers.json --ref STEADY/numbers.json
+                                     --new-answers REAL/s289.json --ref-answers STEADY/s289.json
+
+The stamp (suite_stamp.json, suite_key) also holds the code an answer depends on (ANSWER_CODE) and every non-path
+OOA_* switch inherited from the shell (STAMP_SKIP aside): a folder scored under other code or switches is scored again
+instead of resumed into mixed answers.
+
 Two GPUs: --gpus N on score, selfcheck and run (or OOA_GPUS=N in the environment) scores every set the server
 answers (289, composed, step, oracle, wired_composed, my_requests; run: the script's eval_pc scorings) with N
 processes, one per GPU, merged into the same answer files and numbers.json (training/local/gpu_shards.py). Unset or
@@ -95,6 +106,20 @@ def _code_id(p):
 SERVING_SWITCHES = (("OOA_SPLIT_JOB_MODE", "fast"), ("OOA_SPLIT_VARS", "selective"), ("OOA_REPAIR_CLOSE", "1"),
                     ("OOA_STEP_PARTIAL", "1"))   # eval_pc OOA_EVAL_MODE (serving MODE_NAMES; none: no mode)
 GEN_BATCH = 8                    # held-out rows answered together (greedy)
+# the code an answer depends on beyond the serving files above (the server's imports, the decoding and int8 code): a
+# change rescores instead of resuming into the old answers
+ANSWER_CODE = ("serving/step_builder.py", "serving/flow_graph.py", "training/ooa_format.py", "training/ooa_reward.py",
+               "assistant/constrained.py", "assistant/model_backend.py", "assistant/quantize.py")
+# OOA_* switches that never change an answer (GPU count, training pause, the gates' and this suite's own mode
+# switches): left out of the stamp so flipping one never rescores. Every other non-path OOA_* switch counts (the
+# filter of gpu_shards.signature): a run under OOA_INT8 / OOA_LOOKUP / OOA_REFINE ... never resumes into answers made
+# without it
+STAMP_SKIP = ("OOA_GPUS", "OOA_CHUNK_PAUSE", "OOA_SUITE_REAL_LIMITS")
+STAMP_SKIP_PREFIX = ("OOA_GATE_",)
+# --real-limits / OOA_SUITE_REAL_LIMITS=1 (round 4 CPU gate, default off): the sets are scored with the app's real
+# wall-clock limits (OOA_STEADY=0) instead of steady; the stamp gets the thread count and the device, numbers.json
+# real_limits and the short requests' median / p90 seconds (round3_gate.py stage cpu)
+REAL_LIMITS_ENV = "OOA_SUITE_REAL_LIMITS"
 
 
 def _paths(rpa):
@@ -511,31 +536,81 @@ def suite_rows(rpa, eval_dir):
     return rows, comp, wc
 
 
-def score_main(a):
-    rpa = Path(a.rpa).resolve()
-    _paths(rpa)
-    E = use_pack(rpa, a.pack)
-    import score_split as SS
-    out = Path(a.out)
-    key = pack_key(a.pack) + [a.eval_dir or "-", a.my_requests or "-"]
-    seed = int(getattr(a, "seed_offset", 0) or 0)
+def stamp_switches(environ=None):
+    """The OOA_* switches an answer can depend on: every one whose value is not a path (gpu_shards.signature's
+    filter), STAMP_SKIP aside, as sorted "K=V" strings."""
+    env = os.environ if environ is None else environ
+    return [f"{k}={v}" for k, v in sorted(env.items())
+            if k.startswith("OOA_") and "/" not in v and "\\" not in v and k not in STAMP_SKIP
+            and not k.startswith(STAMP_SKIP_PREFIX)]
+
+
+def real_limits_on(a=None):
+    return bool(getattr(a, "real_limits", False)) or os.environ.get(REAL_LIMITS_ENV, "0") == "1"
+
+
+def device_name():
+    """The device the scoring processes use (a real-limits run's stamp): the GPU's name, else cpu."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda " + torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    return "cpu"
+
+
+def suite_key(rpa, pack, eval_dir=None, my_requests=None, seed=0, sc_sha=None, em=None, real=False, threads=0):
+    """The suite stamp (what a folder's answers belong to): the pack, the eval folder, the --my-requests file (index
+    4), the seed, the self-check table, the eval mode, the serving and answer code, the OOA_* switches and, for a
+    real-limits run, its thread count and device. score_main writes it; selfcheck --off-from compares it."""
+    rpa = Path(rpa)
+    key = pack_key(pack) + [eval_dir or "-", my_requests or "-"]
     if seed:                               # another steady run with other sampling seeds (plan D: 2 seeds)
         key.append(f"seed {seed}")
-    sc = getattr(a, "selfcheck", None)
-    sc_sha = None
-    if sc == "on":                         # the self-check's answers belong to its frozen table too
-        sc_sha = selfcheck_table_sha(rpa, a.pack)
-        if sc_sha is None:
-            print("NO SELF-CHECK TABLE: build it first (training/build_selfcheck_pairs.py)")
-            return 2
+    if sc_sha:                             # the self-check's answers belong to its frozen table too
         key += ["selfcheck on", sc_sha]
-    em = getattr(a, "eval_mode", None)
     if em and em != "auto":                # another serving mode (the jobs-forced-to-ultra probe): its own answers
         key.append(f"eval mode {em}")
     # the serving code and the round-4 serving switches: answers made before a change are never resumed after it
     key.append("serving " + "/".join(_code_id(rpa / f) for f in
                                      ("serving/ooa_server.py", "serving/request_split.py", "training/repair.py")))
     key += [f"{k}={os.environ[k]}" for k, dflt in SERVING_SWITCHES if os.environ.get(k, dflt) not in ("", dflt)]
+    # the rest of the code an answer depends on and every answer-changing switch inherited from the shell
+    key.append("code " + "/".join(_code_id(rpa / f) for f in ANSWER_CODE))
+    key.append("switches " + " ".join(stamp_switches()))
+    if real:                               # real wall-clock limits: the machine's speed changes the answers
+        key += ["real limits", f"threads {threads or 0}", f"device {device_name()}"]
+    return key
+
+
+def short_latency(res, ids):
+    """median / p90 seconds of the short (not composed) requests among ids (the CPU gate's numbers)."""
+    secs = sorted(float(res[i]["seconds"]) for i in ids
+                  if i in res and res[i].get("set") != COMPOSED and _isnum(res[i].get("seconds")))
+    if not secs:
+        return {}
+    return {"short_median_seconds": round(secs[(len(secs) - 1) // 2], 1),
+            "short_p90_seconds": round(secs[min(len(secs) - 1, int(0.9 * len(secs)))], 1)}
+
+
+def score_main(a):
+    rpa = Path(a.rpa).resolve()
+    _paths(rpa)
+    E = use_pack(rpa, a.pack)
+    import score_split as SS
+    out = Path(a.out)
+    seed = int(getattr(a, "seed_offset", 0) or 0)
+    sc = getattr(a, "selfcheck", None)
+    sc_sha = None
+    if sc == "on":
+        sc_sha = selfcheck_table_sha(rpa, a.pack)
+        if sc_sha is None:
+            print("NO SELF-CHECK TABLE: build it first (training/build_selfcheck_pairs.py)")
+            return 2
+    em = getattr(a, "eval_mode", None)
+    real = real_limits_on(a)
+    key = suite_key(rpa, a.pack, a.eval_dir, a.my_requests, seed, sc_sha, em, real, a.threads)
     stamp = read_json(out / "suite_stamp.json")
     if stamp != key:                       # answers of another checkpoint are never reused
         if out.exists():
@@ -545,7 +620,7 @@ def score_main(a):
         write_json(out / "suite_stamp.json", key)
     (out / "numbers.json").unlink(missing_ok=True)
     info = pack_info(a.pack)
-    steady = {"OOA_STEADY": "1", "OOA_SEED_OFFSET": str(seed)}
+    steady = {"OOA_STEADY": "0" if real else "1", "OOA_SEED_OFFSET": str(seed)}
     if sc in ("on", "off"):                # every set the server answers (score_set and the oracle's env)
         steady["OOA_SELFCHECK"] = "1" if sc == "on" else "0"
     if em and em != "auto":                # eval_pc reads it in its scoring process (MODE; part of its cache key)
@@ -563,6 +638,9 @@ def score_main(a):
             nums["selfcheck_table"] = sc_sha
     if em and em != "auto":
         nums["eval_mode"] = em
+    if real:
+        nums["real_limits"] = True
+        nums["threads"] = a.threads
     sets = a.only or ["289", "step", "oracle", "wired_jobs", "wired_composed", "split_noseq", "my_requests"]
 
     if "289" in sets:
@@ -570,6 +648,8 @@ def score_main(a):
         res, ok = score_set(E, rpa, "suite 289", a.pack, rows, out / "s289.json", a.minutes, a.retries, a.threads,
                             dict(steady, OOA_SPLIT="1", OOA_STEP="0"))
         nums.update(numbers_of(with_needed(res, rows), [r[0] for r in rows]))
+        if real:
+            nums.update(short_latency(res, [r[0] for r in rows]))
         unfinished += [] if ok else ["289"]
     if "composed" in sets and "289" in sets:
         print("\n== composed alone: in the 289 set already (not scored again)")
@@ -825,10 +905,13 @@ def selfcheck_main(a):
     if a.off_from and Path(a.off_from).is_dir():         # seed 0 off = the pack's own suite: reuse its answers
         dst = runs[0][1]
         src_key = read_json(Path(a.off_from) / "suite_stamp.json")
-        want = pack_key(a.pack) + [a.eval_dir or "-", "-"]
-        # the suite's stamp ends with its --my-requests file (or "-"): the 289 and wired-composed answers do not
-        # depend on it, so only the pack and the eval folder must match (a seed or eval mode makes the key longer)
-        same = isinstance(src_key, list) and len(src_key) == len(want) and src_key[:-1] == want[:-1]
+        # the stamp score_main writes for off_s0 (seed 0, self-check off: no table, no mode, steady)
+        want = suite_key(rpa, a.pack, a.eval_dir, None, real=real_limits_on(), threads=a.threads)
+        # the suite's stamp holds its --my-requests file (or "-") at index 4: the 289 and wired-composed answers do
+        # not depend on it, so everything else must match (pack, eval folder, code, switches; a seed or eval mode
+        # makes the key longer)
+        same = isinstance(src_key, list) and len(src_key) == len(want) and src_key[:4] + src_key[5:] == \
+            want[:4] + want[5:]
         if same and not (dst / "numbers.json").exists():
             dst.mkdir(parents=True, exist_ok=True)
             for f in ("s289.json", "wired_composed.json"):
@@ -943,6 +1026,9 @@ def build_parser():
     p.add_argument("--eval-mode", choices=EVAL_MODES, default=None,
                    help="OOA_EVAL_MODE for the sets the server answers (default auto, the app's own); ultra: every "
                         "request and every job of a split one in ultra (critic + best-of-4)")
+    p.add_argument("--real-limits", action="store_true",
+                   help=f"round-4 CPU gate ({REAL_LIMITS_ENV}=1): score with the app's real wall-clock limits "
+                        "(OOA_STEADY=0) instead of steady; default off")
     p = sub.add_parser("numbers")
     p.add_argument("--scores", nargs="+", required=True)
     p.add_argument("--out", required=True)

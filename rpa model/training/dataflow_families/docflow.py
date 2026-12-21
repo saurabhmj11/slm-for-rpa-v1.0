@@ -16,6 +16,7 @@ import re
 
 import ooa_reward as R
 from gen_targeted import pick, style, snake
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ slots
 
@@ -194,10 +195,16 @@ def writer(b, rng, table, base, kind=None, sheets=REG_SHEETS, what="it"):
             f"nayi excel workbook ki {sh} sheet me likho"
     if kind == "csv":
         pth = b.inp(base + "_csv", "The CSV file to write.", ext="csv")
-        return [b.s("ooa.csv/write", "Write the CSV", {"table": table, "path": pth, "header": True})], pth, \
+        st = [b.s("ooa.csv/write", "Write the CSV", {"table": table, "path": pth, "header": True})]
+        if FP.on():
+            return (st, pth) + FP.csv_write(rng, what)
+        return st, pth, \
             pick(rng, [f"save {what} as a CSV", f"write {what} out to a csv file", f"export {what} to a CSV"]), "csv file me save karo"
     pth = b.inp(base + "_file", "The CSV file to write.", ext="csv")
-    return [b.s("ooa.datatable/write_to_file", "Save the table as CSV", {"table": table, "path": pth, "format": "csv"})], \
+    st = [b.s("ooa.datatable/write_to_file", "Save the table as CSV", {"table": table, "path": pth, "format": "csv"})]
+    if FP.on():
+        return (st, pth) + FP.table_file(rng, tw)
+    return st, \
         pth, pick(rng, [f"save {tw} to a csv file", f"write {tw} to a file in CSV format"]), "csv file me likho"
 
 

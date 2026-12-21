@@ -22,6 +22,7 @@ No schedule wording (these flows build no trigger); folder names, words and patt
 import re
 
 from gen_targeted import DAYS, pick, style, fsnake, person
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ wording
 
@@ -558,7 +559,7 @@ def f_report_then_delete(B, rng):
         body = wrap([b.s("ooa.file/get_info", "Get the file details", {"path": X}, {"info": iv}), add])
     steps.append(b.loop("$" + L, I, body, f"For each of the {what}", "String"))
     out = rng.choice(["csv", "csv", "table_file"])
-    if out == "csv":
+    if out == "csv" or FP.on():         # one wording for both: with OOA_DISJOINT_FORMATS, csv/write (the draw is kept)
         steps.append(b.s("ooa.csv/write", "Save the report as CSV", {"table": "$" + rv, "path": "$" + rpn}))
         att = "$" + rpn
     else:

@@ -65,13 +65,15 @@ def config_env(name, threads, lookup_k):
     """The OOA_* switches of one configuration: {name: value or None (removed)}."""
     t, k = str(threads), str(lookup_k)
     # OOA_LOOKUP is the on/off switch (constrained.lookup_k), OOA_LOOKUP_K only the drafts per check
-    off = {"OOA_LOOKUP": "0", "OOA_LOOKUP_K": None}
-    on = {"OOA_LOOKUP": "1", "OOA_LOOKUP_K": k}
+    # with int8, copy decoding is opt-in (OOA_LOOKUP_INT8, constrained.lookup_k): "all" opts in as its label says
+    # (as bench_decode's int8+lookup); without it "all" silently ran int8+threads only
+    off = {"OOA_LOOKUP": "0", "OOA_LOOKUP_K": None, "OOA_LOOKUP_INT8": None}
+    on = {"OOA_LOOKUP": "1", "OOA_LOOKUP_K": k, "OOA_LOOKUP_INT8": None}
     table = {"baseline": {"OOA_INT8": "0", **off, "OOA_THREADS": None},
              "threads": {"OOA_INT8": "0", **off, "OOA_THREADS": t},
              "int8": {"OOA_INT8": "1", **off, "OOA_THREADS": None},
              "lookup": {"OOA_INT8": "0", **on, "OOA_THREADS": None},
-             "all": {"OOA_INT8": "1", **on, "OOA_THREADS": t}}
+             "all": {"OOA_INT8": "1", **on, "OOA_LOOKUP_INT8": "1", "OOA_THREADS": t}}
     if name not in table:
         raise ValueError(f"unknown configuration {name!r}: one of {', '.join(ORDER)}")
     return table[name]

@@ -1951,6 +1951,16 @@ def test_float32_halves_the_device_batch():
     assert T.gpu_batch(40, 4096, "float32") == 2
 
 
+
+def test_recipe_5one_is_registered_with_the_round4_run_shape():
+    """Round 4's SFT run (notes/ROUND4_FIX_PLAN.md 4b; its mix is sft_setup's, by recipe name): 2500 steps at lr
+    0.05, the last chunk kept, a data hint for --check; the round-3 recipes are unchanged."""
+    r = P.RECIPES["5one"]
+    assert (r["steps"], r["lr"], r["keep_best"]) == (2500, 0.05, False)
+    assert r["steps"] % r["chunks"] == 0 and r["warmup_chunks"] == 1 and "5one" in P.RECIPE_DATA
+    assert P.RECIPES["4jobs"] == {"steps": 4300, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": False,
+                                  "eval_rows": 192}
+
 if __name__ == "__main__":     # the plain runner: every test that takes no pytest fixture
     import inspect
     fails = 0

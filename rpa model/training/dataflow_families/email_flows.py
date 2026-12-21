@@ -18,6 +18,7 @@ server, or an argument outside the catalog's 'One of:' list."""
 import re
 
 from gen_targeted import FOLDERS, pick, style, fsnake, person
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 DOMAINS = {
     "ap": {"boxes": ["Invoices", "Accounts", "Billing", "Suppliers", "Vendors", "Purchasing", "Inbox"],
@@ -525,6 +526,8 @@ def f_summary_if_any(B, rng):
         hdays = f"pichhle {days} din ke "
     steps.append(b.s("ooa.email/list", "Find the emails", largs, {"table": "emails", "count": "email_count"}))
     fmt = rng.choice(["csv", "xlsx", "csvw"])
+    if fmt == "csv" and FP.on():        # "a CSV report" names no writer: with OOA_DISJOINT_FORMATS, csv/write
+        fmt = "csvw"
     if fmt == "csvw":
         wr = [b.s("ooa.csv/write", "Write the report", {"table": "$emails", "path": b.inp("report_path", "The CSV report to write.", ext="csv")})]
         att, fw, hfw = "$report_path", "a CSV report", "CSV report"

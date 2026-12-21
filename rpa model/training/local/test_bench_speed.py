@@ -37,8 +37,10 @@ def test_configurations_really_switch_decoding_and_threads(monkeypatch):
     import constrained as C
     import quantize as Q
     for name in B.ORDER:
-        env = B.apply_env({"OOA_LOOKUP": "1", "OOA_THREADS": "9"}, B.config_env(name, 3, 8))
-        for k in ("OOA_INT8", "OOA_LOOKUP", "OOA_LOOKUP_K", "OOA_THREADS"):
+        # a shell OOA_LOOKUP_INT8=1 never leaks into the other configurations; "all" opts in (its label)
+        env = B.apply_env({"OOA_LOOKUP": "1", "OOA_THREADS": "9", "OOA_LOOKUP_INT8": "1"}, B.config_env(name, 3, 8))
+        assert ("OOA_LOOKUP_INT8" in env) == (name == "all"), name
+        for k in ("OOA_INT8", "OOA_LOOKUP", "OOA_LOOKUP_K", "OOA_LOOKUP_INT8", "OOA_THREADS"):
             monkeypatch.delenv(k, raising=False)
             if k in env:
                 monkeypatch.setenv(k, env[k])

@@ -58,6 +58,9 @@ Stage gates (notes/ROUND_4_PLAN.md D, the round-4 plan run as round 3 stages 3a-
          continue (this round is best, another may follow) when the probe gain is 3 or more, wired-job exact not
          down, 289 >= 3b - 2, loops <= 3b + 2, actions/needed 0.90-1.15 and distinct kept sequences >= 85% of the
          round before; keep (this round is best, no more rounds) with a gain of 2 to 3 and every check passed
+  cpu    (round 4) --new the real-limits run (round3_suite.py score --real-limits), --ref the same pack's steady run,
+         --new-answers / --ref-answers their s289.json: pass when the short median is <= 3 s, p90 <= 8 s and the paired
+         289 in-order recall is not worse (lower bound above -0.01); else fail
   null   the noise rule alone: within +-3 of the reference on the 289 set and on composed is a null result (3b and 3c
          report it too); --ref missing: the plan's base (83 of 289, composed 20 with split)
 
@@ -70,6 +73,15 @@ installed_model_#2.json); each number is their mean, the per-run numbers are kep
 --split-test FILE (start): the split test's summary.json on the installed model, reported only.
 Writes --out (default local_run/round3_gate_<stage>.json): stage, lever, decision, why, new, ref, null_result.
 
+Round 4 (notes/ROUND4_FIX_PLAN.md 6; every default keeps the round-3 decisions):
+  --new-answers / --ref-answers FILE ...  eval_pc per-request answers (one file per seed run): "paired" in the report,
+         paired_delta (2000-sample paired bootstrap of in-order recall) and exact McNemar on right, composed and all
+  --paired / OOA_GATE_PAIRED=1  3b is decided on them against the start model: go when the composed recall CI lower
+         bound is above +0.02 and the 289 set's above -0.01, kill when the composed upper bound is below +0.01, else
+         null (the control stays); null reads the CIs (null when both hold 0)
+  OOA_GATE_COMPOSED=best|split|step  the composed number: best of both paths (default) or the shipped path alone
+  OOA_GATE_STEP_FALLBACK=1  step: incomplete (fix serving first) when the step path fell back on over half the requests
+
     python training/local/round3_gate.py before [--backup DIR] [--state local_run/refine3jobs/state.json] [--out FILE]
 
 Where the model installed before round 3 (2e2) is now (find_before): the kit's backup (d8_backup_before_round3) or
@@ -77,6 +89,9 @@ nanochat_base/old_model_<time> (where 3a's install moved it), the one holding th
 Writes {"model", "sft", "step", "source", "why"}; exit 1 when it is nowhere."""
 import argparse
 import json
+import math
+import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -239,13 +254,36 @@ LOOP_GAP, LOOP_GAP_PART, LOOP_HARD, LOOP_HIT = 10.0, 5.0, 1500, 0.30
 LOOP_PROBE_GAIN, LOOP_PROBE_STOP, LOOP_MIN_KEPT = 3.0, 2.0, 300
 LOOP_289_DROP, LOOP_LOOPS_UP, LOOP_LOOP_RISE = 2, 2, 0.5
 LOOP_APN_LO, LOOP_APN_HI, LOOP_DISTINCT = 0.90, 1.15, 0.85
-STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null", "selfcheck", "loop", "3c-iter")
+STAGES = ("start", "probe", "3b", "step", "3c", "3d", "null", "selfcheck", "loop", "3c-iter", "cpu")
+
+# ---- round 4 switches (notes/ROUND4_FIX_PLAN.md 6). Every default keeps the round-3 gate decisions as they were.
+# OOA_GATE_PAIRED=1 (or stage --paired): the round-4 paired mode. 3b and null are decided on paired_delta (a paired
+# bootstrap over the per-request answers of the same requests and seeds, --new-answers / --ref-answers) instead of the
+# one-seed count bars above; round3_run.py then also scores the start model as 3b's reference and always runs the
+# second seed before a gate decides. Default off: the count bars decide, as in round 3.
+PAIRED_ENV = "OOA_GATE_PAIRED"
+PAIRED_BOOT, PAIRED_SEED = 2000, 0          # bootstrap samples; random.Random seed (the same CI on every machine)
+P3B_GO_COMPOSED = 0.02                       # paired 3b go: composed in-order recall CI lower bound above this ...
+P3B_289_NONINF = -0.01                       # ... and the 289 set's lower bound above this (non-inferior)
+P3B_KILL_COMPOSED = 0.01                     # paired 3b kill: composed upper bound below this
+# OOA_GATE_COMPOSED: the composed number every gate reads. best (default, round 3): the max of split mode and the
+# step path, which is biased upward (the max of two noisy numbers) and is not what the app serves; split / step:
+# only that path (the one the install ships)
+COMPOSED_PATHS = ("best", "split", "step")
+COMPOSED_PATH = os.environ.get("OOA_GATE_COMPOSED", "best")
+# OOA_GATE_STEP_FALLBACK=1: the step gate says incomplete (fix serving first) instead of judging the state rows when
+# the step path did not answer more than this share of the composed requests. Default off (round 3: judged anyway)
+STEP_FALLBACK = os.environ.get("OOA_GATE_STEP_FALLBACK", "0") == "1"
+STEP_FALLBACK_MAX = 0.5
+# the cpu stage (round3_suite.py score --real-limits against the same pack's steady run): the laptop app's latency
+CPU_MEDIAN, CPU_P90 = 3.0, 8.0               # short requests: median and p90 seconds at most
+CPU_NONINF = -0.01                           # paired in-order recall lower bound (real limits - steady) above this
 
 KEYS = ("s289", "composed_split", "composed_step", "composed_oracle", "composed_whole", "composed_n", "loops",
         "actions_per_needed", "short_solved", "step_early_stop_rate", "wired_job_exact_pct", "heldout_pair_accuracy",
         "s289_verified", "p90_seconds", "median_seconds", "wired_composed_right", "wired_composed_n",
         "pass_gap_pts", "pass_gap_multi_pts", "pass_gap_state_pts", "hard_kept", "confusion_hit_rate",
-        "distinct_sequences", "probe_pass1_pct")
+        "distinct_sequences", "probe_pass1_pct", "step_fallbacks", "short_median_seconds", "short_p90_seconds")
 ALIASES = {"289": "s289", "right_289": "s289", "score_289": "s289", "composed": "composed_split",
            "split_right": "composed_split", "step_right": "composed_step", "oracle_right": "composed_oracle",
            "composed_requests": "composed_n", "apn": "actions_per_needed", "actions_needed": "actions_per_needed",
@@ -281,6 +319,12 @@ STAGE_DECISIONS = {
     ("3c-iter", "stop"): "No clear gain: the round before stays best; no more rounds.",
     ("3c-iter", "revert"): "Worse than the round before (289 or loops): the round before stays best; no more rounds.",
     ("null", "signal"): "Outside the noise band: a real difference (re-run a promising checkpoint with 2 seeds).",
+    ("3b", "null"): "3b inside the paired noise band (round-4 paired gate): no go; the control stays. Read the paired "
+                    "deltas by hand before training more on this data line.",
+    ("step", "incomplete"): "The step path fell back on most composed requests: fix serving first, then gate the "
+                            "state rows.",
+    ("cpu", "pass"): "CPU gate passed: the real-limits run is fast enough and no worse than the steady run.",
+    ("cpu", "fail"): "CPU gate failed: too slow under real limits, or worse than the steady run.",
 }
 
 
@@ -372,8 +416,14 @@ def per150(s, key):
     return v * PER / n if n else v
 
 
-def composed_best(s):
-    """Best of split mode and the step path, per 150 (None when neither is there)."""
+def composed_best(s, path=None):
+    """The composed number per 150 (None when it is not there). path (default COMPOSED_PATH, OOA_GATE_COMPOSED):
+    best = the max of split mode and the step path (round 3), split / step = that path alone."""
+    path = path or COMPOSED_PATH
+    if path not in COMPOSED_PATHS:
+        raise SystemExit(f"OOA_GATE_COMPOSED={path!r}: want one of {', '.join(COMPOSED_PATHS)}")
+    if path != "best":
+        return per150(s, f"composed_{path}")
     vals = [x for x in (per150(s, "composed_split"), per150(s, "composed_step")) if x is not None]
     return max(vals) if vals else None
 
@@ -388,8 +438,192 @@ def null_result(new, ref=None, band=NULL_BAND):
         return None, ["289 or composed missing: the noise rule cannot be read"]
     d289, dc = n289 - r289, nc - rc
     null = abs(d289) <= band and abs(dc) <= band
-    return null, [f"289 {n289:g} vs {r289:g} ({d289:+g}), composed {nc:g} vs {rc:g} ({dc:+g}) per {PER}: "
+    base = "" if ref.get("s289") is not None else f" (ref: plan base constants {BASE_289} / {BASE_COMPOSED})"
+    return null, [f"289 {n289:g} vs {r289:g} ({d289:+g}), composed {nc:g} vs {rc:g} ({dc:+g}) per {PER}{base}: "
                   + (f"both within +-{band}: null result" if null else f"outside +-{band}")]
+
+
+# ---------------------------------------------------------------------------------------------- paired comparison
+def _runs(res):
+    """Per-request answers as a list of runs ({id: answer}), one per seed: a dict is one run."""
+    if res is None:
+        return []
+    return [r for r in ([res] if isinstance(res, dict) else list(res)) if isinstance(r, dict)]
+
+
+def _val(rec, key):
+    v = rec.get(key) if isinstance(rec, dict) else None
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    return float(v) if isinstance(v, (int, float)) else None
+
+
+def _paired_ids(new_runs, ref_runs, set_label, key):
+    """Ids answered on both sides (in the first run's order), in set_label (None / "all": every set), that have key
+    on at least one side (rows without gold, recall None everywhere, are left out)."""
+    def ids_of(runs):
+        out = {}
+        for r in runs:
+            for i, rec in r.items():
+                if isinstance(rec, dict):
+                    out.setdefault(i, rec)
+        return out
+    a, b = ids_of(new_runs), ids_of(ref_runs)
+    out = []
+    for i, rec in a.items():
+        if i not in b:
+            continue
+        if set_label not in (None, "all") and rec.get("set") != set_label:
+            continue
+        if all(_val(r.get(i), key) is None for r in new_runs + ref_runs if i in r):
+            continue
+        out.append(i)
+    return out
+
+
+def _seed_mean(runs, i, key):
+    """The mean of key over the runs that answered id i (None counts as 0: a crash or an empty answer)."""
+    vals = [(_val(r[i], key) or 0.0) for r in runs if i in r]
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def paired_delta(new_res, ref_res, set_label=None, key="recall", n_boot=PAIRED_BOOT, seed=PAIRED_SEED):
+    """Paired bootstrap of the mean per-request difference new - ref (round 4). new_res / ref_res: eval_pc per-request
+    answers ({id: {"set", "right", "recall", ...}}), or a list of them (one per seed: each id's value is its mean over
+    the seeds). Ids common to both, in set_label (None / "all": every set); key None counts as 0. n_boot resamples of
+    the ids with random.Random(seed). -> {"set", "key", "n", "mean", "lo", "hi", "new_mean", "ref_mean", "n_boot"}
+    (lo / hi: the 2.5 / 97.5 percentiles; None when no id is common)."""
+    nr, rr = _runs(new_res), _runs(ref_res)
+    ids = _paired_ids(nr, rr, set_label, key)
+    out = {"set": set_label or "all", "key": key, "n": len(ids), "n_boot": n_boot, "seed": seed}
+    if not ids:
+        return dict(out, mean=None, lo=None, hi=None, new_mean=None, ref_mean=None)
+    nv = [_seed_mean(nr, i, key) for i in ids]
+    rv = [_seed_mean(rr, i, key) for i in ids]
+    d = [x - y for x, y in zip(nv, rv)]
+    n = len(d)
+    rng = random.Random(seed)
+    boots = sorted(sum(rng.choices(d, k=n)) / n for _ in range(max(1, int(n_boot))))
+    lo = boots[int(math.floor(0.025 * (len(boots) - 1)))]
+    hi = boots[int(math.ceil(0.975 * (len(boots) - 1)))]
+    return dict(out, mean=round(sum(d) / n, 4), lo=round(lo, 4), hi=round(hi, 4), new_mean=round(sum(nv) / n, 4),
+                ref_mean=round(sum(rv) / n, 4))
+
+
+def mcnemar(new_res, ref_res, set_label=None, key="right"):
+    """Exact McNemar test on a yes/no key (default right), paired by request id: the unit is the request, never a
+    (request, seed) pair (a request scored under two seeds is one pair, not two: counting seed runs as pairs doubles
+    the discordant counts and makes p far too small). With one run per side this is the textbook McNemar test; with
+    several, each request's value is its mean over the seed runs that answered it (None counts as 0, as in
+    paired_delta) and the request is discordant when the two means differ (the exact sign test on the per-request
+    differences, ties dropped). b: requests where new is higher, c: where ref is higher; p: the two-sided exact
+    binomial p of min(b, c) in b + c at 1/2 (math.comb), at most 1. -> {"set", "key", "pairs" (requests paired),
+    "b", "c", "p", "runs": [{"b", "c"}, ...] (run k against run k, reported only)}."""
+    nr, rr = _runs(new_res), _runs(ref_res)
+    ids = _paired_ids(nr, rr, set_label, key)
+    b = c = 0
+    for i in ids:
+        x, y = _seed_mean(nr, i, key), _seed_mean(rr, i, key)
+        b += x > y
+        c += y > x
+    m = b + c
+    p = 1.0 if m == 0 else min(1.0, 2 * sum(math.comb(m, j) for j in range(min(b, c) + 1)) / 2 ** m)
+    runs = []
+    for k in range(min(len(nr), len(rr))):           # per seed run, for reading by hand (not the test)
+        rb = rc = 0
+        for i in ids:
+            if i in nr[k] and i in rr[k]:
+                x, y = bool(_val(nr[k][i], key)), bool(_val(rr[k][i], key))
+                rb += x and not y
+                rc += y and not x
+        runs.append({"b": rb, "c": rc})
+    return {"set": set_label or "all", "key": key, "pairs": len(ids), "b": b, "c": c, "p": round(p, 6),
+            "runs": runs}
+
+
+def read_answers(files):
+    """eval_pc per-request answer files (one per seed run). -> (runs, files that could not be read)."""
+    runs, bad = [], []
+    for f in files or ():
+        d = read_json(f)
+        if isinstance(d, dict):
+            runs.append({k: v for k, v in d.items() if isinstance(v, dict)})
+        else:
+            bad.append(str(f))
+    return runs, bad
+
+
+def paired_report(new_runs, ref_runs, n_boot=PAIRED_BOOT, seed=PAIRED_SEED):
+    """The paired numbers the round-4 gates read: in-order recall deltas (paired_delta) and McNemar on right, for the
+    composed set and for the whole 289 set ("all")."""
+    return {name: {"recall": paired_delta(new_runs, ref_runs, label, "recall", n_boot, seed),
+                   "right": mcnemar(new_runs, ref_runs, label, "right")}
+            for name, label in (("composed", COMPOSED_SET), ("all", None))}
+
+
+COMPOSED_SET = "composed"          # eval_pc's label of the composed set (round3_suite.COMPOSED)
+
+
+def _ci(d):
+    return f"{d['mean']:+.3f} [{d['lo']:+.3f}, {d['hi']:+.3f}] over {d['n']} requests"
+
+
+def _ci_has(d):
+    return d.get("n") and d.get("lo") is not None
+
+
+def gate_3b_paired(paired):
+    """(lever, why): round-4 3b on paired deltas against the start model. go: composed recall lower bound above
+    P3B_GO_COMPOSED and the 289 set's above P3B_289_NONINF; kill: composed upper bound below P3B_KILL_COMPOSED;
+    else null (inside the noise: no go, the control stays)."""
+    c, a = (paired or {}).get("composed", {}).get("recall") or {}, (paired or {}).get("all", {}).get("recall") or {}
+    if not (_ci_has(c) and _ci_has(a)):
+        return "incomplete", ["paired answers missing (--new-answers / --ref-answers): the paired 3b gate cannot be read"]
+    why = [f"paired composed in-order recall {_ci(c)}; 289 set {_ci(a)}"]
+    for name in ("composed", "all"):
+        m = paired[name].get("right") or {}
+        if m.get("pairs"):
+            why.append(f"McNemar right ({name}, by request): {m['b']} better for new, {m['c']} better for start, "
+                       f"p {m['p']:.3g}")
+    if c["lo"] > P3B_GO_COMPOSED and a["lo"] > P3B_289_NONINF:
+        return "go", why + [f"composed lower bound > {P3B_GO_COMPOSED:+g} and 289 lower bound > {P3B_289_NONINF:+g}"]
+    if c["hi"] < P3B_KILL_COMPOSED:
+        return "kill", why + [f"composed upper bound < {P3B_KILL_COMPOSED:+g}"]
+    return "null", why + ["inside the paired noise band"]
+
+
+def paired_null(paired):
+    """(null, why): the paired noise rule: null when the composed and 289 recall CIs both hold 0."""
+    c, a = (paired or {}).get("composed", {}).get("recall") or {}, (paired or {}).get("all", {}).get("recall") or {}
+    if not (_ci_has(c) and _ci_has(a)):
+        return None, ["paired answers missing: the paired noise rule cannot be read"]
+    null = c["lo"] <= 0 <= c["hi"] and a["lo"] <= 0 <= a["hi"]
+    return null, [f"paired: composed {_ci(c)}, 289 {_ci(a)}: "
+                  + ("both CIs hold 0: null result" if null else "a CI excludes 0")]
+
+
+def gate_cpu(new, ref, paired=None):
+    """(lever, why): the CPU gate. new: the real-limits run (round3_suite score --real-limits), ref: the same pack's
+    steady run. pass: short median <= CPU_MEDIAN s, short p90 <= CPU_P90 s (all requests when the short numbers are
+    not there) and the paired in-order recall of the 289 set (real - steady) not below CPU_NONINF."""
+    med = new.get("short_median_seconds", new.get("median_seconds"))
+    p90 = new.get("short_p90_seconds", new.get("p90_seconds"))
+    a = (paired or {}).get("all", {}).get("recall") or {}
+    miss = (["median / p90 seconds"] if med is None or p90 is None else []) + \
+        ([] if _ci_has(a) else ["paired answers (--new-answers real limits, --ref-answers steady)"])
+    if miss:
+        return "incomplete", [f"missing: {', '.join(miss)}"]
+    why, fails = [f"median {med:g} s (at most {CPU_MEDIAN:g}), p90 {p90:g} s (at most {CPU_P90:g})",
+                  f"paired 289 in-order recall, real limits - steady: {_ci(a)} (lower bound above {CPU_NONINF:+g})"], []
+    if med > CPU_MEDIAN:
+        fails.append("median")
+    if p90 > CPU_P90:
+        fails.append("p90")
+    if a["lo"] <= CPU_NONINF:
+        fails.append("quality under real limits")
+    if fails:
+        return "fail", why + ["failed: " + ", ".join(fails)]
+    return "pass", why
 
 
 def _missing(s, keys):
@@ -442,7 +676,8 @@ def gate_3b(new, extra_epoch_done=False):
     if miss or comp is None:
         return "incomplete", [f"missing: {', '.join(miss + ([] if comp is not None else ['composed']))}"]
     s, loops = new["s289"], new["loops"]
-    nums = f"composed {comp:g} per {PER} (best of split and step path), 289 {s:g}, loops {loops:g}"
+    path = "best of split and step path" if COMPOSED_PATH == "best" else f"{COMPOSED_PATH} path"
+    nums = f"composed {comp:g} per {PER} ({path}), 289 {s:g}, loops {loops:g}"
     if comp <= KILL_COMPOSED or s <= KILL_289:
         return "kill", [nums + f": composed <= {KILL_COMPOSED} or 289 <= {KILL_289}"]
     if comp >= GO_COMPOSED and s >= GO_289 and loops <= GO_LOOPS:
@@ -457,6 +692,12 @@ def gate_step(new):
     if st is None or sp is None:
         return "incomplete", ["composed_step or composed_split missing"]
     why, kill = [f"step path {st:g} vs split {sp:g} per {PER}"], False
+    fb = new.get("step_fallbacks")
+    if fb is not None:
+        share = fb / (new.get("composed_n") or PER)
+        why.append(f"the step path fell back on {share:.0%} of the composed requests")
+        if STEP_FALLBACK and share > STEP_FALLBACK_MAX:   # OOA_GATE_STEP_FALLBACK=1: a serving failure, not the rows
+            return "incomplete", why + [f"over {STEP_FALLBACK_MAX:.0%}: the score measures serving, fix serving first"]
     if sp - st >= STEP_BELOW:
         why.append(f"step path {sp - st:g} below split (kill at {STEP_BELOW})")
         kill = True
@@ -658,9 +899,20 @@ def gate_3c_iter(new, prev, ref):
     return ("continue" if gain >= LOOP_PROBE_GAIN else "keep"), why
 
 
-def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False, prev=None):
-    """(lever, why, extra) of one stage gate."""
+def stage_decide(stage, new, ref=None, lite=None, extra_epoch_done=False, prev=None, paired=None, paired_mode=False):
+    """(lever, why, extra) of one stage gate. paired: paired_report of the per-request answers (None: not given).
+    paired_mode (OOA_GATE_PAIRED=1 / --paired, round 4): 3b and null are decided on it; the other stages keep their
+    count rules (the paired numbers are reported beside them)."""
     ref = ref or {}
+    if stage == "cpu":
+        lever, why = gate_cpu(new, ref, paired)
+        return lever, why, {}
+    if paired_mode and stage in ("3b", "null"):
+        null, nwhy = paired_null(paired)
+        if stage == "null":
+            return ("incomplete" if null is None else "null" if null else "signal"), nwhy, {"null_result": null}
+        lever, why = gate_3b_paired(paired)
+        return lever, why + nwhy, {"null_result": null, "paired_mode": True}
     if stage == "start":
         lever, why = gate_start(new, ref)
         return lever, why, {}
@@ -714,8 +966,17 @@ def stage_main(argv):
                                                         "--repeat 2): each key is their mean (start)")
     ap.add_argument("--split-test", default="", help="start: the split test's summary.json on the installed model "
                                                      "(reported, not decided on: only one model has it)")
+    ap.add_argument("--new-answers", nargs="*", default=[], help="eval_pc per-request answer files of the judged "
+                    "model (one per seed run, e.g. suite/s289.json and suite_seed2/s289.json): the paired numbers")
+    ap.add_argument("--ref-answers", nargs="*", default=[], help="the reference's answer files (the same requests and "
+                                                                "seeds, in the same order)")
+    ap.add_argument("--paired", action="store_true", help=f"round-4 paired mode ({PAIRED_ENV}=1): 3b and null decided "
+                                                          "on paired deltas of the answers (default: the count bars)")
+    ap.add_argument("--boot", type=int, default=PAIRED_BOOT, help="paired bootstrap samples")
+    ap.add_argument("--boot-seed", type=int, default=PAIRED_SEED)
     ap.add_argument("--out", default="")
     a = ap.parse_args(argv)
+    paired_mode = a.paired or os.environ.get(PAIRED_ENV, "0") == "1"
     runs = {}
     if a.runs:
         new, runs["new"], bad_n = mean_scores(a.new, a.set)
@@ -726,11 +987,23 @@ def stage_main(argv):
     lite, bad_l = merge_scores(a.lite, a.lite_set)
     prev, bad_p = merge_scores(a.prev)
     bad_l = bad_l + bad_p
-    lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done, prev)
+    paired, bad_a = None, []
+    if a.new_answers or a.ref_answers:
+        na, bad_na = read_answers(a.new_answers)
+        ra, bad_ra = read_answers(a.ref_answers)
+        bad_a = bad_na + bad_ra
+        if na and ra:
+            paired = paired_report(na, ra, a.boot, a.boot_seed)
+    lever, why, extra = stage_decide(a.stage, new, ref, lite or None, a.extra_epoch_done, prev, paired, paired_mode)
     rep = {"stage": a.stage, "lever": lever,
            "decision": STAGE_DECISIONS.get((a.stage, lever), "Numbers missing: the gate cannot be read."),
-           "why": why, "new": new, "ref": ref, "unreadable": bad_n + bad_r + bad_l,
+           "why": why, "new": new, "ref": ref, "unreadable": bad_n + bad_r + bad_l + bad_a,
            "inputs": {"new": a.new, "ref": a.ref, "lite": a.lite}, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if paired is not None:             # only with answer files given: a round-3 call writes the same report as before
+        rep["paired"] = paired
+        rep["inputs"].update(new_answers=a.new_answers, ref_answers=a.ref_answers)
+    if COMPOSED_PATH != "best":
+        rep["composed_path"] = COMPOSED_PATH
     if a.lite or a.lite_set:
         rep["lite"] = lite
     if a.prev:

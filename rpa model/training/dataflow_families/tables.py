@@ -10,6 +10,7 @@ excel/write_table, datatable/write_to_file as CSV or JSON). "Only if there are a
 import re
 
 from gen_targeted import pick, style, snake, PEOPLE
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ slots
 
@@ -280,9 +281,12 @@ def write_out(b, rng, src, d, kind=None, inp="output", bind=False, sheets=None):
     kind = kind or rng.choice(["csv", "csv", "xlsx", "xlsx", "json", "file_csv"])
     if kind == "csv":
         p = b.inp(inp + "_csv", "The CSV file to write.", ext="csv")
+        st = [b.s("ooa.csv/write", "Save the rows to a CSV", {"table": src, "path": p, "header": True})]
+        if FP.on():
+            en, b.htail = FP.csv_write(rng, "the result", "result ko ")
+            return st, p, en
         b.htail = rng.choice(["result ko ek nayi csv file me save karo", "result ki nayi csv bana do"])
-        return [b.s("ooa.csv/write", "Save the rows to a CSV", {"table": src, "path": p, "header": True})], p, \
-            pick(rng, ["save the result as a new CSV", "write it out to a csv", "export that to a CSV file"])
+        return st, p, pick(rng, ["save the result as a new CSV", "write it out to a csv", "export that to a CSV file"])
     if kind == "xlsx":
         sh = rng.choice(sheets or PLAIN_SHEETS)
         b.htail = f"result ko nayi excel workbook ki {sh} sheet me daalo"
@@ -303,6 +307,9 @@ def write_out(b, rng, src, d, kind=None, inp="output", bind=False, sheets=None):
     b.htail = "result ko csv format me file me likho (folder na ho to bana do)"
     st = b.s("ooa.datatable/write_to_file", "Save the table to a file", {"table": src, "path": p, "format": "csv", "create_folders": True},
              {"path": "saved_file"} if bind else None)
+    if FP.on():
+        en, b.htail = FP.table_file(rng, "the result", "result ko ", folder=True)
+        return [st], "$saved_file" if bind else p, en
     return [st], "$saved_file" if bind else p, pick(rng, ["save the result to a csv file (create the folder if needed)",
                                            "write the table to a file in csv format"])
 

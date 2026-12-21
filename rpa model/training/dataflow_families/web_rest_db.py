@@ -10,6 +10,7 @@ flag), polling an export job until it is ready, waiting for a file, and checking
 import re
 
 from gen_targeted import pick, style, snake, PEOPLE
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------- slots
 
@@ -207,7 +208,10 @@ def f_download_process_email(B, rng):
     if wout == "csv":
         out = b.inp("output_path", f"The CSV file to write in {folder}.", ext="csv")
         steps.append(b.s("ooa.csv/write", "Write the result to CSV", {"table": "$result", "path": out}))
-        wtxt = rng.choice([f"save that as a CSV in {folder}", f"write the result to a csv file in the {folder} folder"])
+        if FP.on():
+            wtxt = FP.csv_write(rng, "the result")[0] + f" in the {folder} folder"
+        else:
+            wtxt = rng.choice([f"save that as a CSV in {folder}", f"write the result to a csv file in the {folder} folder"])
     else:
         out = b.inp("output_path", f"The Excel file to create in {folder}.", ext="xlsx")
         steps += [b.s("ooa.excel/create_workbook", "Create the workbook", {"path": out, "overwrite": True}),

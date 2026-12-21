@@ -133,6 +133,21 @@ def test_stop_and_distractor_shares():
     assert S.make_rows(procs, 1000, 3)[0] == rows                          # a seed gives the same rows
 
 
+def test_stop_share_is_a_parameter_and_a_shortfall_is_reported():
+    """Round 4 (--stop-share 0.35): the stop share is a parameter (default STOP_SHARE, the round-3 rows); too few
+    stop rows are reported as stop_short instead of being hidden in continue rows."""
+    procs = [_proc([J1, J2, J3], f"request number {i}") for i in range(200)] + \
+            [_proc([J1, J2], f"short request {i}") for i in range(200)]
+    base = S.make_rows(procs, 1000, 3)
+    assert S.make_rows(procs, 1000, 3, stop_share=S.STOP_SHARE) == base
+    assert "stop_short" not in base[1] and "distractor_short" not in base[1]
+    rows, st = S.make_rows(procs, 1000, 3, stop_share=0.35)
+    assert len(rows) == 1000 and st["stop"] == 350 and "stop_short" not in st, st
+    few = procs[:100]                                       # 100 processes: 100 stop rows, 350 wanted
+    rows, st = S.make_rows(few, 1000, 3, stop_share=0.35)
+    assert st["stop"] == 100 and st["stop_short"] == 250, st
+
+
 # ---------------------------------------------------------------------------------------------- render
 
 def _render_env():

@@ -478,6 +478,55 @@ def scenario_calls():
     return calls
 
 
+
+
+def test_paired_mode_scores_both_seeds_and_the_start_model_before_the_3b_gate():
+    """OOA_GATE_PAIRED=1 (round 4): 3b's second seed and the start model's 289 set (two seeds) are scored before
+    the one 3b gate, which gets --paired and the four answer files; 3c / 3d run their second seed before their gate.
+    Default off: the round-3 order (checked by the ps1 comparisons below)."""
+    old = os.environ.get(R.PAIRED_ENV)
+    os.environ[R.PAIRED_ENV] = "1"
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            root, kit = fresh_pc(t)
+            fake = Fake()
+            rc, out = run(root, kit, fake)
+            assert rc == 0, out[-3000:]
+            calls = fake.calls
+            st = stamps(root)
+    finally:
+        os.environ.pop(R.PAIRED_ENV, None)
+        if old is not None:
+            os.environ[R.PAIRED_ENV] = old
+
+    def gates(stage):
+        return [i for i, c in enumerate(calls) if Path(c[0]).name == "round3_gate.py" and c[1:3] == ["stage", stage]]
+
+    def scores(part):
+        return [i for i, c in enumerate(calls) if Path(c[0]).name == "round3_suite.py" and c[1] == "score"
+                and part in c[c.index("--out") + 1].replace("\\", "/")]
+    g3b = gates("3b")
+    assert len(g3b) == 1
+    a = calls[g3b[0]]
+    assert "--paired" in a and a[a.index("--new") + 2].replace("\\", "/").endswith("suite_seed2/numbers.json")
+    na = a[a.index("--new-answers") + 1:a.index("--ref-answers")]
+    ra = a[a.index("--ref-answers") + 1:]
+    assert [Path(x).name for x in na + ra] == ["s289.json"] * 4
+    assert all("3b/ref/" in x.replace("\\", "/") for x in ra)
+    ref_runs = scores("3b/ref/suite")
+    assert len(ref_runs) == 2 and all(i < g3b[0] for i in ref_runs + scores("3b/train/suite_seed2"))
+    assert calls[ref_runs[0]][calls[ref_runs[0]].index("--only") + 1:] == ["289"]
+    assert calls[ref_runs[1]][-2:] == ["--seed-offset", str(R.SEED2_OFFSET)]
+    assert st["3b"]["lever"] == "go" and st["3b"].get("paired")
+    for stage, part in (("3c", "3c/train/suite_seed2"), ("3d", "3d/suite_seed2")):
+        g = gates(stage)
+        assert g and scores(part) and scores(part)[0] < g[0], stage      # the second seed before the first gate
+
+
+def test_paired_mode_helpers():
+    assert R.gate_paired({R.PAIRED_ENV: "1"}) and not R.gate_paired({})
+    assert R.answers_beside(["a/suite/numbers.json", ""]) == [str(Path("a/suite/s289.json"))]
+
 # ------------------------------------------------------------------------------------------------- tests
 def test_every_call_is_one_the_ps1_makes_and_every_ps1_call_is_made():
     calls = scenario_calls()

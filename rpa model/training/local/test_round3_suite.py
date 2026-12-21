@@ -212,6 +212,120 @@ def test_answers_use_the_catalog_of_the_pack_that_wrote_the_samples():
         assert S.answers_catalog(rpa, samples) == str(rpa / "train_data" / "sft_render" / "catalog.jsonl")
 
 
+
+# ------------------------------------------------------------------------------------------- round 4: stamp, CPU run
+def _with_env(env, fn):
+    old = {k: os.environ.get(k) for k in env}
+    for k, v in env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    try:
+        return fn()
+    finally:
+        S.restore_env(old)
+
+
+def test_suite_stamp_holds_answer_switches_and_code_but_not_gate_switches():
+    with tempfile.TemporaryDirectory() as t:
+        pack = Path(t) / "pack"
+        _fake_model(pack / "nanochat_base" / "chatsft_checkpoints" / "d8", 100)
+        clean = {k: None for k in os.environ if k.startswith("OOA_") and "/" not in os.environ[k]}
+        base = _with_env(clean, lambda: S.suite_key(RPA, str(pack), "ev", None))
+        assert base[:5] == S.pack_key(str(pack)) + ["ev", "-"]
+        assert any(x.startswith("code ") for x in base) and "switches " in base
+        # an int8 / lookup / refine run never resumes into float answers (only the serving switches were stamped)
+        for sw in ({"OOA_INT8": "1"}, {"OOA_LOOKUP": "4"}, {"OOA_REFINE": "0"}, {"OOA_INT8_HEAD": "0"}):
+            assert _with_env(dict(clean, **sw), lambda: S.suite_key(RPA, str(pack), "ev", None)) != base, sw
+        # paths, GPU count and the gates' own switches never rescore
+        for sw in ({"OOA_GPUS": "2"}, {"OOA_GATE_PAIRED": "1"}, {"OOA_SUITE_REAL_LIMITS": "1"},
+                   {"OOA_STEP_LOG": str(Path(t) / "log.jsonl")}):
+            assert _with_env(dict(clean, **sw), lambda: S.suite_key(RPA, str(pack), "ev", None)) == base, sw
+        # a real-limits run is its own folder (threads and device in the stamp)
+        real = _with_env(clean, lambda: S.suite_key(RPA, str(pack), "ev", None, real=True, threads=4))
+        assert real[:len(base)] == base and "real limits" in real and "threads 4" in real
+
+
+def test_suite_stamp_changes_with_the_answer_code():
+    with tempfile.TemporaryDirectory() as t:
+        rpa = Path(t)
+        for f in S.ANSWER_CODE + ("serving/ooa_server.py",):
+            (rpa / f).parent.mkdir(parents=True, exist_ok=True)
+            (rpa / f).write_text("x = 1\n", encoding="utf-8")
+        pack = rpa / "pack"
+        _fake_model(pack / "nanochat_base" / "chatsft_checkpoints" / "d8", 100)
+        k0 = S.suite_key(rpa, str(pack))
+        (rpa / "training" / "ooa_format.py").write_text("x = 2\n", encoding="utf-8")
+        assert S.suite_key(rpa, str(pack)) != k0
+
+
+def _fake_suite(seen):
+    def fake_score_set(E, rpa, name, pack, rows, out_f, minutes, retries, threads, env):
+        seen.append((name, dict(env)))
+        res = {rid: {"set": label, "right": True, "verified": True, "stops": ["end"], "actions": ["ooa.csv/read"],
+                     "seconds": 2.0 if label != "composed" else 12.0, "recall": 1.0} for rid, label, _r in rows}
+        Path(out_f).write_text(json.dumps(res), encoding="utf-8")
+        return res, True
+    return fake_score_set
+
+
+def test_real_limits_run_scores_without_steady_and_writes_short_latency():
+    seen = []
+    saved = (S.use_pack, S.score_set, S.suite_rows)
+    comp = [(f"composed:{i}", "composed", {"prompt": f"req {i}", "must": ["ooa.csv/read"]}) for i in range(4)]
+    short = [(f"set 1:{i}", "set 1", {"prompt": "x", "must": ["ooa.csv/read"]}) for i in range(6)]
+    S.use_pack, S.score_set = (lambda rpa, pack: None), _fake_suite(seen)
+    S.suite_rows = lambda rpa, ev: (short + comp, comp, [])
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            pack = t / "pack"
+            pack.mkdir()
+            argv = ["--rpa", str(RPA), "score", "--pack", str(pack), "--only", "289", "--threads", "4"]
+            assert _with_env({"OOA_SUITE_REAL_LIMITS": None},
+                             lambda: S.main(argv + ["--out", str(t / "steady")])) == 0
+            assert S.main(argv + ["--out", str(t / "real"), "--real-limits"]) == 0
+            steady = json.loads((t / "steady" / "numbers.json").read_text(encoding="utf-8"))
+            real = json.loads((t / "real" / "numbers.json").read_text(encoding="utf-8"))
+            stamp = json.loads((t / "real" / "suite_stamp.json").read_text(encoding="utf-8"))
+            # the env switch is the same as the flag
+            assert _with_env({"OOA_SUITE_REAL_LIMITS": "1"},
+                             lambda: S.main(argv + ["--out", str(t / "real2")])) == 0
+            stamp2 = json.loads((t / "real2" / "suite_stamp.json").read_text(encoding="utf-8"))
+    finally:
+        S.use_pack, S.score_set, S.suite_rows = saved
+    assert [e["OOA_STEADY"] for _n, e in seen] == ["1", "0", "0"]
+    assert "real_limits" not in steady and "short_median_seconds" not in steady       # the round-3 numbers as before
+    assert real["real_limits"] and real["short_median_seconds"] == 2.0 and real["short_p90_seconds"] == 2.0
+    assert real["s289"] == steady["s289"] and "real limits" in stamp and stamp == stamp2
+
+
+def test_off_from_stamp_is_the_one_score_main_writes():
+    """selfcheck --off-from writes off_s0's stamp: the score run that follows must find it equal (before: the short
+    key never matched the serving-stamped one, so the copied answers were wiped and scored again)."""
+    seen = []
+    saved = (S.use_pack, S.score_set, S.suite_rows)
+    rows = [(f"set 1:{i}", "set 1", {"prompt": "x", "must": ["ooa.csv/read"]}) for i in range(3)]
+    S.use_pack, S.score_set = (lambda rpa, pack: None), _fake_suite(seen)
+    S.suite_rows = lambda rpa, ev: (rows, [], [])
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            pack = t / "pack"
+            _fake_model(pack / "nanochat_base" / "chatsft_checkpoints" / "d8", 100)
+            want = S.suite_key(RPA, str(pack), None, None, threads=2)
+            d = t / "off_s0"
+            d.mkdir()
+            (d / "suite_stamp.json").write_text(json.dumps(want), encoding="utf-8")
+            (d / "s289.json").write_text(json.dumps({"set 1:0": {"set": "set 1", "right": True}}), encoding="utf-8")
+            assert S.main(["--rpa", str(RPA), "score", "--pack", str(pack), "--out", str(d), "--threads", "2",
+                           "--seed-offset", "0", "--selfcheck", "off", "--only", "289"]) == 0
+            assert json.loads((d / "suite_stamp.json").read_text(encoding="utf-8")) == want
+    finally:
+        S.use_pack, S.score_set, S.suite_rows = saved
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

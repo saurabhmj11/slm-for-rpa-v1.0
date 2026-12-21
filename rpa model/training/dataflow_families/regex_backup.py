@@ -21,6 +21,7 @@ No schedule wording."""
 import re
 
 from gen_targeted import pick, style, fsnake, person
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ wording
 
@@ -315,7 +316,8 @@ def f_extract_many(B, rng):
               b.s("ooa.datatable/rename_column", f"Name the column {col}", {"table": "$raw", "column_index": 0, "new_name": col},
                   {"table": "table"})]
         tv = "table"
-    if rng.random() < 0.5:
+    # the request says only "in a CSV": with OOA_DISJOINT_FORMATS that is csv/write (the draw is kept)
+    if rng.random() < 0.5 or FP.on():
         mk.append(b.s("ooa.csv/write", "Write the CSV", {"table": "$" + tv, "path": out, "header": True}))
     else:
         mk.append(b.s("ooa.datatable/write_to_file", "Write the CSV", {"table": "$" + tv, "path": out, "format": "csv"}))

@@ -163,18 +163,20 @@ def test_off_s0_reuses_the_suite_answers_with_a_my_requests_file():
         suite = t / "suite"
         suite.mkdir()
         (suite / "s289.json").write_text("{}", encoding="utf-8")
-        (suite / "suite_stamp.json").write_text(json.dumps(S.pack_key(str(pack)) + ["ev", str(t / "my_requests.jsonl")]),
-                                                encoding="utf-8")
+        # the stamp score_main writes (suite_key: pack, eval folder, my-requests file, code, switches)
+        mine_key = S.suite_key(RPA, str(pack), "ev", str(t / "my_requests.jsonl"))
+        (suite / "suite_stamp.json").write_text(json.dumps(mine_key), encoding="utf-8")
         S.main = lambda argv: 4                                   # no scoring here: every run "unfinished"
         a = argparse.Namespace(rpa=str(RPA), pack=str(pack), out=str(t / "sc"), seeds=2, minutes=1, retries=0,
                                threads=2, eval_dir="ev", off_from=str(suite))
         assert S.selfcheck_main(a) == 4
         assert (t / "sc" / "off_s0" / "s289.json").exists()
+        # the off_s0 stamp is the one score_main computes for that run (before: a short key that never matched, so
+        # the copied answers were wiped and scored again)
         assert json.loads((t / "sc" / "off_s0" / "suite_stamp.json").read_text(encoding="utf-8")) == \
-            S.pack_key(str(pack)) + ["ev", "-"]
+            S.suite_key(RPA, str(pack), "ev", None, threads=2)
         shutil.rmtree(t / "sc")
-        (suite / "suite_stamp.json").write_text(json.dumps(["other"] + S.pack_key(str(pack))[1:] + ["ev", "-"]),
-                                                encoding="utf-8")
+        (suite / "suite_stamp.json").write_text(json.dumps(["other"] + mine_key[1:]), encoding="utf-8")
         assert S.selfcheck_main(a) == 4 and not (t / "sc" / "off_s0" / "s289.json").exists()   # another model
     finally:
         SC.HERE, S.main = old_here, old_main

@@ -224,11 +224,13 @@ def compose_jobs(parts, rng, cat, skip, guard, why, wire=False, **wire_kw):
     if wire:
         import wire_flows as W
         include_first = wire_kw.pop("include_first", False)
+        # round-4 switches (wire_flows.FIRST_SHARE / TWIN_SHARE): passed only when on, so no rng draw otherwise
+        extra = {k: wire_kw.pop(k) for k in ("first_share", "twin_share") if k in wire_kw}
         got = W.wire_process(parts, rng, cat, why, guard=guard, skip=skip, **wire_kw)
         if got is None:
             return None
         rec, proc = got
-        rows = W.job_rows(proc, rec, cat, why, include_first)
+        rows = W.job_rows(proc, rec, cat, why, include_first, rng=rng, **extra)
         return (rows, rec) if rows else None
     rec = C.compose(parts, rng, cat)
     if rec is None:
@@ -569,7 +571,8 @@ def write_jsonl(path, rows):
 
 
 def build(records, cat, out_dir, n_jobs, n_split, seed, val_records=None, n_val_jobs=600, n_val_split=600,
-          skip=(), guard=None, log=print, n_wired=0, n_grammar_split=0, n_heldout_wired=0, n_heldout_processes=0):
+          skip=(), guard=None, log=print, n_wired=0, n_grammar_split=0, n_heldout_wired=0, n_heldout_processes=0,
+          wired_opts=None):
     """All four files. Each part draws from its own seeded generator, so changing one count leaves the others as
     they were.
 
@@ -578,7 +581,11 @@ def build(records, cat, out_dir, n_jobs, n_split, seed, val_records=None, n_val_
       n_wired              wired_jobs_records.jsonl + wired_process_records.jsonl (G1, wire_flows.make_wired_rows)
       n_grammar_split      grammar_split_records.jsonl (G2, request_grammar.make_grammar_split_rows)
       n_heldout_wired      wired_heldout_jobs.jsonl: job rows of held-out (test) family pairs, eval only
-      n_heldout_processes  wired_heldout_eval.jsonl: whole wired processes at depth 2/3/4 as eval rows"""
+      n_heldout_processes  wired_heldout_eval.jsonl: whole wired processes at depth 2/3/4 as eval rows
+      wired_opts           round 4: the training wired rows' switches (wire_flows.make_wired_rows keywords: depths,
+                           first_share, twin_share, head_skip_sessions, in_loop_folders, train_big). None / {} (the
+                           default): nothing is passed, the files are round 3's; set, they are also written into
+                           jobs_report.json ("wired_opts"). The held-out sets never use them (eval stays comparable)."""
     guard = guard or NoGuard()
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -602,20 +609,24 @@ def build(records, cat, out_dir, n_jobs, n_split, seed, val_records=None, n_val_
         log(f"   skipped: {json.dumps(st['skipped'])}")
     if n_wired or n_heldout_wired or n_heldout_processes or n_grammar_split:
         report.update(build_round3(records, cat, out, seed, skip, guard, log, n_wired, n_grammar_split,
-                                   n_heldout_wired, n_heldout_processes))
+                                   n_heldout_wired, n_heldout_processes, wired_opts=wired_opts))
     with open(out / "jobs_report.json", "w", encoding="utf-8") as fo:
         json.dump(report, fo, indent=1)
     return report
 
 
 def build_round3(records, cat, out, seed, skip, guard, log, n_wired, n_grammar_split, n_heldout_wired,
-                 n_heldout_processes):
-    """The G1 / G2 files (build's round-3 counts), each from its own seed."""
+                 n_heldout_processes, wired_opts=None):
+    """The G1 / G2 files (build's round-3 counts), each from its own seed. wired_opts: see build."""
     import wire_flows as W
     report = {}
+    opts = {k: v for k, v in (wired_opts or {}).items() if v is not None}
     ix = W.index_records(records) if (n_wired or n_heldout_wired or n_heldout_processes) else None
+    if opts:
+        report["wired_opts"] = {k: ([list(x) for x in v] if k == "depths" else v) for k, v in opts.items()}
     if n_wired:
-        rows, procs, st = W.make_wired_rows(records, n_wired, seed * 1000 + 11, cat, guard=guard, skip=skip, ix=ix)
+        rows, procs, st = W.make_wired_rows(records, n_wired, seed * 1000 + 11, cat, guard=guard, skip=skip, ix=ix,
+                                            **opts)
         write_jsonl(out / "wired_jobs_records.jsonl", rows)
         write_jsonl(out / "wired_process_records.jsonl", procs)
         report["wired_jobs_records.jsonl"] = st
@@ -666,6 +677,17 @@ def main(argv=None):
     ap.add_argument("--n-heldout-wired", type=int, default=0, help="eval: held-out wired job rows (test pairs)")
     ap.add_argument("--n-heldout-processes", type=int, default=0,
                     help="eval: held-out wired processes at depth 2/3/4 (eval rows)")
+    # round 4 (notes/ROUND4_FIX_PLAN.md 4b): the training wired rows' switches; unset (the defaults) = round 3's rows
+    ap.add_argument("--wired-depths", default=None, help="e.g. 2:0.5,3:0.35,4:0.15 (default: wire_flows.DEPTHS_TRAIN)")
+    ap.add_argument("--wired-first-share", type=float, default=None, help="job 1 rows for this share of processes (0.3)")
+    ap.add_argument("--wired-twin-share", type=float, default=None,
+                    help="un-wired twin per wired row with this probability (1.0: 1:1 twins)")
+    ap.add_argument("--wired-head-skip-sessions", action="store_true", default=None,
+                    help="a mailbox flow (connect ... ) can be job B (wire_flows.HEAD_SKIP_SESSIONS)")
+    ap.add_argument("--wired-in-loop-folders", action="store_true", default=None,
+                    help="a folder filled inside a loop is a product (wire_flows.IN_LOOP_FOLDERS)")
+    ap.add_argument("--wired-train-big", action="store_true", default=None,
+                    help="depth >= 4 training rows use the eval length caps (wire_flows.TRAIN_DEPTH4_BIG)")
     a = ap.parse_args(argv)
     C.R.configure(a.catalog, a.schema)
     cat = C.load_cat(a.catalog)
@@ -674,8 +696,18 @@ def main(argv=None):
     build(records, cat, a.out_dir, a.n_jobs, a.n_split, a.seed, val_records=val, n_val_jobs=a.n_val_jobs,
           n_val_split=a.n_val_split, skip=eval_skip_keys(a.skip_requests),
           guard=NoGuard() if a.no_leak_guard else leak_guard(), n_wired=a.n_wired, n_grammar_split=a.n_grammar_split,
-          n_heldout_wired=a.n_heldout_wired, n_heldout_processes=a.n_heldout_processes)
+          n_heldout_wired=a.n_heldout_wired, n_heldout_processes=a.n_heldout_processes,
+          wired_opts=wired_opts_of(a))
     return 0
+
+
+def wired_opts_of(a):
+    """make_wired_rows keywords from the --wired-* flags that were given ({} when none was)."""
+    import wire_flows as W
+    opts = {"depths": W.parse_depths(a.wired_depths), "first_share": a.wired_first_share,
+            "twin_share": a.wired_twin_share, "head_skip_sessions": a.wired_head_skip_sessions,
+            "in_loop_folders": a.wired_in_loop_folders, "train_big": a.wired_train_big}
+    return {k: v for k, v in opts.items() if v is not None}
 
 
 if __name__ == "__main__":

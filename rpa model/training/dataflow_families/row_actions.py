@@ -11,6 +11,7 @@ excel/create_workbook + write_table + save + close (datatable/write_to_file writ
 import re
 
 from gen_targeted import pick, style, snake
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ slots
 
@@ -586,8 +587,14 @@ def f_build_output_table(B, rng):
                   "path": b.inp("output_csv", "The CSV file to write.", ext="csv"), "format": "csv"})
         if rng.random() < 0.4:
             wtf["args"]["delimiter"] = ";"
-            wsay = rng.choice(["save them as a semicolon-separated CSV (delimiter ;)", "export them to a CSV using ; as the delimiter"])
-            hsay = "; delimiter wali CSV me save karo"
+            if FP.on():     # csv/write takes a delimiter too: the "format" cue still names write_to_file
+                wsay, hsay = FP.table_file(rng, "them")
+                wsay, hsay = wsay + ", with ; as the delimiter", hsay + ", ; delimiter ke saath"
+            else:
+                wsay = rng.choice(["save them as a semicolon-separated CSV (delimiter ;)", "export them to a CSV using ; as the delimiter"])
+                hsay = "; delimiter wali CSV me save karo"
+        elif FP.on():
+            wsay, hsay = FP.table_file(rng, "them")
         else:
             wsay = rng.choice(["save them as a CSV file", "export them to a csv"])
             hsay = "CSV file me save karo"

@@ -52,7 +52,8 @@ from reword import base_family  # noqa: E402
 
 SOURCES = (("wired", 0.5), ("composed", 0.25), ("linked", 0.25))
 WIRED_DEPTHS = ((2, 0.4), (3, 0.35), (4, 0.25))
-STOP_SHARE = 0.15               # rows whose answer is the stop
+STOP_SHARE = 0.15               # rows whose answer is the stop (round 4 passes --stop-share 0.35: 99 of 150 step
+                                # runs in round 3 never said "All parts done"); the default keeps round 3's rows
 DISTRACTOR_SHARE = 0.10         # rows with a later block already in the done list
 SAMPLE_SHARE = 0.30             # continue rows cut from the model's own answers (when samples are given)
 PER_SEQ = 30                    # processes per action sequence
@@ -442,9 +443,12 @@ def make_processes(records, n, seed, cat, big_records=(), guard=None, skip=(), w
     return out
 
 
-def make_rows(processes, n, seed, samples=(), cat=None, cat_path=None, why=None):
-    """n state rows from the processes (and the model's samples): STOP_SHARE stop rows, DISTRACTOR_SHARE distractor
-    rows, the rest continue rows, of which up to SAMPLE_SHARE cut from samples. Returns (rows, stats)."""
+def make_rows(processes, n, seed, samples=(), cat=None, cat_path=None, why=None, stop_share=None):
+    """n state rows from the processes (and the model's samples): stop_share (STOP_SHARE) stop rows, DISTRACTOR_SHARE
+    distractor rows, the rest continue rows, of which up to SAMPLE_SHARE cut from samples. Returns (rows, stats).
+    When there are too few stop or distractor rows the gap is filled with continue rows, and stats say how many
+    were short ("stop_short" / "distractor_short", only when above 0)."""
+    stop_share = STOP_SHARE if stop_share is None else float(stop_share)
     why = why if why is not None else Counter()
     rng = random.Random(seed * 100 + 7)
     cont, stops, dis = [], [], []
@@ -464,7 +468,7 @@ def make_rows(processes, n, seed, samples=(), cat=None, cat_path=None, why=None)
             (samp_stop if got[0]["stop"] else samp).append(got[0])
     for x in (cont, stops, dis, samp, samp_stop):
         rng.shuffle(x)
-    n_stop, n_dis = int(round(n * STOP_SHARE)), int(round(n * DISTRACTOR_SHARE))
+    n_stop, n_dis = int(round(n * stop_share)), int(round(n * DISTRACTOR_SHARE))
     n_cont = n - n_stop - n_dis
     n_samp = min(len(samp), int(round(n_cont * SAMPLE_SHARE)))
     stop_rows = (samp_stop + stops)[:n_stop]
@@ -480,18 +484,21 @@ def make_rows(processes, n, seed, samples=(), cat=None, cat_path=None, why=None)
              "depths": dict(Counter(r["of"] for r in rows)),
              "sources": dict(Counter(r["source"].split(":")[1] for r in rows)),
              "skipped": dict(why.most_common())}
+    short = {"stop_short": max(0, n_stop - len(stop_rows)), "distractor_short": max(0, n_dis - len(dis_rows))}
+    stats.update({k: v for k, v in short.items() if v})     # a shortfall is reported, not hidden in continue rows
     return rows, stats
 
 
 def build(records, cat, out_dir, n, seed, big_records=(), samples_path=None, cat_path=None, guard=None, skip=(),
-          log=print):
+          log=print, stop_share=None):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     why = Counter()
     # a process gives about (depth + 2) rows, but the stop / distractor rows above their share are left out
+    # (each process gives one stop row: a stop share above about 0.45 needs more processes than this)
     procs = make_processes(records, max(1, int(n / 2.2)), seed, cat, big_records, guard, skip, why, log)
     samples = read_samples(samples_path) if samples_path else []
-    rows, st = make_rows(procs, n, seed, samples, cat, cat_path, why)
+    rows, st = make_rows(procs, n, seed, samples, cat, cat_path, why, stop_share=stop_share)
     M.write_jsonl(out / "state_records.jsonl", rows)
     M.write_jsonl(out / "state_processes.jsonl", procs)
     with open(out / "state_report.json", "w", encoding="utf-8") as fo:
@@ -591,6 +598,8 @@ def main(argv=None):
                     help="jsonl of the model's long answers for state_processes.jsonl rows (+ 'answer')")
     ap.add_argument("--skip-requests", nargs="*", default=[str(HERE.parent / "eval" / "compose_requests.jsonl")])
     ap.add_argument("--no-leak-guard", action="store_true", help="skip the eval-prompt leak check (tests only)")
+    ap.add_argument("--stop-share", type=float, default=None,
+                    help=f"share of stop rows (default STOP_SHARE {STOP_SHARE}; round 4: 0.35)")
     a = ap.parse_args(argv)
     if a.render:
         if len(a.out_dir) != 2:
@@ -601,7 +610,8 @@ def main(argv=None):
     cat = C.load_cat(a.catalog)
     big = M.read_jsonl(a.big_records) if a.big_records else []
     build(M.read_jsonl(a.records), cat, a.out_dir[0], a.n, a.seed, big, a.from_samples, a.catalog,
-          guard=M.NoGuard() if a.no_leak_guard else M.leak_guard(), skip=M.eval_skip_keys(a.skip_requests))
+          guard=M.NoGuard() if a.no_leak_guard else M.leak_guard(), skip=M.eval_skip_keys(a.skip_requests),
+          stop_share=a.stop_share)
     return 0
 
 

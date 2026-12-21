@@ -1,7 +1,9 @@
 """wire_flows (round 3 G1 wired job rows): every wired process and every job row passes StrictCheck and the platform
 checker, glue_edges are never empty (a glue step adds its own edges), held-out (test / val) family pairs never reach
 training while the held-out set uses only test pairs, the per-skeleton and per-sequence caps hold, 3-job chains are
-made, at least 60% of the job rows have no sequence word, and a seed gives the same rows.
+made, at least 60% of the job rows have no sequence word, and a seed gives the same rows. Round-4 switches (all off by
+default, off = the round-3 rows): un-wired twins keep their own read, job 1 rows by share, a mailbox flow as job B,
+folders filled in a loop, weighted depths with depth 4, and build's wired_opts in jobs_report.json.
 
 The wiring, wording and allow-list checks need no schema. The checks on generated records need the platform flow
 schema (OOA_SCHEMA, as test_glue_drills / test_reword) and are skipped without it; RPA_RECORDS (generator records)
@@ -333,6 +335,172 @@ def test_same_seed_same_rows_and_build_files():
     out = M.read_jsonl(os.path.join(d, "wired_jobs_records.jsonl"))
     assert out and all(r["source"].startswith("wired:") for r in out)
     assert os.path.exists(os.path.join(d, "wired_process_records.jsonl"))
+
+
+# ------------------------------------------------------------------------------- round-4 switches (all opt-in)
+
+
+def test_twin_of_a_head_link_keeps_its_own_read():
+    """TWIN_SHARE: the twin of a head-linked job B is B before the link: its own words, its own csv/read, the same
+    earlier variables given (A's product a distractor), no glue edges, source <wired>:twin."""
+    parts = [_rec(A, "Read orders.csv and collect every row", "m.a"),
+             _rec(B, "Read the Vendors CSV and keep the rows where Status is Open", "m.b")]
+    why = Counter()
+    proc = W.wire_parts(parts, random.Random(3), CAT, why, plan=[("out:ooa.list/add_item.list", "head:csv")])
+    assert proc is not None, why
+    assert any(s.get("action") == "ooa.csv/read" for s in proc["orig_slices"][1])
+    rec = {"request": "r", "source": "wired:m.a+m.b", "flow": proc["flow"], "jobs": proc["texts"]}
+    real = M.flow_problems
+    M.flow_problems = lambda *a, **k: []
+    try:
+        plain = W.job_rows(proc, rec, CAT, Counter())
+        rows = W.job_rows(proc, rec, CAT, Counter(), twin_share=1.0, rng=random.Random(1))
+    finally:
+        M.flow_problems = real
+    assert len(plain) == 1 and not plain[0].get("twin")
+    assert len(rows) == 2 and rows[0] == plain[0]
+    tw = rows[1]
+    acts = [s["action"] for s in tw["flow"]["steps"]]
+    assert tw["twin"] and tw["source"] == "wired:m.a+m.b:twin" and tw["glue_edges"] == []
+    assert acts[0] == "ooa.csv/read" and "ooa.datatable/from_records" not in acts
+    assert "Vendors" in tw["request"] and tw["variables"] == rows[0]["variables"]
+    assert "picked" in {v["name"] for v in tw["variables"]}                         # A's product: a distractor
+    assert "vendors_csv" in {v["name"] for v in tw["flow"]["variables"]}
+    assert tw["parts"] == [["ooa.csv/read", "ooa.datatable/filter"]]
+
+
+def test_first_share_draws_job_one_rows_only_when_on():
+    parts = [_rec(A, "Read orders.csv and collect every row", "m.a"),
+             _rec(B, "Read the Vendors CSV and keep the rows where Status is Open", "m.b")]
+    proc = W.wire_parts(parts, random.Random(3), CAT, Counter(), plan=[("out:ooa.list/add_item.list", "head:csv")])
+    rec = {"request": "r", "source": "wired:m.a+m.b", "flow": proc["flow"], "jobs": proc["texts"]}
+
+    class NoDraw(random.Random):
+        def random(self):
+            raise AssertionError("no draw when the switches are off")
+    real = M.flow_problems
+    M.flow_problems = lambda *a, **k: []
+    try:
+        off = W.job_rows(proc, rec, CAT, Counter(), rng=NoDraw())
+        on = W.job_rows(proc, rec, CAT, Counter(), first_share=1.0, rng=random.Random(1))
+    finally:
+        M.flow_problems = real
+    assert [r["job"] for r in off] == [2]
+    assert [r["job"] for r in on] == [1, 2] and on[0]["variables"] == [] and on[0]["glue_edges"] == []
+
+
+def test_head_skip_sessions_lets_a_mailbox_flow_be_job_b():
+    con = {"id": "c1", "action": "ooa.email/connect", "args": {"imap_host": "$h"}}
+    retry = [{"id": "c0", "action": "core/set", "args": {"variable": "ok", "value": False}},
+             {"id": "c2", "action": "core/loop", "args": {"iterator": "times", "count": 3},
+              "children": [{"id": "c3", "action": "core/try", "children": [dict(con, id="c4")]}]},
+             {"id": "c5", "action": "core/if", "args": {"condition": "not $ok"},
+              "children": [{"id": "c6", "action": "core/throw", "args": {"code": "X", "message": "m"}}]}]
+    tail = [B["steps"][0], B["steps"][1], {"id": "d1", "action": "ooa.email/disconnect", "args": {}}]
+    for head in ([con], retry):
+        steps = copy.deepcopy(head + tail)
+        assert "head:csv" not in {c["sig"] for c in W.consumers(steps, B["variables"])}
+        real = W.HEAD_SKIP_SESSIONS
+        W.HEAD_SKIP_SESSIONS = True
+        try:
+            cs = {c["sig"]: c for c in W.consumers(steps, B["variables"])}
+        finally:
+            W.HEAD_SKIP_SESSIONS = real
+        c = cs["head:csv"]
+        assert c["drop"] == [len(head)] and c["before"] == steps[:len(head)]      # the session stays, before the head
+
+
+def test_in_loop_folders_counts_a_folder_input_filled_in_a_loop():
+    vs = [_v("inbox_folder", direction="input", desc="The Inbox folder."), _v("mails", "List"), _v("mail", "Dictionary"),
+          _v("saved", "List")]
+    steps = [{"id": "s1", "action": "core/loop", "args": {"iterator": "list", "over": "$mails", "as": "mail"},
+              "children": [{"id": "s2", "action": "ooa.email/save_attachments",
+                            "args": {"id": "$mail.id", "target_folder": "$inbox_folder"}, "out": {"files": "saved"}}]}]
+    sigs = {p["sig"] for p in W.producers(steps, vs)}
+    assert "arg:ooa.email/save_attachments.target_folder" not in sigs
+    real = W.IN_LOOP_FOLDERS
+    W.IN_LOOP_FOLDERS = True
+    try:
+        got = W.producers(steps, vs)
+    finally:
+        W.IN_LOOP_FOLDERS = real
+    assert {p["sig"] for p in got} == {"arg:ooa.email/save_attachments.target_folder"}   # the in-loop files: still no
+    assert got[0]["var"] == "inbox_folder" and got[0]["kind"] == "folder"
+
+
+def test_parse_depths():
+    assert W.parse_depths(None) is None and W.parse_depths("") is None
+    assert W.parse_depths("2,3") == ((2, 0.5), (3, 0.5))
+    got = W.parse_depths("2:0.5,3:0.35,4:0.15")
+    assert [d for d, _ in got] == [2, 3, 4] and abs(sum(w for _, w in got) - 1) < 1e-9 and abs(got[2][1] - 0.15) < 1e-9
+    for bad in ("2:0", "0", "x"):
+        try:
+            W.parse_depths(bad)
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_round4_switches_off_give_round3_rows():
+    """Every switch at its off value: the rows, processes and stats are the default call's, with no new stats key."""
+    got = _made()
+    if got is None:
+        return
+    recs, cat = _real()
+    rows, procs, st = got
+    off = W.make_wired_rows(recs, 150, 5, cat, ix=_index(), first_share=0.0, twin_share=0.0, head_skip_sessions=False,
+                            in_loop_folders=False, train_big=False)
+    assert off == (rows, procs, st)
+    assert "twins" not in st and "switches" not in st
+    assert len(rows) == 150 and all(any(r["process_request"] == p["request"] for r in rows) for p in procs)
+
+
+def test_round4_switches_on_twins_job1_and_depth4():
+    got = _real()
+    if got is None:
+        return
+    recs, cat = got
+    rows, procs, st = W.make_wired_rows(recs, 160, 5, cat, ix=_index(), first_share=0.3, twin_share=1.0,
+                                        head_skip_sessions=True, in_loop_folders=True, train_big=True,
+                                        depths=W.parse_depths("2:0.5,3:0.35,4:0.15"))
+    assert len(rows) == 160 and len({M.row_key(r) for r in rows}) == 160
+    tw = [r for r in rows if r.get("twin")]
+    assert st["twins"] == len(tw) >= 40, st
+    assert st["job1_rows"] > 0 and st["depth_made"].get("4", 0) > 0 and st["switches"]["twin_share"] == 1.0
+    assert set(st["depth_tried"]) == {"2", "3", "4"}
+    wired_heads = {r["process_request"]: r for r in rows if not r.get("twin")}
+    for r in tw:
+        assert r["source"].endswith(":twin") and r["glue_edges"] == [] and r["job"] >= 2
+        assert not M.flow_problems(cat, r["request"], r["flow"], {v["name"] for v in r["variables"]}), r["request"]
+        assert r["process_request"] in wired_heads
+    # a twin of a csv head link keeps csv/read; its wired sibling dropped it
+    reads = [r for r in tw if r["flow"]["steps"] and any(s.get("action") == "ooa.csv/read" for s in r["flow"]["steps"])]
+    assert reads
+    for r in rows:
+        if r["job"] == 1:
+            assert r["variables"] == [] and not r.get("twin")
+
+
+def test_build_passes_wired_opts_and_reports_them():
+    got = _real()
+    if got is None:
+        return
+    recs, cat = got
+    d = tempfile.mkdtemp()
+    rep = M.build(recs[:400], cat, d, 0, 0, 3, n_val_jobs=0, n_val_split=0, log=lambda *_: None, n_wired=30,
+                  wired_opts={"twin_share": 1.0, "first_share": None})
+    assert rep["wired_opts"] == {"twin_share": 1.0}
+    out = M.read_jsonl(os.path.join(d, "wired_jobs_records.jsonl"))
+    assert any(r.get("twin") for r in out)
+    with open(os.path.join(d, "jobs_report.json"), encoding="utf-8") as f:
+        assert json.load(f)["wired_opts"] == {"twin_share": 1.0}
+    import argparse
+    a = argparse.Namespace(wired_depths="2:1,4:1", wired_first_share=0.3, wired_twin_share=None,
+                           wired_head_skip_sessions=True, wired_in_loop_folders=None, wired_train_big=None)
+    assert M.wired_opts_of(a) == {"depths": ((2, 0.5), (4, 0.5)), "first_share": 0.3, "head_skip_sessions": True}
+    a0 = argparse.Namespace(wired_depths=None, wired_first_share=None, wired_twin_share=None,
+                            wired_head_skip_sessions=None, wired_in_loop_folders=None, wired_train_big=None)
+    assert M.wired_opts_of(a0) == {}
 
 
 if __name__ == "__main__":

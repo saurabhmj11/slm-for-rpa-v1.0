@@ -14,6 +14,7 @@ and written to CSV."""
 import re
 
 from gen_targeted import pick, style, snake, PEOPLE
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 _PEOPLE = dict(PEOPLE)
 _PEOPLE.update({"the logistics team": "Logistics team email address.", "the compliance team": "Compliance team email address."})
@@ -298,7 +299,10 @@ def write_results(b, rng, var, things, cols_said, kind=None):
     kind = kind or rng.choice(["xlsx", "xlsx", "csv"])
     if kind == "csv":
         p = b.inp("results_csv", "Where to save the results CSV.", ext="csv")
-        return [b.s("ooa.csv/write", "Write the results CSV", {"table": "$" + var, "path": p, "header": True})], p, \
+        st = [b.s("ooa.csv/write", "Write the results CSV", {"table": "$" + var, "path": p, "header": True})]
+        if FP.on():
+            return (st, p) + FP.csv_write(rng, f"the results{cols_said}")
+        return st, p, \
             pick(rng, [f"save the results{cols_said} as a CSV", f"write them{cols_said} to a csv file"]), "csv me save karo"
     sh = rng.choice(OUT_SHEETS)
     p = b.inp("results_workbook", "Where to save the results workbook.", ext="xlsx")
@@ -663,7 +667,8 @@ def f_scrape_paginate(B, rng):
         extra.append(f"keep only the rows where {T['fcol']} is {fv}")
     steps.append(b.s("ooa.browser/close", "Close the browser", {}))
     out = b.inp("output_csv", f"Where to save the {T['things']} CSV.", ext="csv")
-    if rng.random() < 0.5:
+    # the request says only "as a CSV" / "write a csv": with OOA_DISJOINT_FORMATS that is csv/write (the draw is kept)
+    if rng.random() < 0.5 or FP.on():
         steps.append(b.s("ooa.csv/write", "Write the CSV", {"table": "$" + src, "path": out, "header": True}))
     else:
         steps.append(b.s("ooa.datatable/write_to_file", "Write the CSV", {"table": "$" + src, "path": out, "format": "csv"}))

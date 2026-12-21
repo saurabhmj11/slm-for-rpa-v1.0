@@ -1089,6 +1089,47 @@ def refine4_replay(stats):
     return round(REFINE4_REPLAY + sum(v for n, v in REFINE4_PAIRDRILL.items() if n not in stats), 6)
 
 
+# 5one (round 4 SFT "4one", notes/ROUND4_FIX_PLAN.md 4b; train_pc --recipe 5one): the whole-flow skill. Round 3's
+# 4jobs mix gave the whole composed-flow files only the 1% replay (REFINE4_REPLAY, with plan_mixture's 0.01-view
+# floor): about 3% of the tokens, while wired job rows took 34% and state rows 22%, and composed fell from 20.5 to 19
+# of 150. Here every file the plan's table names has an explicit TOKEN share (the plan's table is in tokens, so no
+# row -> token step), and only REFINE5_REPLAY (2%) is spread over the files no share names. The 4jobs recipe and its
+# shares are untouched. Files the round-4 data step makes new (split-job rows, bookkeeping drills) are optional:
+# plan_topup gives a missing file's share to the others (the table says so), the others are RECIPE_NEEDS.
+REFINE5_COMPOSED = {"compose2e2_train.jsonl": 0.07, "compose_train.jsonl": 0.05, "dataflow_big_train.jsonl": 0.05,
+                    "glue2e_train.jsonl": 0.03}                                   # whole composed flows 20%
+REFINE5_SPLITJOBS = {"splitjobs_train.jsonl": 0.18}    # one clause from the serving splitter, composed wording (new)
+REFINE5_BASE = {n: round(s * 0.18 / sum(_BASE4.values()), 6) for n, s in _BASE4.items()}   # base singles 18%
+REFINE5_WIRED = {"wired_jobs_train.jsonl": 0.15}       # with 1:1 twins, job 1 rows 0.3, depth 4 at 15% (make_jobs_data
+                                                       # --wired-twin-share 1 --wired-first-share 0.3 --wired-depths ..)
+REFINE5_JOBS = {"jobs_train.jsonl": 0.05, "split_train.jsonl": 0.02, "grammar_split_train.jsonl": 0.01}  # 3jobs 8%
+REFINE5_DRILLS = {"pairdrill_train.jsonl": 0.025, "nearmiss2e_train.jsonl": 0.025}       # format / pair drills 5%
+REFINE5_LONG = {"decomposition_train.jsonl": 0.02, "long_train.jsonl": 0.02}              # 4%
+REFINE5_FIX = {"own_fix_train.jsonl": 0.04}            # from the model's real failures
+REFINE5_BOOKKEEP = {"bookkeep_train.jsonl": 0.03}      # connect/disconnect, open/save/close, list add/size (new)
+REFINE5_STATE = {"state_train.jsonl": 0.03}            # 35% stop rows (make_state_rows --stop-share 0.35)
+REFINE5_SHARES = dict(**REFINE5_COMPOSED, **REFINE5_SPLITJOBS, **REFINE5_BASE, **REFINE5_WIRED, **REFINE5_JOBS,
+                      **REFINE5_DRILLS, **REFINE5_LONG, **REFINE5_FIX, **REFINE5_BOOKKEEP, **REFINE5_STATE)
+REFINE5_REPLAY = 0.02                                  # every other file (REFINE4_DROP never)
+REFINE5_OPTIONAL = tuple(REFINE5_SPLITJOBS) + tuple(REFINE5_BOOKKEEP)
+REFINE5_RECIPES = ("5one",)
+# the files 5one exists to train on (recipe_missing / train_pc --check): the composed files, the wired / job / split /
+# state rows and own_fix; the drills, decomposition / long and the base files keep their shares when present
+RECIPE_NEEDS["5one"] = tuple(REFINE5_COMPOSED) + tuple(REFINE5_WIRED) + tuple(REFINE5_JOBS) + tuple(REFINE5_FIX) \
+    + tuple(REFINE5_STATE)
+SPLIT_RECIPES = SPLIT_RECIPES + REFINE5_RECIPES        # trained on job, split and state rows: both marks
+STEP_RECIPES = STEP_RECIPES + REFINE5_RECIPES
+
+
+def plan_refine5(stats, budget_tokens):
+    """(views, stats used) for a 5one round: REFINE5_SHARES as token shares, REFINE5_REPLAY over the other files,
+    REFINE4_DROP left out, at most REFINE2B_MAX_VIEWS views per row and a small view floor (REFINE4RFT_MIN_VIEWS) so
+    no unnamed file is lifted to 1% of its rows."""
+    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    return plan_topup(stats, budget_tokens, REFINE5_SHARES, REFINE5_REPLAY, max_views=REFINE2B_MAX_VIEWS,
+                      min_views=REFINE4RFT_MIN_VIEWS), stats
+
+
 # plan-lite answers (plan A "Format A/B"): the plan lines become action ids only, on one line,
 # "1. excel/open > 2. loop files: file/copy"; the Flow is unchanged (parse_answer reads a plan line without "(id)"
 # as text, so nothing downstream changes). make_round3_data --plan-lite writes the 4jobs files this way and all but
@@ -1258,6 +1299,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views, stats = plan_refine4(stats, b, read_mix4(sft_dir))
     elif mode == "refine" and recipe in REFINE4RFT_RECIPES:
         views, stats = plan_refine4rft(stats, b, read_mix4(sft_dir))
+    elif mode == "refine" and recipe in REFINE5_RECIPES:
+        views, stats = plan_refine5(stats, b)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

@@ -31,6 +31,8 @@ Here one input of job B is rebound to job A's variable:
 
     python training/wire_flows.py RECORDS OUT_DIR [--n 20000] [--seed 11] [--heldout] [--depths 2,3]
                                   [--n-processes 0] [--include-first] [--catalog CAT] [--schema SCHEMA]
+                                  [--first-share 0.3] [--twin-share 1.0] [--head-skip-sessions]
+                                  [--in-loop-folders] [--train-big]   (round-4 switches, all off by default)
 writes OUT_DIR/wired_jobs_records.jsonl (job rows), wired_process_records.jsonl (the whole processes),
 wired_report.json; --heldout also writes wired_eval.jsonl (eval rows: prompt, must, area, source, gold).
 """
@@ -52,6 +54,26 @@ NO_SEQ_SHARE = 0.6              # rows and processes with no sequence word
 DEPTHS_TRAIN = ((2, 0.65), (3, 0.35))
 DEPTHS_EVAL = ((2, 1 / 3), (3, 1 / 3), (4, 1 / 3))
 FIRST_SHARE = 0.0               # job 1 rows kept (a job 1 is a plain single flow, the base data has plenty)
+# Round-4 opt-in switches (notes/ROUND4_FIX_PLAN.md 3 and 4b). Each default keeps the round-3 wired data byte for byte;
+# make_wired_rows takes each as a parameter (wire_flows --first-share / --twin-share / --head-skip-sessions /
+# --in-loop-folders / --train-big, make_jobs_data --wired-*).
+#   FIRST_SHARE         > 0: about this share of processes also give their job 1 row (drawn per process; 0 draws
+#                       nothing). Before, job 1 rows came only with include_first, which the round driver never set.
+#   TWIN_SHARE          > 0: a wired job row also gets a contrastive twin with this probability: the same job B in its
+#                       own words, un-wired (it keeps its own csv/read, excel open/close or file/list) with the same
+#                       earlier variables given, A's product among them as a distractor. Serving hands every earlier
+#                       variable to each job, so without twins job B learns to drop its own read whenever an earlier
+#                       variable is in context (round 3: csv/read missed in 17 of 40 independent requests).
+#   HEAD_SKIP_SESSIONS  the head scan also skips a leading */connect step and the connect retry block (loop + its
+#                       "all attempts failed" if), which stay before the head: a mailbox flow can then be job B.
+#   IN_LOOP_FOLDERS     a folder-kind arg producer inside a loop (email/save_attachments target_folder) counts when
+#                       the arg is a plain declared input: the folder is the same one on every pass.
+#   TRAIN_DEPTH4_BIG    training rows at depth >= 4 use the eval caps (EVAL_MAX_REQUEST / EVAL_MAX_JSON); with the
+#                       training caps a depth-4 request rarely fits and the drawer spends its tries there.
+TWIN_SHARE = 0.0
+HEAD_SKIP_SESSIONS = False
+IN_LOOP_FOLDERS = False
+TRAIN_DEPTH4_BIG = False
 EVAL_MAX_REQUEST = 1100         # depth 4 eval requests and flows may be longer than training's caps
 EVAL_MAX_JSON = 16000
 
@@ -189,11 +211,13 @@ def producers(steps, variables, strict=None):
             t = strict.out_type(st, k) if strict else None
             out.append({"sig": sig, "kind": PRODUCERS[sig], "var": v, "id": st.get("id"), "action": act, "key": k,
                         "type": t})
-        if in_loop:
+        if in_loop and not IN_LOOP_FOLDERS:
             continue
         for k, v in (st.get("args") or {}).items() if isinstance(st.get("args"), dict) else []:
             sig = f"arg:{act}.{k}"
             name = _plain_ref(v)
+            if in_loop and not (PRODUCERS.get(sig) == "folder" and name and declared.get(name, {}).get("direction") == "input"):
+                continue                      # IN_LOOP_FOLDERS: only a folder input, the same folder on every pass
             if sig in PRODUCERS and name and name in declared:
                 out.append({"sig": sig, "kind": PRODUCERS[sig], "var": name, "id": st.get("id"), "action": act,
                             "key": k, "type": strict.in_type(act, k) if strict else None})
@@ -209,6 +233,24 @@ def _inputs(variables):
     return {v["name"]: v for v in variables if isinstance(v, dict) and v.get("direction") == "input" and v.get("name")}
 
 
+def _opens_session(st):
+    return isinstance(st, dict) and str(st.get("action") or "").endswith("/connect")
+
+
+def _session_head(top, h):
+    """HEAD_SKIP_SESSIONS: top[h] is a session opening the head scan may pass over: a */connect step, the connect
+    retry loop (a core/loop with a */connect inside), or the "every attempt failed" if (a core/if that throws) right
+    after that loop."""
+    st = top[h]
+    if _opens_session(st):
+        return True
+    if st.get("action") == "core/loop" and any(_opens_session(x) for x in R.walk([st])):
+        return True
+    return (st.get("action") == "core/if" and h > 0 and top[h - 1].get("action") == "core/loop"
+            and any(_opens_session(x) for x in R.walk([top[h - 1]]))
+            and any(x.get("action") == "core/throw" for x in R.walk([st])))
+
+
 def consumers(steps, variables):
     """Consumer slots of one part's steps: [{"sig", "mode": "head"|"arg", "input": u, "main": the variable B goes on
     with (head), "drop": top-level positions a head removes, "at": position of the head}]."""
@@ -216,7 +258,8 @@ def consumers(steps, variables):
     top = [s for s in steps if isinstance(s, dict)]
     out = []
     h = 0
-    while h < len(top) and top[h].get("action") in ("core/set", "core/log", "core/comment"):
+    while h < len(top) and (top[h].get("action") in ("core/set", "core/log", "core/comment")
+                            or (HEAD_SKIP_SESSIONS and _session_head(top, h))):
         h += 1
     if h < len(top):
         s0 = top[h]
@@ -491,6 +534,7 @@ def wire_parts(parts, rng, cat, why, plan=None, max_request=C.MAX_REQUEST, max_j
     variables = joined.get("variables") or []
     ids = {s.get("id") for s in R.walk(joined["steps"])}
     texts = [part_text(r, i == 0) for i, r in enumerate(parts)]
+    orig_slices, orig_texts = copy.deepcopy(slices), list(texts)       # before linking: the twins' (TWIN_SHARE)
     strict = C._strict(cat)
     edges, glues, links = [], [None] * len(parts), []
     for k in range(1, len(parts)):
@@ -534,7 +578,8 @@ def wire_parts(parts, rng, cat, why, plan=None, max_request=C.MAX_REQUEST, max_j
         why["wire: flow too long"] += 1
         return None
     return {"flow": flow, "texts": texts, "slices": slices, "edges": edges, "glue": glues, "parts": parts,
-            "links": links, "max_request": max_request}
+            "links": links, "max_request": max_request, "orig_slices": orig_slices, "orig_texts": orig_texts,
+            "orig_variables": copy.deepcopy(variables)}
 
 
 def join_request(texts, rng, seq=None):
@@ -609,10 +654,18 @@ def finish_process(proc, rng, cat, why, guard=None, skip=(), seq=None):
     return rec
 
 
-def job_rows(proc, rec, cat, why, include_first=False):
+def job_rows(proc, rec, cat, why, include_first=False, first_share=0.0, twin_share=0.0, rng=None):
     """The job rows of a finished wired process (make_jobs_data.job_row plus parts / glue_edges), or None when one
-    fails make_jobs_data.flow_problems."""
+    fails make_jobs_data.flow_problems.
+
+    first_share (FIRST_SHARE) > 0: the job 1 row is also kept for about that share of processes (one rng draw per
+    process; a job 1 row that fails the checks is left out, the process is kept). twin_share (TWIN_SHARE) > 0: after
+    each wired row, with that probability, its un-wired twin (twin_row). Both 0 (the defaults): no draw, the rows of
+    round 3."""
     import make_jobs_data as M
+    first = include_first
+    if not first and first_share > 0:
+        first = rng.random() < first_share
     rows, given = [], []
     for k, (r, sl) in enumerate(zip(proc["parts"], proc["slices"]), 1):
         flow = M.job_flow(r["flow"], rec["flow"]["variables"], sl)
@@ -621,16 +674,46 @@ def job_rows(proc, rec, cat, why, include_first=False):
             why["wire: job with no real action"] += 1
             return None
         names = {v["name"] for v in given}
-        if (k > 1 or include_first) and M.flow_problems(cat, job, flow, names):
-            why["wire: job flow problems"] += 1
-            return None
-        if k > 1 or include_first:
+        keep = k > 1 or first
+        if keep and M.flow_problems(cat, job, flow, names):
+            if k == 1 and not include_first:          # a drawn job 1 row (first_share): only that row is left out
+                why["wire: job 1 row problems"] += 1
+                keep = False
+            else:
+                why["wire: job flow problems"] += 1
+                return None
+        if keep:
             parts, edges = job_gold(proc, k)
             row = M.job_row(job, flow, copy.deepcopy(given), rec["source"], k, len(proc["parts"]))
             row.update({"parts": parts, "glue_edges": edges, "process_request": rec["request"]})
             rows.append(row)
+            if k > 1 and twin_share > 0 and rng.random() < twin_share:
+                tw = twin_row(proc, rec, cat, why, k, given)
+                if tw is not None:
+                    rows.append(tw)
         given = M.add_variables(given, flow["variables"])
     return rows
+
+
+def twin_row(proc, rec, cat, why, k, given):
+    """The contrastive twin of wired job k (TWIN_SHARE): job k's own words and flow as they were before the link (it
+    reads its own input: csv/read, excel open / get_all_cells / close, file/list stay), with the same earlier
+    variables given (the earlier job's product among them, a distractor it must not read). Source "<wired>:twin",
+    no glue edges. None when it is the same as the wired row or fails make_jobs_data.flow_problems."""
+    import make_jobs_data as M
+    sl = proc["orig_slices"][k - 1]
+    flow = M.job_flow(proc["parts"][k - 1]["flow"], proc["orig_variables"], sl)
+    job = RS._clean(proc["orig_texts"][k - 1])
+    if not C.must_of(flow) or (job == rec["jobs"][k - 1] and sl == proc["slices"][k - 1]):
+        why["wire: twin same as the wired row"] += 1
+        return None
+    if M.flow_problems(cat, job, flow, {v["name"] for v in given}):
+        why["wire: twin problems"] += 1
+        return None
+    parts = [[a for a in C.must_of(flow) if not a.startswith("core/")]]
+    row = M.job_row(job, flow, copy.deepcopy(given), rec["source"] + ":twin", k, len(proc["parts"]))
+    row.update({"parts": parts, "glue_edges": [], "process_request": rec["request"], "twin": True})
+    return row
 
 
 # ---------------------------------------------------------------------------------------------- the driver
@@ -720,6 +803,7 @@ class _Drawer:
     def __init__(self, ix, rng, depths, heldout):
         self.ix, self.rng, self.depths, self.heldout = ix, rng, depths, heldout
         self.made, self.n_seq, self.n = Counter(), 0, 0
+        self.tried = Counter()                 # draws per depth (make_wired_rows' depth stats)
 
     def draw(self):
         total = sum(w for _, w in self.depths)
@@ -727,6 +811,7 @@ class _Drawer:
             d = max(self.depths, key=lambda dw: (dw[1] / total * (self.n + 1) - self.made[dw[0]], self.rng.random()))[0]
         else:                  # a plain weighted draw now and then: a depth that keeps failing never stalls the run
             d = self.rng.choices([x for x, _ in self.depths], [w for _, w in self.depths])[0]
+        self.tried[d] += 1
         got = _draw_parts(self.ix, self.rng, d, self.heldout)
         seq = self.n_seq + 1 <= (1 - NO_SEQ_SHARE) * (self.n + 1) and self.rng.random() < 0.5
         return got, seq
@@ -775,16 +860,69 @@ def make_wired_processes(records, n, seed, cat, heldout=False, depths=None, guar
     return out, {"tries": tries, "skipped": dict(why.most_common())}
 
 
+def parse_depths(text):
+    """"2,3" (equal weights) or "2:0.5,3:0.35,4:0.15" (weights, scaled to sum 1) -> ((depth, weight), ...); None for an
+    empty text."""
+    if not text or not str(text).strip():
+        return None
+    out = []
+    for x in str(text).split(","):
+        x = x.strip()
+        if not x:
+            continue
+        d, _, w = x.partition(":")
+        out.append((int(d), float(w) if w else 1.0))
+    if not out or any(d < 1 or w <= 0 for d, w in out):
+        raise ValueError(f"bad depths {text!r}: want e.g. 2,3 or 2:0.5,3:0.35,4:0.15")
+    tot = sum(w for _, w in out)
+    return tuple((d, w / tot) for d, w in out)
+
+
+class _Switches:
+    """HEAD_SKIP_SESSIONS / IN_LOOP_FOLDERS set for one call (make_wired_rows), then put back."""
+
+    def __init__(self, head_skip_sessions, in_loop_folders):
+        self.want = {"HEAD_SKIP_SESSIONS": head_skip_sessions, "IN_LOOP_FOLDERS": in_loop_folders}
+
+    def __enter__(self):
+        g = globals()
+        self.old = {k: g[k] for k in self.want}
+        g.update({k: bool(v) for k, v in self.want.items() if v is not None})
+        return self
+
+    def __exit__(self, *exc):
+        globals().update(self.old)
+        return False
+
+
 def make_wired_rows(records, n, seed, cat, heldout=False, depths=None, guard=None, skip=(), include_first=False,
-                    ix=None, exclude=frozenset()):
+                    ix=None, exclude=frozenset(), first_share=None, twin_share=None, head_skip_sessions=None,
+                    in_loop_folders=None, train_big=None):
     """n wired job rows through make_jobs_data.compose_jobs(wire=True). Returns (rows, process records, stats).
     heldout: rows of held-out (test) family pairs only, for eval. Rows whose make_jobs_data.row_key is in exclude
-    are dropped."""
+    are dropped.
+
+    Round-4 switches (None: the module constant, whose default keeps round 3's rows): first_share (FIRST_SHARE),
+    twin_share (TWIN_SHARE), head_skip_sessions (HEAD_SKIP_SESSIONS), in_loop_folders (IN_LOOP_FOLDERS), train_big
+    (TRAIN_DEPTH4_BIG). With head_skip_sessions / in_loop_folders set the index is rebuilt with them (ix is not
+    used). Stats gain twins / job-1 rows / per-depth tries / email-disconnect rows only when a switch is on."""
+    sw = _Switches(head_skip_sessions, in_loop_folders)
+    if any(v is not None and bool(v) != globals()[k] for k, v in sw.want.items()):
+        ix = None                              # the index's slots depend on the switches
+    with sw:
+        return _make_wired_rows(records, n, seed, cat, heldout, depths, guard, skip, include_first, ix, exclude,
+                                FIRST_SHARE if first_share is None else float(first_share),
+                                TWIN_SHARE if twin_share is None else float(twin_share),
+                                TRAIN_DEPTH4_BIG if train_big is None else bool(train_big))
+
+
+def _make_wired_rows(records, n, seed, cat, heldout, depths, guard, skip, include_first, ix, exclude, first_share,
+                     twin_share, train_big):
     import make_jobs_data as M
     rng = random.Random(seed)
     ix = ix or index_records(records)
     depths = depths or DEPTHS_TRAIN            # job rows: depth 2/3 (held out too); depth 4 is for whole processes
-    big = heldout and any(d >= 4 for d, _ in depths)
+    big = (heldout or train_big) and any(d >= 4 for d, _ in depths)
     why = Counter()
     rows, procs, skel, keys, shapes, seen = [], [], Counter(), set(), Counter(), set()
     n_seq, tries = 0, 0
@@ -798,7 +936,9 @@ def make_wired_rows(records, n, seed, cat, heldout=False, depths=None, guard=Non
             continue
         parts, plan = got
         done = M.compose_jobs(parts, rng, cat, skip, guard or M.NoGuard(), why, wire=True, plan=plan, seq=seq,
-                              heldout=heldout, include_first=include_first, big=big)
+                              heldout=heldout, include_first=include_first, big=big,
+                              **({"first_share": first_share} if first_share > 0 else {}),
+                              **({"twin_share": twin_share} if twin_share > 0 else {}))
         if done is None:
             continue
         new, rec = done
@@ -823,6 +963,9 @@ def make_wired_rows(records, n, seed, cat, heldout=False, depths=None, guard=Non
                 why["sequence-word quota"] += 1
                 continue
             keep.append((r, key, sk))
+        # the last process gives only the rows still wanted (before, all of them went in and the list was cut after
+        # the loop: the same rows, but the quotas and counters then held rows that were not written)
+        keep = keep[:n - len(rows)]
         if not keep:
             continue
         shapes[shape] += 1
@@ -834,7 +977,6 @@ def make_wired_rows(records, n, seed, cat, heldout=False, depths=None, guard=Non
             n_seq += has_seq_word(r["request"])
             rows.append(r)
         procs.append(rec)
-    rows = rows[:n]
     glue = Counter(lk["glue"] or "none" for p in procs for lk in p["links"])
     stats = {"rows": len(rows), "processes": len(procs), "tries": tries,
              "depths": dict(Counter(len(p["jobs"]) for p in procs)),
@@ -843,6 +985,16 @@ def make_wired_rows(records, n, seed, cat, heldout=False, depths=None, guard=Non
              "no_seq_share": round(1 - sum(has_seq_word(r["request"]) for r in rows) / max(1, len(rows)), 3),
              "process_no_seq_share": round(1 - sum(bool(p["seq_words"]) for p in procs) / max(1, len(procs)), 3),
              "skipped": dict(why.most_common())}
+    if first_share > 0 or twin_share > 0 or train_big or HEAD_SKIP_SESSIONS or IN_LOOP_FOLDERS:
+        stats.update({
+            "twins": sum(bool(r.get("twin")) for r in rows),
+            "job1_rows": sum(r["job"] == 1 for r in rows),
+            "depth_tried": {str(d): dr.tried[d] for d in sorted(dr.tried)},
+            "depth_made": {str(d): dr.made[d] for d in sorted(dr.made)},
+            "email_disconnect_rows": sum(any(s.get("action") == "ooa.email/disconnect" for s in R.walk(r["flow"]["steps"]))
+                                         for r in rows),
+            "switches": {"first_share": first_share, "twin_share": twin_share, "train_big": bool(train_big),
+                         "head_skip_sessions": HEAD_SKIP_SESSIONS, "in_loop_folders": IN_LOOP_FOLDERS}})
     return rows, procs, stats
 
 
@@ -877,9 +1029,15 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=20000, help="job rows")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--heldout", action="store_true", help="test family pairs only (eval sets)")
-    ap.add_argument("--depths", default=None, help="e.g. 2,3 or 2,3,4 (equal weights); default 2,3 train / 2,3,4 held out")
+    ap.add_argument("--depths", default=None,
+                    help="e.g. 2,3 (equal weights) or 2:0.5,3:0.35,4:0.15; default 2,3 train / 2,3,4 held out")
     ap.add_argument("--n-processes", type=int, default=0, help="--heldout: also this many whole processes as eval rows")
     ap.add_argument("--include-first", action="store_true", help="also write job 1 rows")
+    ap.add_argument("--first-share", type=float, default=None, help="job 1 rows for this share of processes")
+    ap.add_argument("--twin-share", type=float, default=None, help="un-wired twin per wired row with this probability")
+    ap.add_argument("--head-skip-sessions", action="store_true", default=None, help="HEAD_SKIP_SESSIONS on")
+    ap.add_argument("--in-loop-folders", action="store_true", default=None, help="IN_LOOP_FOLDERS on")
+    ap.add_argument("--train-big", action="store_true", default=None, help="TRAIN_DEPTH4_BIG on")
     ap.add_argument("--catalog", default=str(HERE.parent / "data" / "catalog" / "catalog.jsonl"))
     ap.add_argument("--schema", default=os.environ.get("OOA_SCHEMA") or
                     str(HERE.parent / "platform" / "contracts" / "flow-schema" / "flow.v1.json"))
@@ -889,16 +1047,16 @@ def main(argv=None):
     C.R.configure(a.catalog, a.schema)
     cat = C.load_cat(a.catalog)
     records = M.read_jsonl(a.records)
-    depths = None
-    if a.depths:
-        ds = [int(x) for x in a.depths.split(",") if x.strip()]
-        depths = tuple((d, 1.0 / len(ds)) for d in ds)
+    depths = parse_depths(a.depths)
     guard = M.NoGuard() if a.no_leak_guard else M.leak_guard()
     skip = M.eval_skip_keys(a.skip_requests)
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ix = index_records(records)
-    rows, procs, st = make_wired_rows(records, a.n, a.seed, cat, a.heldout, depths, guard, skip, a.include_first, ix=ix)
+    rows, procs, st = make_wired_rows(records, a.n, a.seed, cat, a.heldout, depths, guard, skip, a.include_first, ix=ix,
+                                      first_share=a.first_share, twin_share=a.twin_share,
+                                      head_skip_sessions=a.head_skip_sessions, in_loop_folders=a.in_loop_folders,
+                                      train_big=a.train_big)
     write_jsonl(out / "wired_jobs_records.jsonl", rows)
     write_jsonl(out / "wired_process_records.jsonl", procs)
     report = {"jobs": st}

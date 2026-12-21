@@ -12,6 +12,7 @@ List / item / destination / name variables are randomised so the model does not 
 import re
 
 from gen_targeted import FOLDERS, DAYS, pick, fsnake, person, typo, CASUAL, FORMAL
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ wording
 
@@ -885,8 +886,11 @@ def f_file_report(B, rng):
         rp = rpn
         steps.append(b.s("ooa.csv/write", "Save the report as CSV", {"table": "$" + rv, "path": "$" + rp}))
         att = "$" + rp
-        otxt, otxt_h = rng.choice([("save it as a CSV", "CSV me save karo"), ("write the table to a csv file", "table ko csv file me likh do"),
-                                   ("save the list as a CSV report", "list ko CSV report me save karo")])
+        if FP.on():
+            otxt, otxt_h = FP.csv_write(rng, rng.choice(["it", "the table", "the list"]), "table ko ")
+        else:
+            otxt, otxt_h = rng.choice([("save it as a CSV", "CSV me save karo"), ("write the table to a csv file", "table ko csv file me likh do"),
+                                       ("save the list as a CSV report", "list ko CSV report me save karo")])
     elif out == "xlsx":
         b.inp(rpn, "The Excel report to create.", ext="xlsx")
         rp = rpn
@@ -906,8 +910,11 @@ def f_file_report(B, rng):
         sv_ = rng.choice(["saved_report", "saved_path"])
         steps.append(b.s("ooa.datatable/write_to_file", "Save the report table", {"table": "$" + rv, "path": "$" + rp}, {"path": sv_}))
         att = "$" + sv_
-        otxt, otxt_h = rng.choice([("save the table to a csv file", "table ko csv file me save karo"),
-                                   ("write it out to a report file", "report file me likh do")])
+        if FP.on():
+            otxt, otxt_h = FP.table_file(rng, rng.choice(["the table", "the report"]), "table ko ")
+        else:
+            otxt, otxt_h = rng.choice([("save the table to a csv file", "table ko csv file me save karo"),
+                                       ("write it out to a report file", "report file me likh do")])
     else:
         att = "$" + rp
         otxt, otxt_h = "write one line per file to a csv text file, header line first", "csv text file me har file ki ek line likho, pehle header line"

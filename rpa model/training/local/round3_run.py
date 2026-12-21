@@ -57,6 +57,21 @@ STAMP_AFTER = {"probe": "audit"}
 KILLED = -1000                     # a child the runner stopped at a safe point for the time budget
 SEED2_SETS = ["289", "step", "oracle", "wired_composed"]
 SEED2_OFFSET = 100000
+# OOA_GATE_PAIRED=1 (round 4, notes/ROUND4_FIX_PLAN.md 6; default off: the round-3 order and gates as they were):
+# 3b scores the start model's 289 set too (two seeds) and is gated on paired deltas against it (round3_gate.py
+# --paired); every judged stage runs its second seed BEFORE its gate decides (a one-seed kill, one more epoch or
+# undecided is never final), and its gate gets both seeds' per-request answers for the paired report
+PAIRED_ENV = "OOA_GATE_PAIRED"
+PAIRED_REF_SETS = ["289"]          # the start model's sets in paired 3b (the gate reads the 289 set's answers)
+
+
+def gate_paired(env=None):
+    return (os.environ if env is None else env).get(PAIRED_ENV, "0") == "1"
+
+
+def answers_beside(numbers):
+    """The 289 set's per-request answers (round3_suite's s289.json) beside each suite numbers.json path given."""
+    return [str(Path(n).parent / "s289.json") for n in numbers if n]
 SUITE_CAPPED_SETS = 5              # the suite's sets that take --minutes (289, step, oracle, wired composed, mine)
 STATE_MINUTES = 45                 # make_rft_data --state-minutes (default), on top of --minutes
 NEEDED_MODULES = ("torch", "tiktoken", "jsonschema")
@@ -1001,8 +1016,8 @@ class Run:
         return self.rel(nums)
 
     def seed2(self, s, pack, d):
-        self.step(f"{s}: the model passed its gate; scoring it again with other seeds (the gate is read on the mean "
-                  "of both runs)")
+        why = "the second seed before its gate decides (paired mode)" if gate_paired() else "the model passed its gate"
+        self.step(f"{s}: {why}; scoring it again with other seeds (the gate is read on the mean of both runs)")
         return self.suite(f"{s}_seed2", pack, d, SEED2_SETS, SEED2_OFFSET)
 
     def make_pack(self, model, pack, sft_from="", tok=""):
@@ -1067,6 +1082,12 @@ class Run:
         self.make_pack(self.at(st["result"]), d / "pack")
         write_json(d / "trained.json", {"no_result": False, "pack": self.rel(d / "pack"), "model": st["result"]})
         return read_json(d / "trained.json")
+
+    def paired_args(self, new_numbers, ref_numbers):
+        """Paired mode: the per-request answer files beside the judged and reference numbers (those that exist)."""
+        na = [f for f in answers_beside(new_numbers) if self.at(f).exists()]
+        ra = [f for f in answers_beside(ref_numbers) if self.at(f).exists()]
+        return (["--new-answers"] + na + ["--ref-answers"] + ra) if na and ra else []
 
     def gate(self, stage, out, args, soft=False):
         self.need(f"{stage} gate", "gate")
@@ -1739,6 +1760,19 @@ class Run:
         self.step("3b 3/4 the eval suite on the 3b model (289, composed split / step / oracle, held-out wired, split, "
                   "your requests)")
         n = self.suite("3b", t["pack"], B / "train" / "suite")
+        if gate_paired():                # round 4: both seeds of 3b and of the start model first, one paired gate
+            n2 = self.seed2("3b", t["pack"], B / "train" / "suite_seed2")
+            r1 = self.suite("3b_ref", start_pack, B / "ref" / "suite", PAIRED_REF_SETS)
+            r2 = self.suite("3b_ref_seed2", start_pack, B / "ref" / "suite_seed2", PAIRED_REF_SETS, SEED2_OFFSET)
+            g = self.gate("3b", B / "gate.json", ["--runs", "--new", n, n2, "--ref", r1, r2, "--paired",
+                                                  "--new-answers"] + answers_beside([n, n2]) +
+                          ["--ref-answers"] + answers_beside([r1, r2]))
+            self.step("3b 4/4 the step-path gate")
+            gs = self.gate("step", B / "gate_step.json", ["--runs", "--new", n, n2], soft=True)
+            self.mark_done("3b", {"lever": ps(g.get("lever")), "pack": t["pack"], "gate": self.rel(B / "gate.json"),
+                                  "numbers": n, "numbers2": n2, "step": ps(gs.get("lever")),
+                                  "g1": probe.get("lever") == "go", "paired": True})
+            return
         g = self.gate("3b", B / "gate.json", ["--new", n])
         n2 = ""
         if g.get("lever") == "go":
@@ -1854,9 +1888,14 @@ class Run:
         n = self.suite("3c", t["pack"], C / "train" / "suite")
         refs = [self.rel(self.at(s3b["numbers"]))] + ([self.rel(self.at(s3b["numbers2"]))] if s3b.get("numbers2")
                                                       else [])
-        g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, "--ref"] + refs)
-        n2 = ""
-        if g.get("lever") == "keep":
+        if gate_paired():                # round 4: the second seed before the gate decides, paired report beside
+            n2 = self.seed2("3c", t["pack"], C / "train" / "suite_seed2")
+            g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, n2, "--ref"] + refs + self.paired_args([n, n2],
+                                                                                                         refs))
+        else:
+            g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, "--ref"] + refs)
+            n2 = ""
+        if g.get("lever") == "keep" and not n2:
             n2 = self.seed2("3c", t["pack"], C / "train" / "suite_seed2")
             g = self.gate("3c", C / "gate.json", ["--runs", "--new", n, n2, "--ref"] + refs)
         self.mark_done("3c", {"lever": ps(g.get("lever")), "pack": t["pack"], "gate": self.rel(C / "gate.json"),
@@ -1995,9 +2034,13 @@ class Run:
         refs = [self.rel(self.at(s3b["numbers"]))] + ([self.rel(self.at(s3b["numbers2"]))] if s3b.get("numbers2")
                                                       else [])
         gf = C2 / "gate.json"
-        g = self.gate("3c", gf, ["--runs", "--new", n, "--ref"] + refs)
-        n2 = ""
-        if g.get("lever") == "keep":
+        if gate_paired():                # round 4: the second seed before the gate decides
+            n2 = self.seed2(f"3c2_it{it}", best["pack"], C2 / f"it{it}" / "suite_seed2")
+            g = self.gate("3c", gf, ["--runs", "--new", n, n2, "--ref"] + refs + self.paired_args([n, n2], refs))
+        else:
+            g = self.gate("3c", gf, ["--runs", "--new", n, "--ref"] + refs)
+            n2 = ""
+        if g.get("lever") == "keep" and not n2:
             n2 = self.seed2(f"3c2_it{it}", best["pack"], C2 / f"it{it}" / "suite_seed2")
             g = self.gate("3c", gf, ["--runs", "--new", n, n2, "--ref"] + refs)
         sampled = read_json(C2 / f"it{it}" / "sampled.json") or {}
@@ -2050,9 +2093,14 @@ class Run:
         refs = [self.rel(self.at(base["numbers"]))] + ([self.rel(self.at(base["numbers2"]))]
                                                       if base.get("numbers2") else [])
         dr = self.rel(work / "dpo_report.json")
-        g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, dr, "--ref"] + refs)
-        n2 = ""
-        if g.get("lever") == "keep":
+        if gate_paired():                # round 4: the second seed before the gate decides
+            n2 = self.seed2("3d", D / "pack", D / "suite_seed2")
+            g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, n2, dr, "--ref"] + refs +
+                          self.paired_args([n, n2], refs))
+        else:
+            g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, dr, "--ref"] + refs)
+            n2 = ""
+        if g.get("lever") == "keep" and not n2:
             n2 = self.seed2("3d", D / "pack", D / "suite_seed2")
             g = self.gate("3d", D / "gate.json", ["--runs", "--new", n, n2, dr, "--ref"] + refs)
         self.mark_done("3d", {"lever": ps(g.get("lever")), "pack": self.rel(D / "pack"),

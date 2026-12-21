@@ -21,6 +21,7 @@ which part the request says first ("..., then ..." / "... - but first ...")."""
 import re
 
 from gen_targeted import pick, style, snake
+from dataflow_families import format_phrases as FP   # OOA_DISJOINT_FORMATS (off: not read)
 
 # ------------------------------------------------------------------------------------------------------------ slots
 
@@ -470,11 +471,17 @@ def table_out(b, rng, tv, things):
     k = rng.choice(["csv", "csv", "dt", "xlsx"])
     if k == "csv":
         p = b.inp(snake(things) + "_csv", f"Where to save the {things} CSV.", ext="csv")
-        return [b.s("ooa.csv/write", "Write the CSV", {"table": "$" + tv, "path": p})], \
+        st = [b.s("ooa.csv/write", "Write the CSV", {"table": "$" + tv, "path": p})]
+        if FP.on():
+            return (st,) + FP.csv_write(rng, rng.choice(["it", "that", "the list"])) + ([], p)
+        return st, \
             pick(rng, ["write it to a CSV", "save that as a csv file", "put the list in a CSV"]), "CSV me likho", [], p
     if k == "dt":
         p = b.inp(snake(things) + "_file", f"Where to save the {things} file.", ext="csv")
-        return [b.s("ooa.datatable/write_to_file", "Save the table as CSV", {"table": "$" + tv, "path": p, "format": "csv"})], \
+        st = [b.s("ooa.datatable/write_to_file", "Save the table as CSV", {"table": "$" + tv, "path": p, "format": "csv"})]
+        if FP.on():
+            return (st,) + FP.table_file(rng, rng.choice(["it", "that table"])) + ([], p)
+        return st, \
             pick(rng, ["save it as a CSV file", "export that table to csv"]), "csv file me save karo", [], p
     p = b.inp(snake(things) + "_workbook", f"Where to save the {things} workbook.", ext="xlsx")
     sheet = rng.choice([None, "Summary", "List", "Report"])

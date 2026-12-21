@@ -150,12 +150,18 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            # rft's gentle lr, 3 chunks, the last chunk kept (never picked by bpb, as 4jobs); its model keeps the split
            # and step marks (it reads the 4jobs split / job / state rows again), validation as 4jobs (reported only)
            "4rft": {"steps": 300, "epoch": True, "chunks": 3, "lr": 0.04, "warmup_chunks": 1, "keep_best": False,
-                    "eval_rows": 192}}
+                    "eval_rows": 192},
+           # 5one (round 4, notes/ROUND4_FIX_PLAN.md 4b; the mix is sft_setup's REFINE5 table, recipe name "5one"):
+           # 2500 steps (about 1.1 passes of the ~82M-token mix) at lr 0.05 (3jobs at 0.04 had the best 289 score),
+           # 5 chunks of 500, the first warmed up, the LAST chunk kept (never picked by bpb, as 4jobs); validation
+           # adds the held-out wired job / split rows like 4jobs when sft_setup lists 5one with the 4jobs recipes
+           "5one": {"steps": 2500, "chunks": 5, "lr": 0.05, "warmup_chunks": 1, "keep_best": False, "eval_rows": 192}}
 # the data step that makes a recipe's own files (train_pc --check names it when they are missing)
 RECIPE_DATA = {"3jobs": "make_round3_data.py", "4jobs": "make_round3_data.py --stage 4jobs",
                "4jobsprobe": "make_round3_data.py --stage 4jobs",
                "4rft": "make_rft_data.py --rule strict, then make_round3_data.py --stage 4jobs --samples "
-                       "train_data/rft/failures.jsonl"}
+                       "train_data/rft/failures.jsonl",
+               "5one": "make_round3_data.py --stage 4jobs and the round-4 data step (sft_setup.RECIPE_NEEDS['5one'])"}
 
 
 def mark_split_task(meta, recipe):
@@ -977,7 +983,7 @@ def main(argv=None):
             env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)
         if state.get("recipe") in T.SPLIT_RECIPES:
             env["OOA_VAL_JOBS"] = "1"                  # + the held-out job and split rows (sft_setup.VAL_JOBS_FILES)
-        if state.get("recipe") in T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES:
+        if state.get("recipe") in T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES + tuple(getattr(T, "REFINE5_RECIPES", ())):
             env["OOA_VAL_4JOBS"] = "1"                 # + the held-out wired job / split rows (sft_setup.VAL_4JOBS_FILES)
         SC.ddp_env(env, world_k)                       # several GPUs: NCCL error handling + timeout (one GPU: nothing)
         # keep-best: validation before the first and after the last step of every chunk (also on a CPU)
