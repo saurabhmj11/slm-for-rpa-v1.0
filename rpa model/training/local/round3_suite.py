@@ -80,7 +80,20 @@ COMPOSED = "composed"            # eval_pc's label of the composed set
 PASS = {"3b": ("go",), "3c": ("keep",), "3c2": ("keep",), "3d": ("keep",)}    # gate levers that pass a stage
 SHORT_FLOOR = 2                  # keep-best: short set at most this below the best of the passing stages
 EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_eval.jsonl")   # make_round3_data
-EVAL_MODES = ("auto", "fast", "smart", "ultra", "none")   # eval_pc OOA_EVAL_MODE (serving MODE_NAMES; none: no mode)
+EVAL_MODES = ("auto", "fast", "smart", "ultra", "none")
+# serving switches (serving/ooa_server.py, round 4 fix plan 5.1-5.4) and their defaults: a run with one turned the other
+# way gets its own suite stamp
+def _code_id(p):
+    """A short hash of a code file's text (line endings ignored), "-" when it is missing."""
+    import hashlib
+    try:
+        return hashlib.sha1(Path(p).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:12]
+    except OSError:
+        return "-"
+
+
+SERVING_SWITCHES = (("OOA_SPLIT_JOB_MODE", "fast"), ("OOA_SPLIT_VARS", "selective"), ("OOA_REPAIR_CLOSE", "1"),
+                    ("OOA_STEP_PARTIAL", "1"))   # eval_pc OOA_EVAL_MODE (serving MODE_NAMES; none: no mode)
 GEN_BATCH = 8                    # held-out rows answered together (greedy)
 
 
@@ -519,6 +532,10 @@ def score_main(a):
     em = getattr(a, "eval_mode", None)
     if em and em != "auto":                # another serving mode (the jobs-forced-to-ultra probe): its own answers
         key.append(f"eval mode {em}")
+    # the serving code and the round-4 serving switches: answers made before a change are never resumed after it
+    key.append("serving " + "/".join(_code_id(rpa / f) for f in
+                                     ("serving/ooa_server.py", "serving/request_split.py", "training/repair.py")))
+    key += [f"{k}={os.environ[k]}" for k, dflt in SERVING_SWITCHES if os.environ.get(k, dflt) not in ("", dflt)]
     stamp = read_json(out / "suite_stamp.json")
     if stamp != key:                       # answers of another checkpoint are never reused
         if out.exists():
@@ -533,6 +550,8 @@ def score_main(a):
         steady["OOA_SELFCHECK"] = "1" if sc == "on" else "0"
     if em and em != "auto":                # eval_pc reads it in its scoring process (MODE; part of its cache key)
         steady["OOA_EVAL_MODE"] = em
+        # a forced mode reaches the jobs of a split request too (since 18 Dec they run fast unless told otherwise)
+        steady["OOA_SPLIT_JOB_MODE"] = "same"
     rows, comp, wc = suite_rows(rpa, a.eval_dir)
     print(f"== round 3 eval suite: {a.pack} (step {info.get('step')}), out {out}", flush=True)
     nums, unfinished = {"pack": str(a.pack), "step": info.get("step"), "recipe": info.get("recipe")}, []
@@ -580,7 +599,7 @@ def score_main(a):
             write_json(jobs_f, table)
             root, d8, cat, ex = pack_paths(a.pack)
             old = {k: os.environ.get(k) for k in ("OOA_STEADY", "OOA_SEED_OFFSET", "OOA_SPLIT", "OOA_STEP",
-                                                  "OOA_SELFCHECK", "OOA_EVAL_MODE")}
+                                                  "OOA_SELFCHECK", "OOA_EVAL_MODE", "OOA_SPLIT_JOB_MODE")}
             os.environ.update(steady, OOA_SPLIT="1", OOA_STEP="0")
             try:                           # score_split.run_oracle_scoring's process (the same argv), on N GPUs too
                 res = E.run_scoring(rpa, "suite oracle", root, cat, ex if ex.exists() else None, "context", orows,

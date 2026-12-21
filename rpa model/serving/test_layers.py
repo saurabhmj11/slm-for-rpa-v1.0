@@ -557,6 +557,20 @@ def test_thinking_answer_is_read_as_a_plan():
 
 
 def test_thinking_steps_and_facts_coverage_trigger_self_correction():
+    # the answer below leaves out the workbook's close step on purpose (a plan-coverage problem); the server's
+    # add-closers repair (OOA_REPAIR_CLOSE) would add it itself, so it is off here: this tests self-correction
+    old = os.environ.get("OOA_REPAIR_CLOSE")
+    os.environ["OOA_REPAIR_CLOSE"] = "0"
+    try:
+        _thinking_steps_and_facts_coverage_trigger_self_correction()
+    finally:
+        if old is None:
+            os.environ.pop("OOA_REPAIR_CLOSE", None)
+        else:
+            os.environ["OOA_REPAIR_CLOSE"] = old
+
+
+def _thinking_steps_and_facts_coverage_trigger_self_correction():
     short = json.loads(json.dumps(CSV_TO_EXCEL))
     short["steps"] = short["steps"][:-1]
     steps = F.plan_to_steps(F.plan_from_flow(CSV_TO_EXCEL, CAT))

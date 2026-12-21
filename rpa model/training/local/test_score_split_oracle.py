@@ -163,3 +163,26 @@ if __name__ == "__main__":
             n += 1
             print("ok", name)
     print(f"{n} tests passed")
+
+
+def test_split_only_scores_the_job_by_job_run_alone():
+    """--split-only (round3_run --code-check): one run, OOA_SPLIT=1, its median and slowest-10% times."""
+    seen, saved = [], (SS.E.current_pack, SS.E.newest, SS.long_rows, SS.E.run_scoring)
+    rows = [(f"r{i}", "s", {"prompt": "x"}) for i in range(10)]
+
+    def scoring(rpa, label, *a):
+        seen.append((label, os.environ.get("OOA_SPLIT")))
+        return {r[0]: {"set": "composed", "right": i < 4, "verified": True, "seconds": float(i + 1)} for i, r in enumerate(rows)}
+    try:
+        SS.E.current_pack = lambda rpa: (Path(rpa), "c", "e", "f")
+        SS.E.newest = lambda d: 20000
+        SS.long_rows = lambda d, limit=0: rows
+        SS.E.run_scoring = scoring
+        with tempfile.TemporaryDirectory() as t:
+            assert SS.main(["--rpa", t, "--out", t, "--split-only"]) == 0
+            s = json.loads((Path(t) / "summary.json").read_text(encoding="utf-8"))
+    finally:
+        SS.E.current_pack, SS.E.newest, SS.long_rows, SS.E.run_scoring = saved
+    assert seen == [("split split", "1")] and list(s["configs"]) == ["split"]
+    assert s["configs"]["split"]["right"] == 4 and s["requests"] == 10 and "gained" not in s
+    assert s["split_median_s"] == 6.0 and s["split_p90_s"] == 10.0

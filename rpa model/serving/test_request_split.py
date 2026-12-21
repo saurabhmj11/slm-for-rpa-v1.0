@@ -79,8 +79,13 @@ def test_long_request_answered_job_by_job(monkeypatch):
     assert res["verified"] and res["split"] == RS.split_request(LONG), res
     assert _actions(res) == [s["action"] for s in TL.CSV_TO_EXCEL["steps"]] + [s["action"] for s in LIST["steps"]]
     assert [F.request_of(p).rstrip(".") for p in m.prompts] == [TL.CSV_REQ, "List the files in a folder"]
-    # the second job is shown the variables the first one made, as the open agent's variables
+    # selective variables (default): the second job does not refer back, so it is shown none of the first's
+    assert "Variables:" not in m.prompts[1] and "Variables:" not in m.prompts[0]
+    monkeypatch.setenv("OOA_SPLIT_VARS", "all")                # as before 18 Dec: every earlier variable
+    m, r = _router(answer)
+    assert r.run(LONG, mode="fast")["verified"]
     assert "Variables:" in m.prompts[1] and "Variables:" not in m.prompts[0]
+    monkeypatch.delenv("OOA_SPLIT_VARS")
     assert res["split_tries"][-1]["source"] == "split" and res["split_tries"][-1]["ok"]
     assert all(t.get("source") != "split" for t in res["attempts"])        # the join is not a model call
 
@@ -365,7 +370,8 @@ def test_a_failed_split_adds_no_attempt_in_steady_scoring(monkeypatch):
     assert res["verified"] and "split" not in res
     assert [t["source"] for t in res["attempts"]] == ["local"], res["attempts"]
     assert res["split_tries"][-1] == {"source": "split", "ok": False, "jobs": 2, "job": 2, "split_by": "rule"}, res
-    assert [(t["source"], t["job"]) for t in res["split_tries"][:-1]] == [("local", 1), ("local", 2)]
+    jobs = [(t["source"], t["job"]) for t in res["split_tries"][:-1]]
+    assert jobs[0] == ("local", 1) and len(jobs) >= 3 and all(j == ("local", 2) for j in jobs[1:])  # fast + smart retry
 
 
 
@@ -422,3 +428,146 @@ if __name__ == "__main__":
                 mp.undo()
             print("ok:", name)
     print("ALL SPLIT TESTS PASSED")
+
+
+
+# -- round 4 fix plan 5.1: split jobs in fast mode, one smart retry ---------------------------------------------------
+def test_split_jobs_run_fast_and_retry_once_in_smart_mode(monkeypatch):
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_JOB_MODE", raising=False)
+    seen = []
+    real = S.Router.run
+
+    def spy(self, request, *a, **k):
+        if self._in_split:
+            seen.append((request.rstrip("."), k.get("mode")))
+        return real(self, request, *a, **k)
+    monkeypatch.setattr(S.Router, "run", spy)
+    m, r = _router(_two_job_answer)
+    res = r.run(LONG, mode="ultra")
+    assert res["verified"] and res.get("split")
+    assert [md for _rq, md in seen] == ["fast", "fast"]                  # both jobs answered fast, no retry needed
+    calls = {}
+
+    def flaky(req, prompt, attempt):                                      # job 2 fails once, then is right
+        q = req.lower().rstrip(".")
+        calls[q] = calls.get(q, 0) + 1
+        if q.startswith("list the files") and calls[q] == 1:
+            return "{not json"
+        return _two_job_answer(req, prompt, attempt)
+    seen.clear()
+    m, r = _router(flaky)
+    res = r.run(LONG, mode="ultra")
+    assert res["verified"] and res.get("split"), res
+    assert [md for _rq, md in seen] == ["fast", "fast", "smart"]         # the failed job: one retry in smart mode
+
+
+def test_split_job_mode_same_keeps_the_requests_mode(monkeypatch):
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.setenv("OOA_SPLIT_JOB_MODE", "same")
+    seen = []
+    real = S.Router.run
+
+    def spy(self, request, *a, **k):
+        if self._in_split:
+            seen.append(k.get("mode"))
+        return real(self, request, *a, **k)
+    monkeypatch.setattr(S.Router, "run", spy)
+    m, r = _router(_two_job_answer)
+    assert r.run(LONG, mode="smart").get("split") and seen == ["smart", "smart"]
+    assert S.split_job_mode() == "same"
+    monkeypatch.setenv("OOA_SPLIT_JOB_MODE", "nonsense")
+    assert S.split_job_mode() == "fast"
+
+
+# -- round 4 fix plan 5.4: the server ends sessions the answer left open ----------------------------------------------
+def test_server_closes_a_workbook_left_open_and_the_switch_turns_it_off(monkeypatch):
+    text = json.dumps({"kind": "TaskBot", "id": "t", "name": "t",
+                       "variables": [{"name": "path", "type": "String", "direction": "input", "required": True},
+                                     {"name": "rows", "type": "Number", "direction": "output"}],
+                       "steps": [{"id": "s1", "action": "ooa.excel/open", "description": "o", "args": {"path": "$path"}},
+                                 {"id": "s2", "action": "ooa.excel/row_count", "description": "n", "args": {},
+                                  "out": {"count": "rows"}}]})
+    m, r = _router(_two_job_answer)
+    monkeypatch.delenv("OOA_REPAIR_CLOSE", raising=False)
+    flow, notes = r.verify(text)
+    assert flow is not None and flow["steps"][-1]["action"] == "ooa.excel/close", (flow, notes)
+    assert any("ooa.excel/close" in n for n in notes)
+    monkeypatch.setenv("OOA_REPAIR_CLOSE", "0")
+    flow, notes = r.verify(text)
+    assert flow is not None and flow["steps"][-1]["action"] == "ooa.excel/row_count"
+    monkeypatch.delenv("OOA_REPAIR_CLOSE")
+    flow, _ = r.verify(text, part=True)                                     # one part of a flow: never
+    assert flow["steps"][-1]["action"] == "ooa.excel/row_count"
+
+
+
+# -- round 4 fix plan 5.2: selective variables, own names kept apart ---------------------------------------------------
+def test_vars_for_job_only_when_the_job_refers_back():
+    made = [{"name": "table"}, {"name": "invoices_table"}, {"name": "out_csv"}, {"name": "csv_path"}]
+    assert [v["name"] for v in S.vars_for_job("Email them to the finance team.", made)] == [v["name"] for v in made]
+    assert [v["name"] for v in S.vars_for_job("Email the invoices to boss@x.com.", made)] == ["invoices_table"]
+    assert S.vars_for_job("Read orders.csv and keep the Paid rows.", made) == []          # a format word is no noun
+    assert S.vars_for_job("Zip the Reports folder into Old.zip.", made) == []
+    assert S.vars_for_job("Phir uska total boss ko mail karo.", made) == made             # Hinglish back-reference
+
+
+def test_a_job_s_own_input_with_an_earlier_name_is_renamed_not_shared(monkeypatch):
+    """Two jobs that each read their own text file both declare 'path': the second was not shown the first's, so its
+    'path' is its own (path_2), not one input both jobs share."""
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_VARS", raising=False)
+    TXT = FakeModel.FLOWS["read a text file. the flow takes path as input. it returns text"]
+    req = "Read the text file notes.txt and log it. Then read the text file todo.txt and log it."
+
+    def answer(rq, prompt, attempt):
+        return plan_answer(TXT)
+    m, r = _router(answer)
+    res = r.run(req, mode="fast")
+    assert res["verified"] and res.get("split"), res
+    flow = json.loads(res["flow"])
+    names = [v["name"] for v in flow["variables"]]
+    assert "path" in names and "path_2" in names, names
+    reads = [s["args"]["path"] for s in flow["steps"] if s["action"] == "ooa.file/read_text"]
+    assert reads == ["$path$", "$path_2$"], reads
+
+
+# -- the 18 Dec review's fixes ----------------------------------------------------------------------------------------
+def test_a_dependent_job_s_input_named_like_an_earlier_result_links_to_it(monkeypatch):
+    """'Email the paid rows ...' is not recognised as a back-reference; its input `table` must still read job 1's
+    `table` (relinked), not become a new unconnected input table_2."""
+    monkeypatch.setenv("OOA_SPLIT", "1")
+    monkeypatch.delenv("OOA_SPLIT_VARS", raising=False)
+    A = {"kind": "TaskBot", "id": "a", "name": "a",
+         "variables": [{"name": "csv_path", "type": "String", "direction": "input", "required": True},
+                       {"name": "table", "type": "Table", "direction": "output"}],
+         "steps": [{"id": "s1", "action": "ooa.csv/read", "description": "r", "args": {"path": "$csv_path"},
+                    "out": {"table": "table"}}]}
+    B = {"kind": "TaskBot", "id": "b", "name": "b",
+         "variables": [{"name": "table", "type": "Table", "direction": "input", "required": True}],
+         "steps": [{"id": "s1", "action": "ooa.email/send", "description": "m",
+                    "args": {"to": "finance@x.com", "subject": "paid", "body": "${table}"}}]}
+
+    def answer(req, prompt, attempt):
+        return plan_answer(A if req.lower().startswith("read") else B)
+    m, r = _router(answer)
+    res = r.run("Read orders.csv and keep the Paid rows. Then email the paid rows to finance@x.com.", mode="fast")
+    assert res["verified"] and res.get("split"), res
+    flow = json.loads(res["flow"])
+    assert [v["name"] for v in flow["variables"]].count("table") == 1
+    assert not any(v["name"].startswith("table_") for v in flow["variables"])
+    assert "$table$" in json.dumps(flow["steps"][-1]["args"])
+
+
+def test_back_references_only_near_the_start_and_common_output_words_do_not_count():
+    made = [{"name": "row_count"}, {"name": "table"}, {"name": "result"}]
+    assert S.vars_for_job("Clean up the tickets csv: dedupe on Ticket ID and save the result to a csv file.", made) == []
+    assert S.vars_for_job("Keep only rows where Region is West and save the sales table.", made) == []
+    assert S.vars_for_job("Save the result as report.csv in Reports.", made) == made        # at the start: refers back
+
+
+def test_a_partial_step_build_is_kept_only_when_the_other_paths_fail():
+    """Outside OOA_STEP_ONLY, the step path's partial build is a fallback: the split path / whole answer go first."""
+    res_ok = {"verified": True, "flow": "{}", "step": {"blocks": 1, "ended": "block 2 failed", "partial": True}}
+    assert S.cacheable(200, {**res_ok, "result": {"status": "flow"}}) is False                 # never cached
+    assert S.cacheable(200, {"verified": True, "result": {"status": "flow"}}) is True

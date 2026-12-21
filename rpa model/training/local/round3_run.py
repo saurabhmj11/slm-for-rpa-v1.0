@@ -36,6 +36,7 @@ Nothing here imports torch at module level, and no model, dataset or package is 
 kit (the folder that holds this file's "rpa model", copied into ROOT first as the PC kit does) and missing Python
 modules stop the run with a clear message (--wheels DIR installs them from wheel files without internet)."""
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -253,6 +254,18 @@ def argv_eval3a(state, minutes, workers, margin, no_install):
 def argv_split(minutes, workers, out, oracle=False):
     return [L + "score_split.py"] + (["--oracle"] if oracle else []) + \
         ["--minutes", str(minutes), "--threads", str(max(2, workers)), "--out", out]
+
+
+SERVING_CODE = ("serving/ooa_server.py", "serving/request_split.py", "training/repair.py")
+
+
+def serving_code_id(rpa):
+    """A short id of the serving code (the files a code update changes answers with)."""
+    h = hashlib.sha1()
+    for rel in SERVING_CODE:
+        f = Path(rpa) / rel
+        h.update(rel.encode() + b"\0" + (f.read_bytes() if f.exists() else b"-"))
+    return h.hexdigest()[:12]
 
 
 def argv_audit_a(catalog, out, jobs=None):
@@ -1412,6 +1425,56 @@ class Run:
             raise Stop("3a did not finish (see the lines above). Run this script again to continue it.")
         return True
 
+    def code_check(self):
+        """--code-check: score the installed model with the serving code as it is now (a code update), no training:
+        the long requests job by job (score_split --split-only) and the 289 set once. About 2-3 h on two T4s.
+        Compared with the earlier code's numbers (the split test, 3a's scores). Each code version has its own folder,
+        so a later session continues it and a new code update starts fresh."""
+        a = self.a
+        cid = serving_code_id(self.rpa)
+        cur = installed_step(self.d8)
+        C = self.r3 / "code_check" / f"{cur}_{cid}"
+        C.mkdir(parents=True, exist_ok=True)
+        res_dir = self.out / "code_check"
+        self.step(f"code check: the installed model (step {cur}) with the serving code now (id {cid}); no training")
+        d = C / "split"
+        if not (d / "summary.json").exists():
+            minutes, capped = self.capped(a.split_minutes, parts=2, least=10)
+            if minutes is None:
+                raise BudgetStop("code check/long requests")
+            self.step(f"code check 1/2: the long requests job by job (up to {minutes} min)")
+            rc = self.py_run("code_check.txt", argv_split(minutes, a.workers, self.rel(d)) + ["--split-only"],
+                             env={"OOA_EVAL_MODE": None, "OOA_SPLIT": None})
+            if rc == 0 and capped and scoring_left(d):
+                (d / "summary.json").unlink(missing_ok=True)
+                copy_files(d, res_dir / "split")
+                raise BudgetStop("code check/long requests")
+            if rc != 0:
+                raise Stop(f"the code check's long requests stopped (exit {rc}). Run again to continue.")
+        copy_files(d, res_dir / "split")
+        pk = self.r3 / "probes" / "pack_installed"
+        if not (pk / "pack.json").exists():
+            self.make_pack(self.d8, pk, self.rpa / "sft", "")
+        self.step("code check 2/2: the 289 set (long ones job by job)")
+        nums = self.suite("code_check", pk, C / "suite", ["289"])
+        copy_files(C / "suite", res_dir / "suite", patterns=("*.json",))
+        new_sp = read_json(d / "summary.json") or {}
+        old_sp = read_json(self.out / "split_test" / "summary.json") or {}
+        new_n = read_json(self.at(nums)) or {}
+        rep = {"installed_step": cur, "code_id": cid, "time": now_s(),
+               "long_split_now": ((new_sp.get("configs") or {}).get("split") or {}).get("right"),
+               "long_split_before": ((old_sp.get("configs") or {}).get("split") or {}).get("right"),
+               "long_requests": new_sp.get("requests"),
+               "long_median_s": new_sp.get("split_median_s"), "long_p90_s": new_sp.get("split_p90_s"),
+               "suite_289_now": new_n, "before_289": "110.5 (115 / 106), from 3a's two runs"}
+        write_json(res_dir / "report.json", rep)
+        log(f"\ncode check: long requests job by job {rep['long_split_now']} of {rep['long_requests']} "
+            f"(before: {rep['long_split_before']}), median {rep['long_median_s']} s, slowest 10% {rep['long_p90_s']} s")
+        log(f"code check: the 289 set's numbers are in {res_dir / 'suite' / 'numbers.json'} (before: 110.5)")
+        self.pack_results()
+        log("\nDONE (--code-check: nothing trained or installed).")
+        return 0
+
     def split_test(self, split_sum, split_sum_out):
         """3a 6/7: the split test on the model installed now (a finished test of this very model is kept)."""
         a = self.a
@@ -2121,6 +2184,8 @@ class Run:
         self.backup_and_kit()
         self.old_kit_stamps()
         self.redo()
+        if self.a.code_check:
+            return self.code_check()
         if not self.stage_3a():
             return 0
         self.stage_audit()
@@ -2167,6 +2232,8 @@ def build_parser():
     ap.add_argument("--redo", default="", choices=[""] + STAGES, help="redo this stage and the ones after it (once)")
     ap.add_argument("--until", default="", choices=[""] + STAGES, help="stop after this stage")
     ap.add_argument("--skip-split-test", action="store_true")
+    ap.add_argument("--code-check", action="store_true", help="score only: the installed model with the serving code "
+                    "now (long requests job by job, then the 289 set once); about 2-3 h on two T4s, nothing trained")
     ap.add_argument("--split-minutes", type=int, default=120)
     ap.add_argument("--margin", type=int, default=5)
     ap.add_argument("--workers", type=int, default=2, help="CPU processes for the data steps and scoring")

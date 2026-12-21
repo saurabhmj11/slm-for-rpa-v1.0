@@ -8,6 +8,9 @@ gold_inbox/requests.csv (Excel can save it; UTF-8):
     id, request, flow_file, checked_by, notes
     g001, "Every Monday read the sales Excel ... and email the total to the manager", g001.flow.json, Priya, ...
 flow_file: the flow exported from Studio (Studio's {variables, steps} or a full TaskBot), in the same folder.
+ask_about (optional): for a vague request whose right answer is a QUESTION, leave flow_file empty and list the words
+the question must mention, separated by ";" (e.g. "which file; email address"). Such a row is kept as
+{"prompt", "kind": "question", "must": [], "ask_about"} and scored as the beginner set's question rows.
 
 build keeps a row only when the request is not empty, the flow file loads, the flow passes the platform checker
 (ooa_reward.problems: schema, real actions, inputs, outputs, variables) and its request is not a copy of another row;
@@ -28,7 +31,7 @@ sys.path.insert(0, str(HERE))
 import ooa_reward as R  # noqa: E402
 from ingest_feedback import as_flow  # noqa: E402
 
-COLUMNS = ["id", "request", "flow_file", "checked_by", "notes"]
+COLUMNS = ["id", "request", "flow_file", "checked_by", "notes", "ask_about"]
 EXAMPLE_FLOW = {"variables": [{"name": "folder", "type": "String", "direction": "input", "required": True,
                                "description": "The folder to list."},
                               {"name": "files", "type": "List", "direction": "local"}],
@@ -42,6 +45,8 @@ For each real request (from a client, a ticket, or your own team's work):
 2. Build the correct flow in Studio and check that it runs. Export it (the flow JSON) into this folder as
    <id>.flow.json and put that name in the flow_file column.
 3. checked_by: who built and checked it.
+4. A vague request ("make the excel thing automatic") whose right answer is a question: leave flow_file empty and
+   write in ask_about the words the question must mention, separated by ";" (for example: which file; which folder).
 Aim for 300 requests over time: simple ones, long multi-app processes, vague ones. Then run
     .venv\\Scripts\\python.exe training\\gold_set.py build gold_inbox
 Do not use these requests for training: they are the test.
@@ -83,6 +88,13 @@ def build(folder, out, catalog, schema):
             why = "the request is empty"
         elif req.lower() in seen:
             why = "the same request is already in the file"
+        elif not row.get("flow_file") and row.get("ask_about"):
+            # a vague request: the right answer is a question that names one of these (beginner_score.score)
+            ask = [w.strip() for w in row["ask_about"].replace(",", ";").split(";") if w.strip()]
+            seen.add(req.lower())
+            kept.append({"prompt": req, "kind": "question", "must": [], "ask_about": ask, "id": rid,
+                         "checked_by": row.get("checked_by", ""), "source": "gold"})
+            continue
         else:
             p = Path(folder) / (row.get("flow_file") or f"{rid}.flow.json")
             try:

@@ -45,3 +45,22 @@ def test_core_only_flows_are_left_out(tmp_path, capsys):
     (inbox / "g1.flow.json").write_text(json.dumps({"steps": [{"id": "s1", "action": "core/log", "args": {"message": "hi"}}]}))
     assert G.build(inbox, tmp_path / "o.jsonl", CAT, schema) == 1
     assert "only core steps" in capsys.readouterr().out
+
+
+
+def test_vague_request_with_ask_about_is_a_question_row(tmp_path):
+    schema = tmp_path / "s.json"
+    schema.write_text('{"type": "object"}')
+    inbox = tmp_path / "gold_inbox"
+    G.template(inbox)
+    with open(inbox / "requests.csv", "a", encoding="utf-8") as f:
+        f.write('g002,make the excel thing automatic,,Priya,,which file; which excel\n')
+        f.write('g003,do the usual for me,,Priya,,\n')                     # no flow and no ask_about: left out
+    out = tmp_path / "gold.jsonl"
+    assert G.build(inbox, out, CAT, schema) == 0
+    rows = {r["id"]: r for r in (json.loads(l) for l in out.read_text(encoding="utf-8").splitlines())}
+    assert rows["g002"] == {"prompt": "make the excel thing automatic", "kind": "question", "must": [],
+                            "ask_about": ["which file", "which excel"], "id": "g002", "checked_by": "Priya",
+                            "source": "gold"}
+    assert "g003" not in rows and "kind" not in rows["g001"]
+    assert open(inbox / "requests.csv", encoding="utf-8").readline().strip().endswith("ask_about")
