@@ -93,7 +93,11 @@ class JsonTracker:
         top = self.stack[-1]
         if top["t"] != "o":
             return None
-        if self.role == "val" and top["key"] == "action":
+        # only a step's own "action" is an action id: an "action" INPUT inside args (ooa.browser/element_action,
+        # history, desktop_ui / java_apps / ocr object actions: {"action":"check"}) or out, at any depth, is free text.
+        # Step objects sit in steps / children arrays (pkey None); args / out objects have pkey "args" / "out".
+        if (self.role == "val" and top["key"] == "action"
+                and not any(s["pkey"] in ("args", "out") for s in self.stack)):
             return ("action", None, (), self.buf)
         if self.role == "key" and top["pkey"] in ("args", "out") and len(self.stack) >= 2:
             step = self.stack[-2]
@@ -278,6 +282,8 @@ class FlowGate:
 # flip. That is rare and is measured, not assumed: assistant/bench_decode.py compares answers with lookup on and off.
 # With dynamic int8 (OOA_INT8) the difference is much larger (one activation scale per pass): see lookup_k.
 # Switch: OOA_LOOKUP=1 (off by default until that benchmark has been run on the PC), OOA_LOOKUP_K drafts (default 8).
+# With int8 also OOA_LOOKUP_INT8=1 (default off). OOA_LOOKUP_BATCH=1 (default off): generate_batch continues its last
+# running row with copy decoding (see generate_batch).
 
 LOOKUP_K = 8              # draft tokens per check when OOA_LOOKUP is on
 LOOKUP_MAX_N = 3          # longest n-gram matched (then shorter ones down to 1)
@@ -291,7 +297,8 @@ def lookup_k(device_type="cpu", int8=False):
     int8 (OOA_INT8): never on by default. Dynamic int8 quantizes a layer's input with ONE scale per pass, so a pass
     over token + drafts uses other scales than one-token steps: the logits differ by far more than float rounding
     (about 10% of the logit spread on a tiny test model, against 1e-6 in float), and answers change more often.
-    OOA_LOOKUP=1 still turns it on with int8, to measure."""
+    So with int8 even OOA_LOOKUP=1 leaves it off unless OOA_LOOKUP_INT8=1 is set too (opt-in, default off: only to
+    measure with bench_decode.py; NanochatLocal notes the disabled request in info["lookup_note"])."""
     import os
     if device_type != "cpu":
         # CUDA / MPS: bf16 and a different attention kernel for the check pass than for one-token steps, so the logits
@@ -304,11 +311,39 @@ def lookup_k(device_type="cpu", int8=False):
         on = on not in ("0", "false", "no", "off")
     if not on:
         return 0
+    if int8 and not lookup_int8_allowed():
+        return 0
     try:
         k = int(os.environ.get("OOA_LOOKUP_K", "") or LOOKUP_K)
     except ValueError:
         k = LOOKUP_K
     return max(0, k)
+
+
+def _env_on(name):
+    import os
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def lookup_int8_allowed():
+    """OOA_LOOKUP_INT8=1: allow copy decoding on a dynamic-int8 model (default off: the check pass uses other
+    activation scales than one-token steps, so answers change; see lookup_k)."""
+    return _env_on("OOA_LOOKUP_INT8")
+
+
+def lookup_batch_on():
+    """OOA_LOOKUP_BATCH=1 (opt-in, default off): generate_batch continues a batch that is down to its last running row
+    with copy decoding (decode_loop seeded from that row's cache, position, generator, tracker, gate and guard). Only
+    where lookup_k() > 0 (CPU); NanochatLocal also requires a float model. Measure same-answer share and speed with
+    bench_decode.py before keeping it."""
+    return _env_on("OOA_LOOKUP_BATCH")
+
+
+def lookup_requested():
+    """True when OOA_LOOKUP asks for copy decoding (set and not 0 / false / no / off)."""
+    import os
+    on = os.environ.get("OOA_LOOKUP", "").strip()
+    return on != "" and on not in ("0", "false", "no", "off")
 
 
 class PromptLookup:
@@ -425,9 +460,53 @@ class _TorchSteps:
         return int(self.sample_next_token(logits, self.rng, self.temperature, self.top_k)[0, 0])
 
 
+class _RowSteps(_TorchSteps):
+    """The steps of one generate_batch row that goes on alone with copy decoding (OOA_LOOKUP_BATCH): its cache rows K, V
+    (n_layer, 1, T, H, D), position pos, smear input prev (1, 1, C), current logits and generator come from the batch.
+    A one-token step is the batch's own step (_decode_step with one row), so with no draft accepted the tokens are the
+    batch's; a check runs _forward_chunk on the same tensors."""
+
+    def __init__(self, model, K, V, pos, prev, logits, rng, temperature, top_k):
+        import torch
+        from nanochat.engine import sample_next_token
+        self.torch, self.sample_next_token = torch, sample_next_token
+        self.model, self.device = model, model.get_device()
+        self.K, self.V, self.pos, self.prev, self.logits = K, V, int(pos), prev, logits
+        self.rng, self.temperature, self.top_k = rng, temperature, top_k
+        self._emb = None
+
+    def prefill(self):
+        return self.logits
+
+    def step(self, tok):
+        torch = self.torch
+        p = torch.tensor([self.pos], dtype=torch.long, device=self.device)
+        lg, self.prev = _decode_step(self.model, torch.tensor([[tok]], dtype=torch.long, device=self.device),
+                                     self.K, self.V, p, self.prev)
+        self.pos += 1
+        return lg
+
+    def verify(self, toks):
+        torch = self.torch
+        start = self.pos
+        idx = torch.tensor([toks], dtype=torch.long, device=self.device)
+        self._emb = _norm(self.model.transformer.wte(idx).to(self.model.cos.dtype))
+        lg = _forward_chunk(self.model, list(toks), start, self.K, self.V, self.prev)
+        self.pos = start + len(toks)
+        self.prev = self._emb[:, -1:, :]
+        return [lg[i:i + 1] for i in range(len(toks))]
+
+    def rollback(self, n):
+        if n <= 0:
+            return
+        keep = self._emb.size(1) - n
+        self.pos -= n
+        self.prev = self._emb[:, keep - 1:keep, :]
+
+
 def decode_loop(steps, prompt_ids, constraint, max_tokens, stop_ids, decode, guard=None, first_k=256, flow=False,
                 prefix="", deadline=None, lookup=0, on_token=None, stats=None, engine_order=False, tools=None,
-                flow_decode=None):
+                flow_decode=None, tracker=None, gate=None, out=None):
     """The decoding loop of generate(), on a steps object (_TorchSteps, or a stand-in in tests): returns (ids,
     stop_reason, n_constrained_steps, n_changed). lookup: drafts per check (copy decoding, see above; 0 = off).
     stats: a dict that gets "drafted", "accepted", "checks" (copy decoding counters) added to it.
@@ -439,16 +518,21 @@ def decode_loop(steps, prompt_ids, constraint, max_tokens, stop_ids, decode, gua
     tracker, "not a flow". tools: a ToolState (Engine.generate's calculator: after <|python_start|> expr
     <|python_end|> it forces <|output_start|> result <|output_end|>); a forced token replaces the sampled one (the
     sample is still drawn, so the random stream stays in step with Engine's). flow_decode: the decode "not a flow" uses
-    (default: decode)."""
+    (default: decode).
+    tracker, gate, out: an answer already under way (generate_batch handing its last row over, OOA_LOOKUP_BATCH): its
+    JSON tracker, flow gate and tokens so far (max_tokens counts them; steps.prefill() then returns the row's current
+    logits). n_con / n_changed returned count this call's tokens only."""
     import time
-    tracker, gate = JsonTracker(), FlowGate()
-    out, reason, n_con, n_changed = [], "max_tokens", 0, 0
-    look = PromptLookup(prompt_ids) if lookup > 0 else None
+    tracker = JsonTracker() if tracker is None else tracker
+    gate = FlowGate() if gate is None else gate
+    out = [] if out is None else out
+    reason, n_con, n_changed = "max_tokens", 0, 0
+    look = PromptLookup(list(prompt_ids) + list(out)) if lookup > 0 else None
     drafted = accepted = checks = 0
     queue = []            # [(draft token, logits after it)] from the latest check, still to be compared, in order
     fdecode = flow_decode or decode
     logits = steps.prefill()
-    n = 0                 # tokens sampled
+    n = len(out)          # tokens sampled
     while n < max_tokens:
         if not engine_order and deadline is not None and time.time() >= deadline:
             reason = "time"
@@ -495,11 +579,11 @@ def decode_loop(steps, prompt_ids, constraint, max_tokens, stop_ids, decode, gua
             break
         if matched:
             continue
+        if n >= max_tokens:         # no token is sampled after this one: no forward needed (with or without lookup)
+            break
         if look is None:
             logits = steps.step(nxt)
             continue
-        if n >= max_tokens:         # no token is sampled after this one: no forward needed
-            break
         draft = look.draft(min(lookup, max_tokens - n))
         if not draft:
             logits = steps.step(nxt)
@@ -805,12 +889,15 @@ class BatchRow:
         self.out, self.reason, self.n_con, self.n_changed, self.done = [], "max_tokens", 0, 0, False
 
 
-def generate_batch(model, rows, stop_ids, decode, first_k=256, deadline=None):
+def generate_batch(model, rows, stop_ids, decode, first_k=256, deadline=None, lookup=0, stats=None):
     """Decode several prompts at once (see the note above). rows: BatchRow list; each row stops on its own (a stop
     token, its max_tokens, its guard, "not a flow"); finished rows leave the batch. deadline: time.time() after which
     every row still running stops (reason "time"). Fills each row's out / reason / n_con / n_changed and returns rows.
     Rows with the same prompt share one prefill (best-of-N samples); a prompt that starts like an earlier one (at
-    least SHARED_PREFILL_MIN tokens) prefills only the rest (_prefill_from)."""
+    least SHARED_PREFILL_MIN tokens) prefills only the rest (_prefill_from).
+    lookup: copy-decoding drafts per check for the LAST running row (0 = off, the default; OOA_LOOKUP_BATCH): once one
+    row is left (or the batch has one row) it goes on through decode_loop with drafts, seeded from its cache, position,
+    generator, tracker, gate and guard. stats: dict that gets the copy-decoding counters."""
     import time
     import torch
     from nanochat.engine import KVCache, sample_next_token
@@ -870,6 +957,19 @@ def generate_batch(model, rows, stop_ids, decode, first_k=256, deadline=None):
         active = list(range(B))          # row numbers still decoding, in cache order
         lg_all = torch.cat([logits[b] for b in active], 0)
         while active:
+            if lookup > 0 and len(active) == 1:
+                b = active[0]
+                r = rows[b]
+                steps = _RowSteps(model, K[:, :1], V[:, :1], pos[b], prev[:1], lg_all[0:1], rngs[b], r.temperature,
+                                  r.top_k)
+                r.out, r.reason, n_con, n_changed = decode_loop(
+                    steps, r.prompt, r.constraint, r.max_tokens, stop_ids, decode, guard=r.guard, first_k=first_k,
+                    flow=r.flow, prefix=r.prefix, deadline=deadline, lookup=lookup, stats=stats,
+                    tracker=trackers[b], gate=gates[b], out=list(r.out))
+                r.n_con += n_con
+                r.n_changed += n_changed
+                r.done = True
+                break
             nxt, keep = [], []
             late = deadline is not None and time.time() >= deadline
             for j, b in enumerate(active):

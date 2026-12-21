@@ -6,7 +6,8 @@ output looping (the main failure today; a loop used to run all the way to max_to
 
 Speed on a CPU (no retraining): torch threads (opt-in: OOA_THREADS=<n> or auto = physical cores, and 1 inter-op
 thread; quantize.set_cpu_threads), int8 weights (OOA_INT8=1), copy decoding (OOA_LOOKUP=1, constrained.PromptLookup: drafts from
-the request checked in one pass, same tokens as one-by-one decoding). info: threads, threads_from, interop_threads,
+the request checked in one pass, same tokens as one-by-one decoding; with int8 only when OOA_LOOKUP_INT8=1 too;
+OOA_LOOKUP_BATCH=1 also continues a batch's last running row with it, float only). info: threads, threads_from, interop_threads,
 lookup_k, int8; last_stats / lookup_totals: drafted, accepted, checks. Measure with assistant/bench_decode.py.
 
 FakeModel is a tiny stand-in for tests: canned valid flows for known prompts (as flow JSON only, or plan + flow, or
@@ -91,7 +92,72 @@ class RepetitionGuard:
         return False
 
 
-_STEP_ID = re.compile(r'"id"\s*:\s*"([^"\\$][^"\\]{0,79})"')    # step ids (and the flow's own id), not "$var$" args
+
+
+class _StepScan:
+    """Incremental, depth-aware scan of the flow JSON for AnswerWatch: counts "action" keys and collects "id" values
+    of step-level objects only (the flow object, steps, children, fragments), never inside an args / out object at any
+    depth. An args input named "action" (ooa.browser/element_action {"action":"check"}, history, desktop_ui ...) or
+    "id" (72 catalog actions, e.g. a SAP control id written once per step) is not a step: counting it stopped valid
+    flows as loops. id values that start with "$" (variables) or are longer than 80 characters are skipped, as the
+    old regex did."""
+
+    def __init__(self):
+        self.stack = []           # per open container: [is_object, inside_args_or_out, current key]
+        self.in_str = self.esc = False
+        self.is_key = False
+        self.buf = []
+        self.expect_key = False   # top object expects a key next
+        self.actions = 0
+        self.ids = defaultdict(int)
+
+    def _inside(self):
+        return bool(self.stack) and self.stack[-1][1]
+
+    def feed(self, text):
+        """Feed more flow text; returns the "id" values counted during this feed, in order."""
+        new_ids = []
+        for c in text:
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                    self.buf.append(c)
+                elif c == "\\":
+                    self.esc = True
+                    self.buf.append(c)
+                elif c == '"':
+                    self.in_str = False
+                    val = "".join(self.buf)
+                    top = self.stack[-1] if self.stack else None
+                    if top is not None and top[0]:
+                        if self.is_key:
+                            top[2] = val
+                            if val == "action" and not top[1]:
+                                self.actions += 1
+                        elif top[2] == "id" and not top[1] and val and val[0] != "$" and len(val) <= 80:
+                            self.ids[val] += 1
+                            new_ids.append(val)
+                else:
+                    self.buf.append(c)
+                continue
+            if c == '"':
+                top = self.stack[-1] if self.stack else None
+                self.in_str, self.esc, self.buf = True, False, []
+                self.is_key = top is not None and top[0] and self.expect_key
+            elif c in "{[":
+                top = self.stack[-1] if self.stack else None
+                inside = bool(top) and (top[1] or (top[0] and top[2] in ("args", "out")))
+                self.stack.append([c == "{", inside, None])
+                self.expect_key = c == "{"
+            elif c in "}]":
+                if self.stack:
+                    self.stack.pop()
+                self.expect_key = False
+            elif c == ",":
+                self.expect_key = bool(self.stack) and self.stack[-1][0]
+            elif c == ":":
+                self.expect_key = False
+        return new_ids
 _PLAN_NUM = re.compile(r"^\s*\d+[.)]\s*")
 _THINK_KEYS = ("clear request:", "understand:", "facts:", "missing:", "steps:", "check:")   # header lines, never a loop
 
@@ -119,6 +185,7 @@ class AnswerWatch:
         self.reason = self.kind = None
         self._lines_seen = defaultdict(int)
         self._done_lines = 0
+        self._scan, self._scan_at = _StepScan(), -1       # step-level keys of the flow, scanned incrementally
 
     def _plan(self, text):
         t = text.lstrip()
@@ -170,18 +237,20 @@ class AnswerWatch:
             return False
         if self.n % self.every:
             return False
-        flow = t[self.flow_at:]
+        # step-level keys only (_StepScan): an args input named "action" or "id" is not a step
+        start = max(self.flow_at, self._scan_at)
+        sc = self._scan
+        new_ids = sc.feed(t[start:])
+        self._scan_at = len(t)
         if self.plan_lines:
-            steps = flow.count('"action"')
+            steps = sc.actions
             limit = self.plan_lines + max(3, self.plan_lines // 3)
             if steps > limit:
                 self.reason, self.kind = (f"the flow has {steps} steps for a plan of {self.plan_lines} lines", "loop")
                 return True
-        ids = defaultdict(int)
-        for sid in _STEP_ID.findall(flow):
-            ids[sid] += 1
-            if ids[sid] >= self.max_same_id:
-                self.reason, self.kind = f"the step id '{sid}' is written {ids[sid]} times", "loop"
+        for sid in new_ids:
+            if sc.ids[sid] >= self.max_same_id:
+                self.reason, self.kind = f"the step id '{sid}' is written {sc.ids[sid]} times", "loop"
                 return True
         return False
 
@@ -404,8 +473,16 @@ class NanochatLocal:
         self.lookup_k = C.lookup_k(dev_type, int8=bool(int8))
         self.info["lookup_k"] = self.lookup_k
         if self.lookup_k and int8:
-            self.info["lookup_note"] = ("int8 + copy decoding: drafts are checked with other activation scales than "
-                                        "one-token steps, so answers can differ from lookup off; measure first")
+            self.info["lookup_note"] = ("int8 + copy decoding (OOA_LOOKUP_INT8=1): drafts are checked with other "
+                                        "activation scales than one-token steps, so answers can differ from lookup "
+                                        "off; measure first")
+        elif int8 and dev_type == "cpu" and C.lookup_requested() and not C.lookup_int8_allowed():
+            self.info["lookup_note"] = ("copy decoding disabled under int8 (OOA_LOOKUP=1 is ignored with OOA_INT8=1 "
+                                        "unless OOA_LOOKUP_INT8=1): its check pass would change the answers")
+        # OOA_LOOKUP_BATCH=1 (opt-in, default off): generate_batch continues its last running row with copy decoding
+        self.lookup_batch = bool(self.lookup_k) and not int8 and C.lookup_batch_on()
+        if self.lookup_batch:
+            self.info["lookup_batch"] = True
         self.lookup_totals = {"drafted": 0, "accepted": 0, "checks": 0}
         # the window the model trained with vs the one it is served with (see window_check)
         trained, warning = window_check(meta, base_window(model_dir))
@@ -442,9 +519,12 @@ class NanochatLocal:
         return (txt[t] if txt is not None and txt[t] else None) or self.tok.decode([t])
 
     def token_budget(self, prompt_ids, max_tokens):
-        """max_tokens, cut so prompt + answer stay inside the model's window (when known), never under MIN_ANSWER."""
+        """max_tokens, cut so prompt + answer stay inside the model's window (when known). The window cut never leaves
+        less than MIN_ANSWER, but the floor only applies to that cut: a caller's own smaller max_tokens is kept
+        (the split task asks for 40 + 2 per word)."""
         if self.sequence_len:
-            return max(MIN_ANSWER, min(max_tokens, self.sequence_len - len(prompt_ids) - 1))
+            left = self.sequence_len - len(prompt_ids) - 1
+            return min(max_tokens, max(MIN_ANSWER, left))
         return max_tokens
 
     def _run(self, text, max_tokens, temperature, seed, guard=None, on_token=None, attempt=0, flow=False, on_plan=None,
@@ -453,6 +533,7 @@ class NanochatLocal:
         "loop: <why>", "plan: <why>" when on_plan asked to stop after the plan, "not a flow", "time" when deadline
         passed). prefix: the start of the reply, given (e.g. a plan and "Flow:"): the model continues it, and the text
         returned starts with it. deadline: time.time() after which decoding stops (None: no clock)."""
+        self.last_stats = {}            # a failed call must not leave the previous call's stats behind
         use_guard = self.guard_enabled if guard is None else guard
         prefix = prefix or ""
         g = Guards(RepetitionGuard(), AnswerWatch(self._decode1, on_plan, prefix=prefix,
@@ -571,6 +652,9 @@ class NanochatLocal:
         texts in order; self.last_batch_stats has one stats dict per item (stop, tokens, seconds) and self.last_stats
         the whole batch's. deadline: time.time() after which rows still running stop (stop "time")."""
         import constrained as C
+        # a failed batch (an OOM while allocating its K/V, a tokenizer error) must not leave the previous call's stats
+        # for the caller's accounting (app._StatsRecorder reads them in a finally block)
+        self.last_batch_stats, self.last_stats = [], {}
         t0 = time.time()
         rows, guards, prefixes = [], [], []
         for it in items:
@@ -593,8 +677,10 @@ class NanochatLocal:
             prefixes.append(prefix)
         if not hasattr(self, "_tok_text"):
             self._tok_text = C.token_strings(self.tok, self.model.config.vocab_size)
+        ls = {}
         C.generate_batch(self.model, rows, {self.assistant_end, self.bos},
-                         lambda t: self._tok_text[t] or self.tok.decode([t]), deadline=deadline)
+                         lambda t: self._tok_text[t] or self.tok.decode([t]), deadline=deadline,
+                         lookup=self.lookup_k if getattr(self, "lookup_batch", False) else 0, stats=ls)
         texts, stats = [], []
         for r, g, prefix in zip(rows, guards, prefixes):
             reason = r.reason
@@ -609,12 +695,14 @@ class NanochatLocal:
         self.last_batch_stats = stats
         self.last_stats = {"tokens": sum(s["tokens"] for s in stats), "stop": "batch", "seconds": secs,
                            "batch": len(stats)}
+        self._count_lookup(ls)
         return texts
 
     def generate_text(self, prompt, max_tokens=200, prefix=None, temperature=0.0, seed=1000, deadline=None):
         """Free text for a task that is not a flow (the split task: "Jobs: ..."). The flow=False path of _run, so the
         'not a flow' stop never fires and the catalog lock never opens (it needs "{" or "Flow:"); the answer ends at
-        <|assistant_end|>. The window cut (token_budget) still applies and never leaves under MIN_ANSWER. prefix: the
+        <|assistant_end|>. The window cut (token_budget) still applies (it never cuts below MIN_ANSWER, and never
+        raises a smaller max_tokens). prefix: the
         answer's given start; the text returned starts with it. temperature 0.0 picks the most likely token.
         deadline: time.time() at which decoding stops (stop "time"): the token cap alone does not bound the time, and
         the server must keep a split request inside its own limit."""

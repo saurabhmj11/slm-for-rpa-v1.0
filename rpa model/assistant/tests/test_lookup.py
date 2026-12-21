@@ -480,14 +480,23 @@ def test_tool_state():
 
 
 def test_lookup_k_env():
-    env = {k: os.environ.pop(k) for k in ("OOA_LOOKUP", "OOA_LOOKUP_K") if k in os.environ}
+    env = {k: os.environ.pop(k) for k in ("OOA_LOOKUP", "OOA_LOOKUP_K", "OOA_LOOKUP_INT8", "OOA_LOOKUP_BATCH")
+           if k in os.environ}
     try:
         assert C.lookup_k("cpu") == (C.LOOKUP_K if C.LOOKUP_DEFAULT else 0)
         assert C.lookup_k("cuda") == 0 and C.lookup_k("cpu", int8=True) == 0
         os.environ["OOA_LOOKUP"] = "1"
         assert C.lookup_k("cpu") == C.LOOKUP_K
         assert C.lookup_k("cuda") == 0 and C.lookup_k("mps") == 0   # CPU only: bf16 / other kernels elsewhere
-        assert C.lookup_k("cpu", int8=True) == C.LOOKUP_K          # asked for: on, also with int8 (to measure)
+        # int8: OOA_LOOKUP=1 alone leaves it off (the check pass changes answers there); OOA_LOOKUP_INT8=1 opts in
+        assert C.lookup_k("cpu", int8=True) == 0 and C.lookup_requested() and not C.lookup_int8_allowed()
+        os.environ["OOA_LOOKUP_INT8"] = "1"
+        assert C.lookup_k("cpu", int8=True) == C.LOOKUP_K and C.lookup_int8_allowed()
+        os.environ.pop("OOA_LOOKUP_INT8")
+        assert not C.lookup_batch_on()
+        os.environ["OOA_LOOKUP_BATCH"] = "1"
+        assert C.lookup_batch_on()
+        os.environ.pop("OOA_LOOKUP_BATCH")
         os.environ["OOA_LOOKUP_K"] = "5"
         assert C.lookup_k() == 5
         os.environ["OOA_LOOKUP_K"] = "0"
@@ -497,7 +506,7 @@ def test_lookup_k_env():
         os.environ["OOA_LOOKUP"] = "0"
         assert C.lookup_k() == 0
     finally:
-        for k in ("OOA_LOOKUP", "OOA_LOOKUP_K"):
+        for k in ("OOA_LOOKUP", "OOA_LOOKUP_K", "OOA_LOOKUP_INT8", "OOA_LOOKUP_BATCH"):
             os.environ.pop(k, None)
         os.environ.update(env)
 

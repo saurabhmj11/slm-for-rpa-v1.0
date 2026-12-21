@@ -37,7 +37,8 @@ RPA_DEFAULT = HERE.parent
 VARIANTS = {"float": {"OOA_INT8": "0", "OOA_LOOKUP": "0"},
             "float+lookup": {"OOA_INT8": "0", "OOA_LOOKUP": "1"},
             "int8": {"OOA_INT8": "1", "OOA_LOOKUP": "0"},
-            "int8+lookup": {"OOA_INT8": "1", "OOA_LOOKUP": "1"}}
+            # copy decoding under int8 is opt-in (OOA_LOOKUP_INT8, constrained.lookup_k): this variant measures it
+            "int8+lookup": {"OOA_INT8": "1", "OOA_LOOKUP": "1", "OOA_LOOKUP_INT8": "1"}}
 
 
 def _paths(rpa):

@@ -125,6 +125,11 @@ these are set:
 | `OOA_MODEL_DIR` | the model folder (`nanochat_base`), for the real-model tests |
 | `OOA_NANOCHAT_DIR` | the nanochat code folder, for the real-model tests |
 
+Decoding speed switches (all opt-in, default off; measure with `bench_decode.py` before keeping one):
+`OOA_LOOKUP=1` copy decoding on a float CPU model (`OOA_LOOKUP_K` drafts per check); `OOA_LOOKUP_INT8=1` also allows it
+with `OOA_INT8=1` (answers can change there); `OOA_LOOKUP_BATCH=1` lets a batch (smart / ultra parts, best-of-N, the
+step builder) continue its last running row with copy decoding.
+
 `tests/test_ui.py` needs Playwright (`pip install playwright` and `playwright install chromium`); without it it is skipped.
 
 To run it as a server for other machines (a container, with a bearer token), see [DEPLOY.md](DEPLOY.md).
