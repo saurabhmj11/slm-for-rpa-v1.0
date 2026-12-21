@@ -202,6 +202,33 @@ def test_can_run_and_run():
     assert call("POST", "/api/can_run", {})[0] == 400
 
 
+def test_reject_feedback_drops_the_cached_answer_and_a_hit_skips_the_model_queue():
+    import ooa_server as S
+    app = STATE["app"]
+    old = app.router.__dict__.get("answer_cache", None)
+    had = "answer_cache" in app.router.__dict__
+    app.router.answer_cache = S.AnswerCache(8)
+    fb = app.feedback_path
+    app.feedback_path = Path(STATE["tmp"]) / "feedback_cache_test.jsonl"     # keep the export test's file empty
+    try:
+        body = {"messages": [{"role": "user", "content": GOOD}]}
+        st, first = app.chat(dict(body))
+        assert st == 200
+        if not first.get("ooa", {}).get("verified"):
+            return                                   # the fake model's answer is not cacheable: nothing to drop
+        with app.generation():                       # the model is busy: a cached answer still comes back at once
+            st, hit = app.chat(dict(body))
+        assert st == 200 and hit["ooa"]["cached"]
+        app.feedback({"request": GOOD, "flow": None, "verdict": "reject"})
+        assert S.cached_reply(app.router, dict(body)) is None
+    finally:
+        app.feedback_path = fb
+        if had:
+            app.router.answer_cache = old
+        else:
+            del app.router.answer_cache
+
+
 def test_feedback_progress_export():
     assert call("POST", "/api/export")[0] == 400           # nothing to export yet
     flow = STATE["flow"]

@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT / "training"))
 
 from knowledge import Knowledge              # noqa: E402
 from runner_bridge import RunnerBridge       # noqa: E402
-from ooa_server import (Router, Policy, chat_completion, quick_reply, openai_error, feedback_row, make_cloud,  # noqa: E402
+from ooa_server import (Router, Policy, chat_completion, cached_reply, forget_feedback, quick_reply, openai_error, feedback_row, make_cloud,  # noqa: E402
                         MODEL_ID, call_generate, models_list, MODE_NAMES, MODE_HEADER)
 import ooa_reward                            # noqa: E402
 
@@ -283,8 +283,11 @@ class Assistant:
         quick = quick_reply(body, counter, version)
         if quick is not None:
             return quick
+        hit = cached_reply(self.router, body, version, mode_header)    # a cached answer never waits for the model
+        if hit is not None:
+            return hit
         with self.generation() as deadline:
-            return chat_completion(self.router, body, counter, version, deadline, mode_header)
+            return chat_completion(self.router, body, counter, version, deadline, mode_header, looked=True)
 
     # ------------------------------------------------------------------ status / build
     def status(self):
@@ -369,7 +372,16 @@ class Assistant:
                "verdict": verdict, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "note": note[:2000]}
         with self.fb_lock, open(self.feedback_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self._forget(body)
         return {"stored": True, "counts": self._counts(self._feedback_rows()), "learning": LEARNING_NOTE}
+
+    def _forget(self, body):
+        """A reject or edit drops the cached answers to that request (ooa_server.forget_feedback), so the next ask runs
+        the model again instead of serving the answer the user just turned down. Never fails the feedback."""
+        try:
+            forget_feedback(self.router, body)
+        except Exception:
+            pass
 
     def program_feedback(self, body):
         """POST /v1/feedback from a program (Studio): {request, flow, verdict: inserted|discarded|edited, edited_flow?}.
@@ -384,6 +396,7 @@ class Assistant:
         row["source"] = "api"
         with self.fb_lock, open(self.feedback_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self._forget(body)
         return {"stored": True, "counts": self._counts(self._feedback_rows())}
 
     def _feedback_rows(self):

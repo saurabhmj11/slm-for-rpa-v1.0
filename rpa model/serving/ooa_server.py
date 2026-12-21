@@ -29,7 +29,7 @@ long requests into jobs (Router.model_split). Escalation: Anthropic Messages API
 OpenAI-compatible endpoint (policy escalate_url / escalate_model / escalate_key_env).
 Default policy is LOCAL-ONLY and stores nothing.
 """
-import argparse, copy, inspect, json, os, re, sys, time, threading
+import argparse, copy, functools, inspect, json, os, re, sys, time, threading
 from dataclasses import dataclass, asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -2442,6 +2442,7 @@ class AnswerCache:
         self.items = OrderedDict()           # key -> (request hash, response)
         self.lock = threading.Lock()
         self.hits = self.misses = self.lines = 0
+        self.epochs = {}                     # request hash -> times forget() dropped it (see put's epoch)
         if self.path is not None:
             self._load()
 
@@ -2518,9 +2519,18 @@ class AnswerCache:
             self.hits += 1
             return copy.deepcopy(got[1])
 
-    def put(self, key, request, value):
+    def epoch(self, request):
+        """How many times this request's answers were forgotten: read before answering, given back to put."""
+        with self.lock:
+            return self.epochs.get(request_hash(request), 0)
+
+    def put(self, key, request, value, epoch=None):
+        """Store an answer. epoch: epoch(request) read before the answer was made; when feedback forgot the request
+        in between, the answer is not stored (it would bring back the answer the user just rejected)."""
         rhash = request_hash(request)
         with self.lock:
+            if epoch is not None and self.epochs.get(rhash, 0) != epoch:
+                return
             self._put(key, rhash, copy.deepcopy(value))
             self._append({"k": key, "r": rhash, "v": value})
 
@@ -2529,6 +2539,7 @@ class AnswerCache:
         rhash = request_hash(request)
         with self.lock:
             n = self._drop(rhash)
+            self.epochs[rhash] = self.epochs.get(rhash, 0) + 1
             self._append({"drop": rhash})
         return n
 
@@ -2576,7 +2587,37 @@ def forget_feedback(router, body):
         return 0
 
 
-def chat_completion(router, body, count_tokens=None, version=None, deadline=None, mode_header=None):
+def cached_reply(router, body, version=None, mode_header=None):
+    """(200, the cached response) when the answer cache holds this request's answer, else None. Needs no model, so
+    the PC app calls it before it waits for the model (a repeated request never queues behind a long answer);
+    chat_completion is then called with looked=True so the lookup is not counted twice."""
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        return None
+    cache = answer_cache(router)
+    if cache is None:
+        return None
+    mode, err = request_mode(body, mode_header)
+    if err:
+        return None
+    try:
+        msgs = [m for m in body["messages"] if isinstance(m, dict)]
+        request, system, assistant, existing, full_user = parse_messages(msgs)
+        key = cache_key(router, _cached_stamp(router), request, system, assistant, existing, full_user, mode, version)
+        hit = cache.get(key)
+    except Exception:
+        return None
+    return None if hit is None else (200, _mark_hit(body, hit))
+
+
+def _mark_hit(body, hit):
+    name = body.get("model") if isinstance(body.get("model"), str) and body.get("model") in ECHOED_NAMES else MODEL_ID
+    hit.update(id="ooa-" + str(int(time.time() * 1000)), created=int(time.time()), model=name)
+    if isinstance(hit.get("ooa"), dict):
+        hit["ooa"]["cached"] = True
+    return hit
+
+
+def chat_completion(router, body, count_tokens=None, version=None, deadline=None, mode_header=None, looked=False):
     """OpenAI-style /v1/chat/completions on the router: (http_status, response). Used by this server and by the
     PC assistant (assistant/app.py), so One Agent Studio's Assistant can use the model as an OpenAI-compatible
     One Model Connection.
@@ -2584,7 +2625,8 @@ def chat_completion(router, body, count_tokens=None, version=None, deadline=None
     version: dict added to the response's extra "ooa" field (pack / model version).
     deadline: time.time() after which no further retry attempt starts (see Router.run).
     mode_header: the X-OOA-Mode header's value; the mode comes from request_mode (body "mode", the header, the
-    model name), else the router's default. The reply's "model" is the name asked for when it is one of ours."""
+    model name), else the router's default. The reply's "model" is the name asked for when it is one of ours.
+    looked: the caller already asked the cache (cached_reply) and missed: only the store after the answer is done."""
     quick = quick_reply(body, count_tokens, version)
     if quick is not None:
         return quick
@@ -2593,26 +2635,22 @@ def chat_completion(router, body, count_tokens=None, version=None, deadline=None
         return 400, openai_error(err)
     msgs = [m for m in body["messages"] if isinstance(m, dict)]
     request, system, assistant, existing, full_user = parse_messages(msgs)
-    cache, key = answer_cache(router), None
+    cache, key, ep = answer_cache(router), None, None
     if cache is not None:                  # the answer cache (AnswerCache): never fails the request
         try:
+            ep = cache.epoch(request)
             key = cache_key(router, _cached_stamp(router), request, system, assistant, existing, full_user, mode,
                             version)
-            hit = cache.get(key)
+            hit = None if looked else cache.get(key)
         except Exception:
             key = hit = None
         if hit is not None:
-            name = body.get("model") if isinstance(body.get("model"), str) and body.get("model") in ECHOED_NAMES \
-                else MODEL_ID
-            hit.update(id="ooa-" + str(int(time.time() * 1000)), created=int(time.time()), model=name)
-            if isinstance(hit.get("ooa"), dict):
-                hit["ooa"]["cached"] = True
-            return 200, hit
+            return 200, _mark_hit(body, hit)
     code, out = _chat_answer(router, body, msgs, request, system, assistant, existing, full_user, mode, count_tokens,
                              version, deadline)
     if key is not None and cacheable(code, out.get("ooa")):
         try:
-            cache.put(key, request, out)
+            cache.put(key, request, out, epoch=ep)
         except Exception:
             pass
     return code, out
@@ -2772,7 +2810,43 @@ def model_health(local):
     return {k: info[k] for k in HEALTH_MODEL_KEYS if k in info}
 
 
+class LockedModel:
+    """The local model behind one lock, for a server that answers on several threads (ThreadingHTTPServer): one
+    decode at a time (two at once can run a small GPU out of memory), and each thread reads the last_stats /
+    last_batch_stats of its own call, not of another request's (a foreign stop reason changed control flow and
+    caching). Everything else is the wrapped model's."""
+    CALLS = ("generate", "generate_batch", "generate_text")
+
+    def __init__(self, model, lock=None):
+        object.__setattr__(self, "_model", model)
+        object.__setattr__(self, "_lock", lock or threading.RLock())
+        object.__setattr__(self, "_mine", threading.local())
+
+    def __getattr__(self, name):
+        model, mine = object.__getattribute__(self, "_model"), object.__getattribute__(self, "_mine")
+        if name in ("last_stats", "last_batch_stats") and name in vars(mine):
+            return vars(mine)[name]
+        attr = getattr(model, name)
+        if name not in LockedModel.CALLS or not callable(attr):
+            return attr
+        lock = object.__getattribute__(self, "_lock")
+
+        @functools.wraps(attr)
+        def call(*a, **k):
+            with lock:
+                out = attr(*a, **k)
+                for s in ("last_stats", "last_batch_stats"):
+                    setattr(mine, s, copy.deepcopy(getattr(model, s, None)))
+            return out
+        return call
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_model"), name, value)
+
+
 def serve(router, port=8080, host="127.0.0.1", token=None):
+    if router.local is not None and not isinstance(router.local, LockedModel):
+        router.local = LockedModel(router.local)
     srv = ThreadingHTTPServer((host, port), make_handler(router, token))
     return srv
 

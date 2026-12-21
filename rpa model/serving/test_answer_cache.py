@@ -227,3 +227,82 @@ def test_a_broken_cache_never_fails_a_request():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_feedback_during_an_answer_keeps_the_rejected_answer_out():
+    """A reject that lands while the same request is being answered: the answer made before it is not stored."""
+    r = TL.router(counting())
+    S.answer_cache(r)
+    seen = {}
+    real = S._chat_answer
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        seen["dropped"] = S.forget_feedback(r, {"request": TL.CSV_REQ, "verdict": "reject"})
+        return out
+    S._chat_answer = slow
+    try:
+        assert ask(r, TL.CSV_REQ)[0] == 200
+    finally:
+        S._chat_answer = real
+    assert "dropped" in seen
+    assert S.cached_reply(r, {"messages": [{"role": "user", "content": TL.CSV_REQ}]}) is None
+
+
+def test_cached_reply_answers_without_the_model_and_is_counted_once():
+    m = counting()
+    r = TL.router(m)
+    body = {"messages": [{"role": "user", "content": TL.CSV_REQ}]}
+    assert S.cached_reply(r, body) is None
+    code, first = S.chat_completion(r, body, looked=True)
+    assert code == 200
+    cache = S.answer_cache(r)
+    assert cache.misses == 1                      # looked=True: the miss of cached_reply is not counted again
+    calls = len(m.prompts)
+    code, hit = S.cached_reply(r, body)
+    assert code == 200 and hit["ooa"]["cached"] and len(m.prompts) == calls
+
+
+def test_locked_model_keeps_each_threads_stats_and_one_decode_at_a_time():
+    import threading
+    import time as _t
+
+    class Backend:
+        last_stats = None
+        busy = 0
+        most = 0
+
+        def generate(self, prompt, deadline=None):
+            Backend.busy += 1
+            Backend.most = max(Backend.most, Backend.busy)
+            _t.sleep(0.02)
+            self.last_stats = {"stop": prompt}
+            Backend.busy -= 1
+            return prompt
+
+    lm = S.LockedModel(Backend())
+    assert S.takes_deadline(lm.generate) if hasattr(S, "takes_deadline") else True
+    got = {}
+
+    def run(name):
+        lm.generate(name)
+        _t.sleep(0.01)                            # another thread decodes meanwhile
+        got[name] = lm.last_stats["stop"]
+    ts = [threading.Thread(target=run, args=(f"t{i}",)) for i in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert got == {f"t{i}": f"t{i}" for i in range(4)}
+    assert Backend.most == 1
+
+
+def test_serve_wraps_the_local_model_once():
+    r = TL.router(counting())
+    srv = S.serve(r, port=0)
+    try:
+        assert isinstance(r.local, S.LockedModel)
+        S.serve(r, port=0).server_close()
+        assert not isinstance(object.__getattribute__(r.local, "_model"), S.LockedModel)
+    finally:
+        srv.server_close()
