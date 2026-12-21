@@ -73,13 +73,18 @@ def check_row(row, index, cat, tier="auto"):
         q = [s for s in R.walk(fixed["steps"]) if s.get("action") == "ooa.database/query"]
         if not sql or not q or (q[0].get("args") or {}).get("sql") != sql:
             soft.append("db question: the query step does not run the source SQL")
+        soft += ["sql: " + x for x in L.sql_issues(text, sql)]
     else:
         soft += ["uncovered clause: " + c for c in L.coverage_issues(text, fixed, index)]
         soft += ["no step does: " + c for c in L.verb_issues(text, fixed, index)]
         soft += ["not asked for: " + a for a in L.unasked_actions(text, fixed, index)]
         soft += L.format_issues(text, row.get("format_words") or [], fixed)
         soft += ["literal: " + x for x in L.literal_issues(text, fixed)]
-        fw = L.foreign_words(text, fixed, row.get("candidate_request") or "")
+        soft += L.question_issues(text)
+        soft += ["not asked for: " + x for x in L.unasked_control(text, fixed)]
+        soft += L.unmentioned_formats(text, fixed)
+        cand = row.get("candidate_request") or ""
+        fw = list(dict.fromkeys(L.foreign_words(text, fixed, cand) + L.foreign_words_lc(text, fixed, cand)))
         if fw:
             soft.append("details of another request: " + ", ".join(fw))
     if tier == "human":

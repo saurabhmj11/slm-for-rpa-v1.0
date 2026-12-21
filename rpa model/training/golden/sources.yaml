@@ -16,6 +16,7 @@ cutoff_date: "2022-11-30"          # Stack Exchange: created AND last edited bef
 
 sources:
   stackexchange_api:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: Stack Overflow (API), office-automation tags
     url: https://stackoverflow.com
     license: CC BY-SA (per post content_license)
@@ -43,6 +44,7 @@ sources:
         questions.jsonl: null
 
   hftb_superuser:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: Super User (HuggingFaceTB stackexchange_2025_md mirror)
     url: https://huggingface.co/datasets/HuggingFaceTB/stackexchange_2025_md
     license: CC BY-SA (per post ContentLicense)
@@ -74,6 +76,7 @@ sources:
         questions_automate_titles.jsonl: null
 
   osworld:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: OSWorld
     url: https://github.com/xlang-ai/OSWorld
     license: Apache-2.0
@@ -180,6 +183,7 @@ sources:
         archive_2025_sqlite.json: archive/bird_mini_dev_2025-07-04/data/mini_dev_sqlite-00000-of-00001.json
 
   webarena:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: WebArena intents
     url: https://github.com/web-arena-x/webarena
     license: Apache-2.0
@@ -204,6 +208,7 @@ sources:
         intents.json: config_files/test.raw.json
 
   conala:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: CoNaLa curated
     url: https://huggingface.co/datasets/neulab/conala
     license: MIT (intents are Stack Overflow titles, CC BY-SA)
@@ -229,6 +234,7 @@ sources:
         conala-paired-train.json: data/conala-paired-train.json
 
   odex:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: ODEX English
     url: https://huggingface.co/datasets/neulab/odex
     license: CC-BY-SA-4.0
@@ -252,6 +258,7 @@ sources:
         rows_sample.json: en_test.jsonl
 
   tldr_pages:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: tldr-pages, pinned pre-2023 commit (tag v1.5b, 2021-05-01)
     url: https://github.com/tldr-pages/tldr
     license: CC-BY-4.0
@@ -324,6 +331,7 @@ sources:
         sample.jsonl: null
 
   mslearn_logicapps:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: Microsoft Learn, Azure Logic Apps articles (no ai-usage tag)
     url: https://github.com/MicrosoftDocs/azure-docs
     license: CC-BY-4.0
@@ -382,6 +390,7 @@ sources:
         sample.jsonl: null
 
   api_bank:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
     name: API-Bank, test-data only
     url: https://huggingface.co/datasets/liminghao1630/API-Bank
     license: MIT

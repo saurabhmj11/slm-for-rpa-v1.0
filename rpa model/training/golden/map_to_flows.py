@@ -124,6 +124,13 @@ def module_of(rec):
     return [x.split(".")[0] for x in s.split("+")]
 
 
+def _has_control(flow):
+    import ooa_reward as R
+    return any(st.get("action") in ("core/try", "core/delay") or st.get("retry") or
+               (st.get("action") == "core/loop" and (st.get("args") or {}).get("iterator") == "times")
+               for st in R.walk(flow.get("steps")))
+
+
 class Pool:
     def __init__(self, records, index):
         import retrieval
@@ -136,7 +143,8 @@ class Pool:
             toks = set(retrieval.tokens(req))
             self.f.append(dict(fw=set(X.format_words(req)), ops=set(X.op_words(req)),
                                cc=X.clauses(req)[1], acts=set(must), n=len(set(must)) or 1, toks=toks,
-                               mods=set(module_of(r)), parts=len(str(r.get("source", "")).split("+"))))
+                               mods=set(module_of(r)), parts=len(str(r.get("source", "")).split("+")),
+                               ctrl=_has_control(r["flow"])))
             for a in must:
                 self.by_act[a].add(i)
             for t in toks:
@@ -165,7 +173,8 @@ def features(text, index, families=None, fw=None, ops=None, cc=None):
                 ops=set(X.op_words(text) if ops is None else ops),
                 cc=X.clauses(text)[1] if cc is None else cc,
                 bm25=[e["id"] for e in index.search(text, BM25_K)], toks=set(retrieval.tokens(text)),
-                fams=set(families or X.families(text)))
+                fams=set(families or X.families(text)),
+                ctrl=bool(L.RETRY_WORDS.search(text) or L.WAIT_WORDS.search(text)))
 
 
 def score(q, p):
@@ -179,6 +188,8 @@ def score(q, p):
     u = q["toks"] | p["toks"]
     s += 3.0 * (len(q["toks"] & p["toks"]) / len(u) if u else 0.0)
     s += 0.5 if q["fams"] & p["mods"] else 0.0
+    if p.get("ctrl") and not q.get("ctrl"):         # a retry / wait template for a plain request: the audit's top fault
+        s -= 3.0
     return round(s, 4)
 
 
@@ -284,16 +295,18 @@ def adapt_and_check(rec_flow, text, feats, literals, index, source_text):
     probs = L.flow_problems(flow)
     unc = L.coverage_issues(text, flow, index) if not probs else []
     fmt = L.format_issues(text, sorted(feats["fw"]), flow)
-    foreign = L.foreign_words(text, flow, source_text)
+    foreign = list(dict.fromkeys(L.foreign_words(text, flow, source_text) + L.foreign_words_lc(text, flow, source_text)))
     unasked = L.unasked_actions(text, flow, index) if not probs else []
+    control = L.unasked_control(text, flow)
+    fmt = fmt + L.unmentioned_formats(text, flow)
     verbs = L.verb_issues(text, flow, index) if not probs else []
     return dict(flow=flow, subs=subs, problems=probs, uncovered=unc, format=fmt, foreign=foreign, unasked=unasked,
-                verbs=verbs)
+                verbs=verbs, control=control)
 
 
 def _rank(c):
-    return (bool(c["problems"]), len(c["uncovered"]) + len(c["unasked"]) + len(c["verbs"]), len(c["format"]),
-            len(c["foreign"]), -c["score"])
+    return (bool(c["problems"]), len(c["uncovered"]) + len(c["unasked"]) + len(c["verbs"]) + len(c["control"]),
+            len(c["format"]), len(c["foreign"]), -c["score"])
 
 
 def stitch(req, best, pool, index, clause_list):
@@ -328,6 +341,9 @@ def stitch(req, best, pool, index, clause_list):
 
 def map_one(req, pool, index):
     text = req["text"]
+    q = L.question_issues(text)
+    if q:
+        return None, q
     feats = features(text, index, req.get("families"), req.get("format_words"), req.get("op_words"),
                      req.get("clause_count"))
     got = pool.candidates(feats)
@@ -357,6 +373,8 @@ def map_one(req, pool, index):
         reasons.append("no step does what these clauses say: " + " | ".join(best["verbs"][:4]))
     if best["unasked"]:
         reasons.append("actions the request does not ask for: " + ", ".join(best["unasked"][:4]))
+    if best["control"]:
+        reasons.append("steps the request does not ask for: " + ", ".join(best["control"][:4]))
     reasons += best["format"]
     if best["foreign"]:
         reasons.append("details of the generator's request: " + ", ".join(best["foreign"][:6]))
@@ -375,6 +393,8 @@ def db_flow(req, extra, pool):
         return None
     if X.scrub(sql)[0] != sql:                  # the personal-data rule would rewrite the SQL (numbers, names
         return None                             # into <PHONE> / <NAME>): a changed query is never gold
+    if L.sql_issues(req.get("text"), sql):      # the dataset's own slips (JOIN without ON, count for a list ...)
+        return None
     base = next((r for r in pool.recs if L.must_of(r["flow"]) == DB_SHAPE), None) or \
         next((r for r in pool.recs if set(DB_SHAPE) <= set(L.must_of(r["flow"]))), None)
     if base is None:
@@ -387,8 +407,7 @@ def db_flow(req, extra, pool):
     f["variables"] += [{"name": "database_type", "type": "String", "direction": "input", "required": True,
                         "description": "The database type (the request does not say)."},
                        {"name": "result", "type": "Table", "direction": "output",
-                        "description": "The rows that answer the question."},
-                       {"name": "row_count", "type": "Number", "direction": "local"}]
+                        "description": "The rows that answer the question."}]
     steps = []
     for st in R.walk(f["steps"]):
         a = st.get("action")
@@ -397,9 +416,7 @@ def db_flow(req, extra, pool):
             steps.append(st)
         elif a == "ooa.database/query":
             steps.append({"id": st["id"], "action": a, "description": "Run the SQL that answers the question",
-                          "args": {"sql": sql}, "out": {"table": "result", "row_count": "row_count"}})
-            steps.append({"id": st["id"] + "_log", "action": "core/log", "description": "Log the row count",
-                          "args": {"message": "Rows: ${row_count}", "level": "info"}})
+                          "args": {"sql": sql}, "out": {"table": "result"}})
         elif a == "ooa.database/disconnect":
             steps.append(st)
     f["steps"] = steps
@@ -487,6 +504,7 @@ def run(requests, out_dir, catalog, schema, pool_n=POOL_N, seed=26, limit=None, 
         reqs = reqs[:limit]
     pool = Pool(load_pool(out_dir, pool_n, seed, catalog, schema, log=log, regen=regen), index)
     auto, queue, why = [], [], Counter()
+    no_auto = {sid for sid, sc in C.load_sources()["sources"].items() if sc.get("auto_gold") is False}
     for req in reqs:
         extra = extras.get(f"{req['src']}:{req['src_id']}") or {}
         if extra.get("query") and extra.get("db_id"):
@@ -497,6 +515,12 @@ def run(requests, out_dir, catalog, schema, pool_n=POOL_N, seed=26, limit=None, 
                 why["db question"] += 1
             else:
                 queue.append(queue_row(req, ["no database query flow in the pool"]))
+            continue
+        if req["src"] in no_auto:                 # a source whose rows are questions, CLI flags or doc headings:
+            best, reasons = map_one(req, pool, index)   # its best match is only a draft for a person
+            queue.append(queue_row(req, ["source never auto gold (sources.yaml auto_gold: false)"] + reasons,
+                                   best["flow"] if best else None, best["parts"] if best else None))
+            why["source never auto gold"] += 1
             continue
         best, reasons = map_one(req, pool, index)
         hint = [f"source label: {extra['intent']}"] if extra.get("intent") else []   # e.g. MASSIVE's intent

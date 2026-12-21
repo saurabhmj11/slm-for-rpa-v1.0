@@ -48,7 +48,8 @@ IMPLIED = {"xlsx": re.compile(r"\b(?:sheets?|cells?|macros?|vba|pivot|vlookup)\b
            "json": re.compile(r"\b(?:api|rest|endpoint)\b", re.I)}
 
 LITERAL_KEYS = {"column", "value", "find", "days", "older_than_days", "modified_within_days", "pattern", "cell",
-                "subject_contains", "from_contains", "body_contains", "sheet", "name_pattern", "count"}
+                "subject_contains", "from_contains", "body_contains", "sheet", "name_pattern", "count",
+                "subject", "body", "message"}   # a generator's own subject / body text is never gold for another request
 CAP_WORD = re.compile(r"(?<![\w$.{])([A-Z][A-Za-z]{2,})\b")
 COMMON_CAPS = set("""The This That These Those Then When Each Every For From With Without Into Only If Else Otherwise
 Open Close Save Read Write Send Email Mail List Loop Log Add Set Get Make Move Copy Delete Find Check Create Start
@@ -240,6 +241,155 @@ def foreign_words(text, flow, source_text):
             if w in src and w not in COMMON_CAPS and w.lower() not in req and w not in found:
                 found.append(w)
     return found
+
+
+# ---- rules from the auto-gold audit (21 Dec: 0 of 305 non-database auto rows were right). All plain rules.
+RETRY_WORDS = re.compile(r"\b(?:retr(?:y|ies|ied|ying)|try again|keep trying|attempts?|until it (?:works|succeeds)|"
+                         r"on failure|if it fails|fails?|failed)\b", re.I)
+WAIT_WORDS = re.compile(r"\b(?:wait|waiting|delay|pause|sleep|seconds?|minutes?|hours?|later)\b", re.I)
+COND_WORDS = re.compile(r"\b(?:if|when|whenever|unless|only|whether|in case|otherwise|condition)\b", re.I)
+EACH_WORDS = re.compile(r"\b(?:each|every|all|loop|one by one|times|repeat)\b", re.I)
+LOG_WORDS = re.compile(r"\b(?:log|logs|logged|logging|record|note down|write down)\b", re.I)
+ATTACH_WORDS = re.compile(r"\b(?:attach\w*|enclos\w*|files?|documents?|reports?|pdfs?|spreadsheets?|sheets?|"
+                          r"xlsx?|csv|photos?|images?|pictures?|exports?|invoices?)\b|\.[a-z0-9]{2,4}\b", re.I)
+QUESTION = re.compile(r"(?:^\s*(?:how|why|what|which|where|is there|are there|any way|anyway|can i|can we|can you|"
+                      r"could|does|do i|do you|should|trying to|i am trying|i'm trying|error|unable|cannot|can't|"
+                      r"problem|issue)\b)|\?\s*$|\b(?:\w*error|\w*exception|not working|doesn'?t work|does not work|"
+                      r"issue with|problem with|traceback|stack ?trace)\b", re.I)
+FLOW_NEEDS_WORD = {"ooa.pdf": re.compile(r"\bpdfs?\b|\binvoices?\b|\bscan|\breceipts?\b|\bstatements?\b", re.I),
+                   "ooa.database": re.compile(r"\b(?:sql|database|db|tables?|mysql|postgres\w*|query|queries|"
+                                              r"records?|rows?)\b", re.I)}
+_LC_STOP = set("""a an the to of and or in on at for with from by it them this that is be my me i you your our we as
+into up out all any some then than its his her their once each every not no do does please also just""".split())
+_GENERIC = None
+
+
+def _lc_tokens(s):
+    return {w for w in re.findall(r"[a-z]+", str(s or "").lower()) if len(w) > 2 and w not in _LC_STOP}
+
+
+def generic_words(catalog=None):
+    """Words that may appear in any flow (every catalog action id and name, and common flow words)."""
+    global _GENERIC
+    if _GENERIC is None:
+        g = set("""file files save saved text new run done server database user password name question rows row
+count start started result results value values data output input item items list path folder""".split())
+        cat = catalog or default_paths()[0]
+        try:
+            with open(cat, encoding="utf-8") as fh:
+                for line in fh:
+                    e = json.loads(line)
+                    g |= _lc_tokens(re.sub(r"[/._]", " ", str(e.get("id", ""))) + " " + str(e.get("name", "")))
+        except (OSError, ValueError):
+            pass
+        _GENERIC = g
+    return _GENERIC
+
+
+def _near(w, words):
+    """w equals a word, is an anagram of one (typos like 'oredrs'), or is one edit from one."""
+    if w in words:
+        return True
+    sw = sorted(w)
+    for x in words:
+        if abs(len(x) - len(w)) > 1:
+            continue
+        if sorted(x) == sw:
+            return True
+        if len(x) == len(w) and sum(a != b for a, b in zip(x, w)) == 1 and len(w) > 4:
+            return True
+    return False
+
+
+def foreign_words_lc(text, flow, source_text):
+    """Lowercase details of the generator's request carried into the flow (its name, description, message args and
+    input variable names / descriptions) that the human request never says ("orders export", "boss", "lab
+    report"). foreign_words only saw capitalised words, and generator requests are lowercase."""
+    if not source_text:
+        return []
+    import ooa_reward as R
+    req, src, gen = _lc_tokens(text), _lc_tokens(source_text), generic_words()
+    vals = [flow.get("name", ""), flow.get("description", "")]
+    for st in R.walk(flow.get("steps")):
+        a = st.get("args") or {}
+        for k in ("subject", "body", "message", "text", "sql", "to", "cc"):
+            if isinstance(a.get(k), str):
+                vals.append(re.sub(r"\$\{?[\w.\[\]]+\}?", " ", a[k]))
+    for v in flow.get("variables") or []:
+        if isinstance(v, dict) and v.get("direction") in ("input", "in_out"):
+            vals += [str(v.get("name", "")).replace("_", " "), v.get("description", "")]
+    found = []
+    for val in vals:
+        for w in sorted(_lc_tokens(val)):
+            if w in req or w in gen or w in found or _near(w, req):
+                continue
+            if _near(w, src):
+                found.append(w)
+    return found
+
+
+def unasked_control(text, flow):
+    """Control steps and send options nothing in the request asks for: a retry loop, try, delay, condition, a step
+    retry, a log step, attachments on a send. must_of() leaves core/* out, so unasked_actions never saw them."""
+    import ooa_reward as R
+    out = []
+    for st in R.walk(flow.get("steps")):
+        a, args = st.get("action") or "", st.get("args") or {}
+        if a == "core/loop" and args.get("iterator") == "times" and not (RETRY_WORDS.search(text) or
+                                                                          EACH_WORDS.search(text)):
+            out.append("a repeat loop")
+        elif a == "core/try" and not RETRY_WORDS.search(text):
+            out.append("a try / catch")
+        elif a == "core/delay" and not WAIT_WORDS.search(text):
+            out.append("a wait")
+        elif a == "core/if" and not COND_WORDS.search(text):
+            out.append("a condition")
+        elif a == "core/log" and not LOG_WORDS.search(text):
+            out.append("a log step")
+        if st.get("retry") and not RETRY_WORDS.search(text):
+            out.append(f"a retry on {a}")
+        if a.startswith("ooa.") and a.endswith(("/send", "/reply", "/forward")) and args.get("attachments") and \
+                not ATTACH_WORDS.search(text):
+            out.append("an attachment")
+    return list(dict.fromkeys(out))
+
+
+def question_issues(text):
+    """A how-to question or an error report is not a task: never auto gold."""
+    return ["a question or error report, not a task"] if QUESTION.search(str(text or "")) else []
+
+
+def unmentioned_formats(text, flow):
+    """Flow toolkits (PDF, database) the request gives no word for: a PDF step for a WAV file, a DELETE query for a
+    shell command. format_issues only looked when the request named a format."""
+    out = []
+    for a in must_of(flow):
+        tk = a.split("/")[0]
+        if tk in FLOW_NEEDS_WORD and not FLOW_NEEDS_WORD[tk].search(text) and tk not in out:
+            out.append(tk)
+    return [f"flow uses {tk} but the request never mentions it" for tk in out]
+
+
+DESTRUCTIVE_SQL = re.compile(r"^\s*(?:DELETE|DROP|TRUNCATE|UPDATE|ALTER|INSERT)\b", re.I)
+
+
+def sql_issues(question, sql):
+    """Rule checks on a dataset's own SQL (its annotators' gold has known slips): a JOIN without ON, a count for a
+    'list' question, a column selected twice, a query that changes data."""
+    out, q = [], str(question or "").strip().lower()
+    if DESTRUCTIVE_SQL.search(sql):
+        out.append("the query changes data")
+    if re.search(r"\bJOIN\s+\w+(?:\s+(?:AS\s+)?\w+)?\s*(?:WHERE|GROUP|ORDER|LIMIT|JOIN|$)", sql, re.I) and \
+            not re.search(r"\bNATURAL\s+JOIN\b", sql, re.I):
+        out.append("a JOIN without ON")
+    m = re.match(r"\s*SELECT\s+(?:DISTINCT\s+)?(.*?)\s+FROM\b", sql, re.I | re.S)
+    if m:
+        items = [re.sub(r"\s+", " ", x.strip().lower()) for x in re.split(r",(?![^(]*\))", m.group(1))]
+        if len(items) != len(set(items)):
+            out.append("a column selected twice")
+        if re.match(r"(?:list|show|give|which|what are|name)\b", q) and items and items[0].startswith("count("):
+            out.append("a count for a question that asks for a list")
+    return out
 
 
 def coverage_issues(text, flow, index):

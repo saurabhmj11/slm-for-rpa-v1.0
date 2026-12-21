@@ -419,3 +419,38 @@ def test_run_all_offline(tmp_path):
             assert r["must"] and (p.name.endswith("reserve.jsonl") or r["probe"] in p.name)
     with open(tmp_path / "work" / "review_queue" / "requests.csv", encoding="utf-8") as f:
         assert len(list(csv.DictReader(f))) > 0
+
+
+# ---- the audit rules (21 Dec): a generator's own details, unasked control steps, questions, unnamed formats, SQL slips
+RETRY_FLOW = {"kind": "TaskBot", "id": "retry_email_the_orders_export_to_my_boss", "name": "Retry: email the orders export",
+              "description": "Retry: email the orders export to my boss",
+              "variables": [{"name": "boss_email", "type": "String", "direction": "input",
+                             "description": "Your boss's email address."}],
+              "steps": [{"id": "s1", "action": "core/loop", "args": {"iterator": "times", "count": 3, "index": "a"},
+                         "children": [{"id": "s2", "action": "core/try", "args": {}, "children": [
+                             {"id": "s3", "action": "ooa.email/send", "args": {
+                                 "to": "$boss_email", "subject": "Orders export", "body": "The orders export.",
+                                 "attachments": ["$f"]}}]}]}]}
+
+
+def test_audit_rules_reject_a_retry_template_for_a_plain_email():
+    text = "send an email to my sister"
+    src = "Please keep trying to email the oredrs export to my boss, at most 3 attempts"
+    assert {"orders", "boss"} <= set(L.foreign_words_lc(text, RETRY_FLOW, src))   # "export" is a catalog word
+    got = L.unasked_control(text, RETRY_FLOW)
+    assert "a repeat loop" in got and "a try / catch" in got and "an attachment" in got
+    assert L.unasked_control("keep trying to email the report, 3 attempts", RETRY_FLOW) == []
+
+
+def test_audit_rules_questions_formats_and_sql():
+    assert L.question_issues("How do I extract Flash content from a PDF file?")
+    assert L.question_issues("Getting a TypeError when I read the sheet")
+    assert not L.question_issues("Copy the invoices folder to the archive")
+    pdf = {"steps": [{"id": "s1", "action": "ooa.pdf/extract_text", "args": {}}]}
+    assert L.unmentioned_formats("extract the audio from the wav file", pdf)
+    assert not L.unmentioned_formats("extract the text from the invoice", pdf)
+    assert L.sql_issues("List the names", "SELECT count(*) FROM people")
+    assert L.sql_issues("Show titles", "SELECT a.t FROM album a JOIN track WHERE x = 1")
+    assert L.sql_issues("Show it", "SELECT name, name FROM t")
+    assert L.sql_issues("Remove old leads", "DELETE FROM leads WHERE stage = 'New'")
+    assert not L.sql_issues("How many heads are older than 56?", "SELECT count(*) FROM head WHERE age > 56")
