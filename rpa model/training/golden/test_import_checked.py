@@ -22,7 +22,7 @@ def mark(folder, marks, delim=",", encoding="utf-8-sig"):
         w = csv.writer(f, delimiter=delim)
         w.writerow(B.COLUMNS)
         for rid, verdict, fix in marks:
-            w.writerow([rid, "edited by excel", "", verdict, fix])
+            w.writerow([rid, "edited by excel", "", "", verdict, fix])
 
 
 def test_import(tmp_path):
