@@ -47,6 +47,7 @@ import action_graph as AG
 import flow_graph as FG
 import request_split as RS
 import self_check as SC
+import best_of as BO
 
 
 @dataclass
@@ -532,6 +533,8 @@ class Router:
     _in_split = False                  # a job of a split request (Router._split_run): never split again
     _job_deadline = None               # a job of a split request: no new attempt starts after this (time.time()) ...
     _job_hard = None                   # ... and a generation still running is cut at this (Router._split_run)
+    _best_of_inner = False             # a candidate of try-several-keep-the-best (best_of.py) ...
+    _whole_only = False                # ... and one that must be the whole answer: no step path, no split
 
     def __init__(self, catalog, platform, policy, local=None, cloud=None, examples=None, prompt_format=None, mode=None):
         """mode: the mode a request runs in when it names none (auto | fast | smart | ultra; None: the policy's own
@@ -1540,6 +1543,9 @@ class Router:
         requests in different modes never share settings; auto picks the mode (choose_mode). The result says which
         mode ran ("mode", "mode_asked", "mode_reason") and which agents ran, with their times ("agents")."""
         mode = mode or self.default_mode
+        if os.environ.get("OOA_BEST_OF") == "1" and not (self._in_split or self._best_of_inner or step_only()) \
+                and wants_steps(request):
+            return BO.run(self, request, system, assistant, existing, full_user, deadline, mode)
         if not mode:
             return self._run(request, system, assistant, existing, full_user, deadline)
         if mode not in MODE_NAMES:
@@ -1548,7 +1554,7 @@ class Router:
         chosen, why = (choose_mode(request, self.supports_rewrite() and not self.supports_think(),
                                    has_variables=bool(existing)) if mode == "auto" else (mode, "chosen"))
         calls, notes, end, partial_res = [], [], None, None
-        if not self._in_split and step_on(self.policy, self):
+        if not (self._in_split or self._whole_only) and step_on(self.policy, self):
             taken = wants_steps(request) and not F.ask_first(request, has_variables=bool(existing))
             res = None
             if taken:
@@ -1576,7 +1582,8 @@ class Router:
                 return {"flow": None, "source": "local", "verified": False, "attempts": list(notes),
                         "errors": [f"step path: {why_not}"], "mode": chosen, "split_tries": list(notes),
                         "step": {"blocks": 0, "ended": "failed", "why": why_not}}
-        if not self._in_split and split_on(self.policy) and not F.ask_first(request, has_variables=bool(existing)):
+        if not (self._in_split or self._whole_only) and split_on(self.policy) \
+                and not F.ask_first(request, has_variables=bool(existing)):
             end = self.split_budget(chosen, deadline, t0)
             res = self._try_split(request, assistant, existing, deadline, mode, end, t0, calls, notes, (chosen, why))
             if res is not None:
