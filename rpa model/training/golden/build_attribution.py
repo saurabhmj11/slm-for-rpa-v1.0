@@ -18,8 +18,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import golden_common as C  # noqa: E402
 
-SA_NOTE = ("Share-alike (CC BY-SA) rows are only in train_sa.jsonl and in eval rows flagged license_sa, so they can "
-           "all be dropped in one step. Any dataset released from them must be licensed CC BY-SA 4.0.")
+SA_NOTE = ("Share-alike (CC BY-SA) training rows are only in train_sa.jsonl; eval rows and paraphrase_bank.json "
+           "phrases (under sources) that are share-alike are flagged license_sa, so all can be dropped by file or flag. "
+           "Any dataset released from them must be licensed CC BY-SA 4.0.")
 
 
 def kept_rows(out):
