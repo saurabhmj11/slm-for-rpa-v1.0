@@ -650,14 +650,23 @@ def in_order_exact(must, gold_must):
 
 
 def job_ok(v, flow, gold_must, cat=None, request="", given=()):
-    """A job answer kept by the job RFT: it ended, reward_v4's V == 1 and no duplicate run, the in-house checker passes
-    it (make_jobs_data.flow_problems: ooa_reward and StrictCheck, the check every generator job gold passes; skipped
-    when cat is None) and its must list is the gold's in order. given: the job's given variables (dicts or names):
-    in scope from the start, declared as inputs in the check's copy when the answer does not declare them (the server
-    gives them as the open agent's variables, so the joined flow has them)."""
+    """A job answer kept by the job RFT: checks_ok (it ended, V == 1, no duplicate run, the in-house checker passes it)
+    and its must list is the gold's in order."""
     if not v or not v.get("ended") or v.get("V") != 1 or v.get("duplicates") or flow is None:
         return False
     if not in_order_exact(must_list(flow), gold_must):
+        return False
+    return checks_ok(v, flow, cat, request, given)
+
+
+def checks_ok(v, flow, cat=None, request="", given=()):
+    """A job answer the checker passes, whatever its actions (the server's verified job flow, the only kind a split
+    request carries on to its next job): it ended, reward_v4's V == 1 and no duplicate run, and the in-house checker
+    passes it (make_jobs_data.flow_problems: ooa_reward and StrictCheck, the check every generator job gold passes;
+    skipped when cat is None). given: the job's given variables (dicts or names): in scope from the start, declared
+    as inputs in the check's copy when the answer does not declare them (the server gives them as the open agent's
+    variables, so the joined flow has them)."""
+    if not v or not v.get("ended") or v.get("V") != 1 or v.get("duplicates") or flow is None:
         return False
     if cat is not None:
         import make_jobs_data as MJ
@@ -707,9 +716,15 @@ def job_label(must, gold_must):
     return "dropped_clause"
 
 
+def _norm(text):
+    return " ".join(str(text or "").split()).lower()
+
+
 def pick_chains(files, n, seed, exclude=frozenset()):
     """Up to n composed processes ({"kind": "chain", "jobs", "flows", "must"}, make_round4_data.py --chains) from
-    files, seeded, a process whose request or any job is in exclude (prompt keys) left out."""
+    files, seeded, a process whose request or any job is in exclude left out (normalized request texts, or the
+    _prompt_key tuples --exclude records give: their request text is compared)."""
+    exclude = {e[0] if isinstance(e, tuple) and e else _norm(e) for e in exclude or ()}
     rows, seen = [], set()
     for f in files:
         for r in read_rows(f):
@@ -717,8 +732,8 @@ def pick_chains(files, n, seed, exclude=frozenset()):
             if not (isinstance(jobs, list) and isinstance(flows, list) and isinstance(must, list) and jobs
                     and len(jobs) == len(flows) == len(must)):
                 continue
-            k = " ".join(str(r.get("request") or "").split()).lower()
-            if not k or k in seen or k in exclude or any(" ".join(str(j).split()).lower() in exclude for j in jobs):
+            k = _norm(r.get("request"))
+            if not k or k in seen or k in exclude or any(_norm(j) in exclude for j in jobs):
                 continue
             seen.add(k)
             rows.append(r)
@@ -726,13 +741,22 @@ def pick_chains(files, n, seed, exclude=frozenset()):
     return rows[:n]
 
 
-def sample_chain(i, rec, k, temperature, seed, cat, prompt_fn, local, vars_fn):
+def sample_chain(i, rec, k, temperature, seed, cat, prompt_fn, local, vars_fn, carry_fn=None, lite=False):
     """One process answered job by job as the server answers a split request (Router._split_run, selective
     variables): each job is given vars_fn(job, made) of what the model's OWN earlier answers declared, never the gold
     variables; k answers per job at temperature. The answer carried on (whose variables the later jobs get) is the
-    job's shortest kept answer, else its first answer that holds a flow. -> the samples row."""
+    job's shortest kept answer, else its first answer the checker passes (checks_ok: the server goes on only with a
+    verified job flow); made is updated as the server updates it (carry_fn, default ooa_server.split_carry: a name
+    the job was not shown that an earlier job declared is renamed <name>_<n>). A job with no such answer ends the
+    process there ("stopped": its job number when later jobs were left): the server answers that request whole, so
+    no later job is asked.
+    lite: the gold answer (a chosen RPO answer when no own answer is kept) in plan-lite, as the model's data was.
+    -> the samples row."""
     import ooa_format as F
-    made, out = [], []
+    if carry_fn is None:
+        import ooa_server
+        carry_fn = ooa_server.split_carry
+    made, out, stopped = [], [], None
     for n, (job, flow, gold_must) in enumerate(zip(rec["jobs"], rec["flows"], rec["must"]), 1):
         given = [dict(v) for v in vars_fn(job, made) if isinstance(v, dict)]
         names = [v.get("name") for v in given if v.get("name")]
@@ -750,8 +774,12 @@ def sample_chain(i, rec, k, temperature, seed, cat, prompt_fn, local, vars_fn):
         ok = [job_ok(v, f, gold_must, cat, job, given) for v, f in zip(v4s, flows)]
         kept = [j for j in range(len(texts)) if ok[j]]
         best = min(kept, key=lambda j: _size(texts[j], toks[j])) if kept else None
-        carry = best if best is not None else next((j for j, f in enumerate(flows) if f is not None), None)
+        carry = best if best is not None else next(
+            (j for j, f in enumerate(flows) if checks_ok(v4s[j], f, cat, job, given)), None)
         gold_text = F.render_flow_answer(flow, cat, F.ANSWER_COMPACT) if cat else None
+        if gold_text and lite:
+            import sft_setup as T
+            gold_text = T.plan_lite_answer(gold_text)
         gold_ok = bool(gold_text) and job_ok(score_v4(gold, gold_text, True, 0), answer_flow(gold, gold_text),
                                              gold_must, cat, job, given)
         out.append({"job": n, "request": job, "user": user, "given": names, "must": gold_must, "texts": texts,
@@ -759,12 +787,13 @@ def sample_chain(i, rec, k, temperature, seed, cat, prompt_fn, local, vars_fn):
                     "musts": musts, "labels": [None if ok[j] or not ended[j] else job_label(musts[j], gold_must)
                                                for j in range(len(texts))],
                     "gold_text": gold_text if gold_ok else None})
-        if carry is not None:
-            known = {v.get("name") for v in made} | set(names)
-            made += [dict(v) for v in flows[carry].get("variables") or [] if isinstance(v, dict) and v.get("name")
-                     and v.get("name") not in known]
+        if carry is None:                    # the server answers the request whole: no later job is asked
+            stopped = n if n < len(rec["jobs"]) else None
+            break
+        _f, made = carry_fn(copy.deepcopy(flows[carry]), made, [], given, n)
     fams = rec.get("families") or []
-    return {"i": i, "request": rec.get("request"), "source": rec.get("source", ""), "families": fams, "jobs": out}
+    return {"i": i, "request": rec.get("request"), "source": rec.get("source", ""), "families": fams, "jobs": out,
+            "stopped": stopped}
 
 
 def family_cap(items, share, key="family"):
@@ -792,11 +821,12 @@ def select_jobs(samples, easy_share=EASY_SHARE["strict"], fam_share=FAMILY_CAP, 
     most fam_share of the rows (family_cap)."""
     hard, easy = [], []
     rep = {"processes": 0, "jobs": 0, "kept": 0, "pass_at_1": 0, "pass_at_k": 0, "failed_answers": 0,
-           "labels": {k: 0 for k in JOB_LABELS}, "by_job": {}}
+           "labels": {k: 0 for k in JOB_LABELS}, "by_job": {}, "stopped": 0}
     for s in samples:
         if not isinstance(s.get("jobs"), list):
             continue
         rep["processes"] += 1
+        rep["stopped"] += s.get("stopped") is not None          # later jobs never asked (no verified answer)
         fams = s.get("families") or []
         for j in s["jobs"]:
             texts, ok = j.get("texts") or [], j.get("ok") or []
@@ -875,8 +905,8 @@ def chains_main(a, rpa, work, root, cat, cat_path, schema, prompt_fn, load, file
     C.R.configure(str(cat_path), str(schema))
     req_f, meta_f = work / "requests.jsonl", work / "requests_meta.json"
     exclude = set()
-    for f in a.exclude or ():
-        exclude |= {_prompt_key(r) for r in read_rows(f) if r.get("request")}
+    for f in a.exclude or ():                          # pick_chains compares normalized request texts
+        exclude |= {_prompt_key(r)[0] for r in read_rows(f) if r.get("request")}
     meta = json.dumps({"n": a.n, "seed": a.seed, "records": [str(f) for f in a.chains], "prompts": False,
                        "chains": True, "exclude_n": len(exclude)})
     if req_f.exists() and (not meta_f.exists() or not same_meta(meta_f.read_text(encoding="utf-8"), meta, rpa)):
@@ -888,7 +918,7 @@ def chains_main(a, rpa, work, root, cat, cat_path, schema, prompt_fn, load, file
     recs = read_rows(req_f)
     samples_f, stamp_f = work / "samples.jsonl", work / "samples_stamp.json"
     stamp = json.dumps([file_id_of(p) for p in sorted((Path(root) / "chatsft_checkpoints" / "d8").glob("model_*.pt"))]
-                       + [file_id_of(req_f), a.k, a.temperature, JOB_FORMAT])
+                       + [file_id_of(req_f), a.k, a.temperature, JOB_FORMAT] + (["plan-lite"] if a.plan_lite else []))
     if not stamp_f.exists() or stamp_f.read_text(encoding="utf-8") != stamp:
         samples_f.unlink(missing_ok=True)
         stamp_f.write_text(stamp, encoding="utf-8")
@@ -908,7 +938,8 @@ def chains_main(a, rpa, work, root, cat, cat_path, schema, prompt_fn, load, file
                 if time.time() > end:
                     MB.log("   time limit reached: the answers so far are used")
                     break
-                row = sample_chain(i, r, a.k, a.temperature, a.seed, cat, prompt_fn, local, ooa_server.vars_for_job)
+                row = sample_chain(i, r, a.k, a.temperature, a.seed, cat, prompt_fn, local, ooa_server.vars_for_job,
+                                   ooa_server.split_carry, lite=a.plan_lite)
                 fo.write(json.dumps(row, ensure_ascii=False) + "\n")
                 fo.flush()
                 if (i + 1) % 25 == 0:
@@ -1109,6 +1140,8 @@ def main(argv=None):
                     "sft_render/" + JOB_ROWS)
     ap.add_argument("--family-cap", type=float, default=FAMILY_CAP, help="--chains: at most this share of the kept "
                     "rows from one generator family")
+    ap.add_argument("--plan-lite", action="store_true", help="--chains: the model's data was plan-lite (round 4's "
+                    "plan_lite): gold chosen answers of the RPO pairs are written in plan-lite too")
     a = ap.parse_args(argv)
     easy_share = EASY_SHARE[a.rule] if a.easy_share is None else a.easy_share
     t0 = time.time()

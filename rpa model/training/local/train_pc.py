@@ -929,6 +929,8 @@ def main(argv=None):
     elif not colab:
         state["views"] = views                               # same plan unless the data changed
     state.setdefault("base_lrs", base_lrs(rpa, src_root if full else None))   # one set of rates for every chunk
+    if stats and state.get("views"):          # each file's share of the planned tokens (round3_run reports the kept
+        state["token_shares"] = T.token_shares(stats, state["views"])        # rows' share a 5rft run reached)
     write_state(state_f, state)
     log = run_dir / "train.log"
     threads = a.threads or (os.cpu_count() or 4) if (a.full_speed or gpu) else (a.threads or max(1, (os.cpu_count() or 2) - 1))

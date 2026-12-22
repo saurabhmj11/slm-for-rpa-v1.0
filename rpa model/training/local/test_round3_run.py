@@ -365,6 +365,8 @@ class Fake:
                 watch.on_line(f"   chunk {k + 1} saved ({CHUNK_MIN} min); about 1.0 h to go\n")
         best = _model(run / "best", st["install_step"], {"ooa_local": {"recipe": recipe}})
         st.update(result=str(best), finished="done")
+        if getattr(self, "shares", None):          # train_pc's token_shares (the planned share of each file)
+            st["token_shares"] = dict(self.shares)
         st_f.write_text(json.dumps(st), encoding="utf-8")
         return 0
 
@@ -1679,6 +1681,56 @@ def test_round4_rft_runs_after_round4_rpo_only_after_a_pass_nothing_installed_se
         assert rc == 0 and again.calls == [] and "round 4 RFT already done" in out
 
 
+def test_round4_rft_when_4one_failed_round4_is_judged_against_the_installed_model_too():
+    """4one did not pass round 4's rule (the installed model's composed recall 0.9 over 4one's 0.7): a model that
+    beats 4one is an install candidate only when it also passes the rule against the installed model's runs."""
+    def go(rpo):
+        t = tempfile.mkdtemp()
+        try:
+            ans = _rft_answers(rft=0.85, rpo=rpo)
+            ans["round4/ref/"] = {f"c{i}": {"set": "composed", "recall": 0.9, "right": True} for i in range(20)}
+            root, kit = _round4_done(t, ans)
+            assert not R.read_json(root / "rpa model" / "local_run" / "round3" / "round4" / "report.json")["install"]
+            fake = _rft_fake(ans)
+            rc, out = run(root, kit, fake, "--round4-rft")
+            assert rc == 0, out[-3000:]
+            return _rft_report(t), R.read_json(root / "rpa model" / "local_run" / "round3" / "round4rft" /
+                                               "stage_done.json")
+        finally:
+            shutil.rmtree(t, ignore_errors=True)
+    rep, st = go(0.88)                     # RPO beats RFT (0.88 > 0.85), neither beats the installed model (0.9)
+    assert rep["rft"]["install"] and rep["rpo"]["install"] and not rep["round4_passed"]
+    assert not rep["rft_vs_installed"]["install"] and not rep["rpo_vs_installed"]["install"]
+    assert rep["rpo_vs_installed"]["ref_s289_mean"] == 102                 # the installed model's runs
+    assert rep["decision"] == "RPO better than 4one; not an install candidate" and rep["pick"] == "4one"
+    assert "4one did not pass round 4's rule" in rep["why"] and not st["install_candidate"] and st["rpo_passed"]
+    assert rep["pick_pack"] == "local_run/round3/round4/train/pack"
+    rep, st = go(0.95)                     # RPO also beats the installed model: the install candidate
+    assert rep["decision"] == "RPO passed, install on the PC" and rep["pick"] == "rpo" and st["install_candidate"]
+    assert rep["rpo_vs_installed"]["install"] and not rep["rft_vs_installed"]["install"]
+    assert rep["pick_pack"] == "local_run/round3/round4rft/rpo/pack" and not rep["installed"]
+
+
+def test_round4_rft_reports_the_kept_share_reached_and_passes_plan_lite():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_done(t)
+        r4 = root / "rpa model" / "local_run" / "round3" / "round4" / "report.json"
+        R.write_json(r4, dict(R.read_json(r4), plan_lite=True))            # 4one's data was plan-lite
+        fake = _rft_fake()
+        fake.shares = {R.R4RFT_KEPT: 0.081, "compose_train.jsonl": 0.2}
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 0, out[-3000:]
+        smp = fake.calls[1]
+        assert smp[-1] == "--plan-lite" and "--plan-lite" not in R.argv_job_rft("p", "r", 1, 1)
+        rep = _rft_report(t)
+        assert rep["kept_share"]["planned"] == R.R4RFT_KEPT_SHARE == 0.40
+        assert rep["kept_share"]["reached"] == 0.081 and "8.1%" in rep["kept_share"]["note"]
+        assert "NOTE: the kept rows are 8.1%" in out
+    import sft_setup as T
+    sh, _ = T.refine5rft_shares()
+    assert sh[R.R4RFT_KEPT] == R.R4RFT_KEPT_SHARE and R.kept_share({}) is None and R.kept_share(None) is None
+
+
 def test_round4_rft_refuses_without_a_finished_round4_train():
     with tempfile.TemporaryDirectory() as t:
         root, kit = _round4_pc(t)
@@ -1690,9 +1742,16 @@ def test_round4_rft_refuses_without_a_finished_round4_train():
         (r4 / "stage_done.json").write_text(json.dumps({"id": "x", "stage": "round4"}), encoding="utf-8")
         (r4 / "train").mkdir()
         (r4 / "train" / "trained.json").write_text(json.dumps({"no_result": True}), encoding="utf-8")
-        rc, out = run(root, kit, fake, "--round4-rft")
-        assert rc == 1 and fake.calls == [] and "needs a finished --round4" in out
-        assert not (Path(t) / "round3_results" / "round4" / "rft_report.json").exists()
+        rc, out = run(root, kit, fake, "--round4-rft")        # ended, never a stop on every run
+        assert rc == 0 and fake.calls == [] and "skipped: 4one has no model" in out, out[-2000:]
+        rep = _rft_report(t)
+        assert rep["decision"] == "skipped: 4one has no model" and rep["pick"] == "none" and not rep["installed"]
+        st = R.read_json(root / "rpa model" / "local_run" / "round3" / "round4rft" / "stage_done.json")
+        assert st["after"] == "x" and st["stage"] == "round4rft" and not st["install_candidate"]
+        again = _rft_fake()
+        rc, out = run(root, kit, again, "--round4-rft")
+        assert rc == 0 and again.calls == [] and R.read_json(
+            root / "rpa model" / "local_run" / "round3" / "round4rft" / "stage_done.json")["id"] == st["id"]
 
 
 def test_round4_rft_gate_fail_runs_no_rpo_and_both_flags_run_round4_first():
@@ -1768,7 +1827,7 @@ def test_round4_rft_starts_over_on_a_new_4one_and_its_calls_parse():
             == "another-4one"
     calls = [R.argv_chains(3000), R.argv_dpo("p/nanochat_base", "x.jsonl", "w", True) + R.rpo_extra(),
              R.argv_train_stage("5rft", "p/nanochat_base")]
-    job = R.argv_job_rft("pack", "r.jsonl", 3000, 120)
+    job = R.argv_job_rft("pack", "r.jsonl", 3000, 120, lite=True)
     k = job.index("--")
     calls += [job[k + 1:], job[:k + 1] + ["x.py"]]
     bad = []

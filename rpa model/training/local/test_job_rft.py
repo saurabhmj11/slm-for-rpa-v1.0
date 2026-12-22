@@ -127,13 +127,81 @@ def test_job_b_gets_the_models_own_job_a_variables_and_only_exact_checked_answer
     assert row["families"] == REC["families"] and row["i"] == 3 and b["must"] == C.must_of(GOLD_B)
     if cat is not None:
         assert a["gold_text"] and b["gold_text"] is None     # gold B reads "files", which this prompt never gave
-    # every answer of job A wrong: B is given what A's first flow declared all the same
-    bad_a = Local([OWN_B])
-    bad_a.generate_batch = (lambda items, s=bad_a: (s.prompts.append(items[0]["prompt"]),
-                                                     [text(SHORT_B if len(s.prompts) == 1 else OWN_B)] * len(items))[1])
+    assert row["stopped"] is None
+    # no answer of job A kept but one the checker passes (over-built): B is given what that verified flow declared
+    padded_a = flow(OWN_A["variables"], OWN_A["steps"] + [st(3, "ooa.file/write_text",
+                                                             {"path": "D:\\out\\copy.txt", "text": "$pdfs"})])
+    bad_a = Seq([["Which folder?", text(padded_a)], [text(OWN_B)] * 2])
     row = M.sample_chain(0, REC, 2, 0.7, 5, cat, prompt, bad_a, ooa_server.vars_for_job)
-    assert row["jobs"][0]["best"] is None and row["jobs"][0]["carry"] == 0
-    assert "n" in row["jobs"][1]["given"] and "files" not in row["jobs"][1]["given"]
+    assert row["jobs"][0]["best"] is None and row["jobs"][0]["carry"] == 1 and row["stopped"] is None
+    assert row["jobs"][1]["given"] == ["pdfs"]
+    # no answer of job A the checker passes: the server answers the request whole, so job B is never asked
+    none_a = Seq([["Which folder?", "Which files?"], [text(OWN_B)] * 2])
+    row = M.sample_chain(0, REC, 2, 0.7, 5, cat, prompt, none_a, ooa_server.vars_for_job)
+    assert row["jobs"][0]["carry"] is None and len(row["jobs"]) == 1 and row["stopped"] == 1
+    assert len(none_a.prompts) == 1
+    rows, rep = M.select_jobs([row], 0.25, 0.02, 1)
+    assert rep["stopped"] == 1 and rep["jobs"] == 1 and rows == []
+
+
+class Seq:
+    """A stand-in model: call c gets the answers in answers[c] (cycled to the batch size)."""
+
+    def __init__(self, answers):
+        self.answers, self.prompts = answers, []
+
+    def generate_batch(self, items):
+        self.prompts.append(items[0]["prompt"])
+        a = self.answers[min(len(self.prompts), len(self.answers)) - 1]
+        return [a[j % len(a)] for j in range(len(items))]
+
+
+def test_a_later_job_is_given_what_the_server_gives_it_clashing_names_renamed():
+    """Job B (shown nothing) declares "pdfs" as job A did: the server renames B's own to pdfs_2 and passes it on
+    (ooa_server.split_carry), so job C, which refers back, is given both; the old carry dropped B's."""
+    import ooa_server
+    cat = _checker()
+    b_req = "List the PDF files in D:\\in and write their names to D:\\out\\list.txt"
+    rec = dict(REC, jobs=[JOB_A, b_req, JOB_B], flows=[GOLD_A, GOLD_A, GOLD_B],
+               must=[C.must_of(GOLD_A), C.must_of(GOLD_A), C.must_of(GOLD_B)], families=["a", "b", "c"])
+    local = Seq([[text(OWN_A)], [text(OWN_A)], [text(OWN_B)]])
+    row = M.sample_chain(1, rec, 2, 0.7, 5, cat, prompt, local, ooa_server.vars_for_job)
+    a, b, c = row["jobs"]
+    assert b["given"] == [] and a["carry"] == 0 and b["carry"] == 0
+    assert c["given"] == ["pdfs", "pdfs_2"] and local.prompts[2].endswith("given: pdfs,pdfs_2")
+    flow2, made = ooa_server.split_carry(json.loads(json.dumps(OWN_A)), [{"name": "pdfs", "direction": "local"}],
+                                         [], [], 2)
+    assert [v["name"] for v in made] == ["pdfs", "pdfs_2"] and "$pdfs_2" in json.dumps(flow2)
+    # a name the job WAS shown is the earlier variable: never renamed, never added twice
+    flow3, made = ooa_server.split_carry(json.loads(json.dumps(OWN_A)), [{"name": "pdfs", "direction": "local"}],
+                                         [], [{"name": "pdfs"}], 2)
+    assert [v["name"] for v in made] == ["pdfs"] and "pdfs_2" not in json.dumps(flow3)
+
+
+def test_plan_lite_gold_and_exclude_in_chains_mode():
+    import ooa_server
+    import sft_setup as T
+    cat = _checker()
+    if cat is not None:
+        row = M.sample_chain(0, REC, 2, 0.7, 5, cat, prompt, Local([OWN_B]), ooa_server.vars_for_job, lite=True)
+        g = row["jobs"][0]["gold_text"]
+        assert g == T.plan_lite_answer(text(GOLD_A)) and g.startswith("Plan:\n1. file/list > 2. file/write_text\n")
+        full = M.sample_chain(0, REC, 2, 0.7, 5, cat, prompt, Local([OWN_B]), ooa_server.vars_for_job)
+        assert full["jobs"][0]["gold_text"] == text(GOLD_A)
+    import tempfile
+    with tempfile.TemporaryDirectory() as t:
+        f = Path(t) / "chains.jsonl"
+        other = dict(REC, request="Rename the files in D:\\x", jobs=["Rename the files in D:\\x", JOB_B])
+        f.write_text("\n".join(json.dumps(r) for r in (REC, other)) + "\n", encoding="utf-8")
+        assert len(M.pick_chains([f], 10, 1)) == 2
+        # --exclude records give _prompt_key tuples; chains_main passes their request texts: both work
+        for ex in ({M._prompt_key({"request": REC["request"]})}, {M._prompt_key({"request": REC["request"]})[0]},
+                   {M._prompt_key({"request": JOB_B.upper()})[0]}):
+            got = M.pick_chains([f], 10, 1, ex)
+            assert REC["request"] not in [r["request"] for r in got], ex
+        assert [r["request"] for r in M.pick_chains([f], 10, 1, {"  " + JOB_A.upper() + " "})] == [other["request"]]
+        src = Path(M.__file__).read_text(encoding="utf-8")
+        assert "exclude |= {_prompt_key(r)[0] for r in read_rows(f)" in src
 
 
 def _job(user, ok, labels=None, n=1, best="auto", gold=None):

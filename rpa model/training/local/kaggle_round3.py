@@ -945,11 +945,16 @@ def save(working=None, budget_gb=BUDGET_GB):
     r4_done = round4_status(rpa) if r4 else None
     rft = round4rft_run(rc)
     rft_done = round4rft_status(rpa) if rft else None
+    if rft_done:                                     # the RFT stamp of the round 4 there now, never an older one's
+        r4_now = round4_status(rpa)
+        if not r4_now or str(rft_done.get("after")) != str(r4_now.get("id")):
+            rft_done = None
     # a --round4 session is finished on round 4's own stamp and an exit that was not a budget stop (rc 3: run again);
     # round 3's "final" (left by a finished round 3) says nothing about it. A --round4-rft session (with or without
-    # --round4 before it) is finished on the RFT stamp only: round 4's says nothing about the RFT step
+    # --round4 before it) is finished on the RFT stamp only (one that names the current round 4's stamp: a redone
+    # round 4 leaves the old RFT stamp behind until the RFT runs again) and a clean exit (an error is run again too)
     if rft:
-        finished = bool(rft_done and rc.get("rc") != 3)
+        finished = bool(rft_done and rc.get("rc") == 0)
     else:
         finished = bool(r4_done and rc.get("rc") != 3) if r4 else bool(stages.get("final"))
     old = read_json(w / WORK_STATE, {}) if w.exists() else {}

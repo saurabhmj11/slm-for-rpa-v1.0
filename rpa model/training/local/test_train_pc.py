@@ -694,6 +694,9 @@ def test_one_gpu_run_is_unchanged_and_two_gpus_use_torch_distributed():
             assert "--device-batch-size=1" in c["cmd"] and "--num-iterations=17" in c["cmd"]
         st = _state(rpa)
         assert "chunk_world" not in st and "gpus_fallback" not in st and "GPUs   " not in out
+        # each file's share of the planned tokens is kept beside its views (round3_run reports a 5rft kept share)
+        assert st["views"] and set(st["token_shares"]) == set(st["views"])
+        assert abs(sum(st["token_shares"].values()) - 1.0) < 1e-2
         assert calls[1]["cmd"][-4:] and "--load-optimizer=1" in calls[1]["cmd"]  # chunk 2 loads chunk 1's state
         # --gpus 2 on two GPUs: the same tokens per step, half the micro-batches on each
         shutil.rmtree(rpa / "local_run")

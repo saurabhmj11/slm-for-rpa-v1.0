@@ -414,7 +414,7 @@ def test_a_round4_session_is_finished_on_its_own_stamp_not_round3s_final():
     assert not K.round4_run({}) and not K.round4_run(None)
 
 
-def _rft_session(t, rc, extra, r4_stamp, rft_stamp):
+def _rft_session(t, rc, extra, r4_stamp, rft_stamp, r4_id="r4"):
     """A restored session whose run was round3_run with EXTRA extra (--round4-rft, maybe after --round4), round 4's and
     the RFT's stamps there or not. -> (save state, the verdict text, the working folder)."""
     kit, out, man = _upload(t)
@@ -424,7 +424,7 @@ def _rft_session(t, rc, extra, r4_stamp, rft_stamp):
     assert K.restore(K.find_kit(), K.find_previous(), work) is True
     rpa = work / "v7" / "rpa model"
     if r4_stamp:
-        K.write_json(rpa / K.ROUND4_STAMP, {"id": "r4", "stage": "round4", "time": "2026-12-20T10:00:00",
+        K.write_json(rpa / K.ROUND4_STAMP, {"id": r4_id, "stage": "round4", "time": "2026-12-20T10:00:00",
                                             "decision": "passed, install on the PC", "why": "289 and composed pass"})
     if rft_stamp:
         K.write_json(rpa / K.ROUND4RFT_STAMP, {"id": "rft", "stage": "round4rft", "after": "r4", "pick": "rft",
@@ -458,6 +458,14 @@ def test_a_round4_rft_session_is_finished_on_the_rft_stamp_only():
     with tempfile.TemporaryDirectory() as t:           # its stamp, but rc 3: run again
         st, text, work = _rft_session(t, 3, "--round4-rft", True, True)
         assert not st["finished"] and "RUN AGAIN" in text
+    with tempfile.TemporaryDirectory() as t:           # its stamp, but the run exited with an error: run again
+        st, text, work = _rft_session(t, 1, "--round4-rft", True, True)
+        assert not st["finished"] and "IS FINISHED" not in text
+    for rc in (0, 1):                                  # a redone round 4 (another id): the old RFT stamp says nothing
+        with tempfile.TemporaryDirectory() as t:
+            st, text, work = _rft_session(t, rc, "--round4 --round4-rft", True, True, r4_id="r4-redone")
+            assert not st["finished"] and st["round4rft"] is None and "IS FINISHED" not in text
+            assert "round 4 RFT: not done" in text and not (work / K.RESULTS_ZIP).exists()
     assert K.round4rft_run({"extra": "--round4 --round4-rft"}) and not K.round4rft_run({"extra": "--round4"})
     assert not K.round4_run({"extra": "--round4-rft"}) and not K.round4rft_run(None)
 

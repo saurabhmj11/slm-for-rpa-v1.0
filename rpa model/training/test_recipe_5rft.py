@@ -1,6 +1,6 @@
 """Recipe 5rft (round 4 job RFT, notes/ROUND4_FIX_PLAN.md 4c): the kept job answers 40% (the plan's 25% plus the 15% of
 verified ultra rows, which have no cheap path), the 5one mix as 60% replay in its own proportions, each file reaching
-its share in a real-sized round when it has the rows, never more than two reads of a kept answer, plan_for_local's
+its share in a real-sized round when it has the rows, never more than four reads of a kept answer, plan_for_local's
 branch, the split / step marks, train_pc's run shape (1,200 steps at lr 0.03), and 5one / 4jobs / 4rft unchanged.
 Standard library only. Run: python test_recipe_5rft.py   (or python -m pytest training/test_recipe_5rft.py)"""
 import sys
@@ -39,12 +39,18 @@ def test_each_file_reaches_its_share_with_enough_kept_rows():
     assert R5._share(views, st, ["rft_train.jsonl"]) < 0.02                         # round 3's rows: small replay
 
 
-def test_few_kept_rows_are_read_twice_at_most_and_the_replay_takes_the_rest():
+def test_few_kept_rows_are_read_four_times_at_most_and_the_replay_takes_the_rest():
     st = dict(R5.STATS, **{KEPT: (800, 1000)})
     views, st = T.plan_refine5rft(st, BUDGET)
-    assert views[KEPT] <= T.REFINE2B_MAX_VIEWS + 1e-9
-    assert R5._share(views, st, [KEPT]) < 0.10
+    assert T.FILE_MAX_VIEWS[KEPT] == 4.0 and abs(views[KEPT] - 4.0) < 1e-9          # their own cap, not the 2 reads
+    assert all(v <= T.REFINE2B_MAX_VIEWS + 1e-9 for n, v in views.items() if n not in T.FILE_MAX_VIEWS)
+    assert 0.06 < R5._share(views, st, [KEPT]) < 0.10                                # twice the 2-read share
     assert R5._share(views, st, T.REFINE5_COMPOSED) > 0.12                          # scaled up, not lost
+    # a capped sampling run's yield of ~2,000 kept jobs now reaches about half of the share (2 reads: about 10%)
+    views, st = T.plan_refine5rft(dict(R5.STATS, **{KEPT: (2000, 1000)}), BUDGET)
+    assert R5._share(views, st, [KEPT]) > 0.18
+    sh = T.token_shares(st, views)
+    assert abs(sum(sh.values()) - 1.0) < 1e-3 and abs(sh[KEPT] - R5._share(views, st, [KEPT])) < 1e-3
 
 
 def test_plan_for_local_branch_needs_marks_and_train_pc_shape():

@@ -486,6 +486,8 @@ R4RFT_PROCESSES = 3000                             # the plan: about 3,000 train
 R4RFT_K, R4RFT_T = 8, 0.7
 R4RFT_PAIRS = 5000                                 # RPO pairs at most (600 steps of 8 read about 4,800)
 R4RFT_MINUTES = 300                                # sampling minutes in all (split over sessions; --round4-rft-minutes)
+R4RFT_KEPT = "jobrft_train.jsonl"                  # the kept rows' file and its planned token share in recipe 5rft
+R4RFT_KEPT_SHARE = 0.40                            # (sft_setup.refine5rft_shares); the report gives the share reached
 RPO_BETA, RPO_NLL, RPO_STEPS = 0.1, 0.2, 600
 # GPU-hour estimate per step (the report's "estimate"): a job prompt answered 8 times takes about JOB_PROMPT_S
 # seconds on one T4 (the loop probe's 225 min for 500 whole composed prompts of ~2.7 jobs: ~27 s a prompt, a job
@@ -501,11 +503,18 @@ def argv_chains(n, out=R4RFT_DATA_DIR):
     return ["training/make_round4_data.py", "--out", out, "--chains", str(n)]
 
 
-def argv_job_rft(pack, records, n, minutes, work=R4RFT_WORK, pairs=R4RFT_PAIRS):
-    """make_rft_data --chains on the 4one pack (round3_suite run: the pack is the model, as 3c samples 3b)."""
+def argv_job_rft(pack, records, n, minutes, work=R4RFT_WORK, pairs=R4RFT_PAIRS, lite=False):
+    """make_rft_data --chains on the 4one pack (round3_suite run: the pack is the model, as 3c samples 3b). lite: the
+    4one data was plan-lite (round 4's report plan_lite), so a gold chosen answer is written in plan-lite too."""
     return [L + "round3_suite.py", "run", "--pack", pack, "--", L + "make_rft_data.py", "--chains", records, "--n",
             str(n), "--k", str(R4RFT_K), "--temperature", str(R4RFT_T), "--rule", "strict", "--minutes", ps(minutes),
-            "--work", work, "--pairs", str(pairs)]
+            "--work", work, "--pairs", str(pairs)] + (["--plan-lite"] if lite else [])
+
+
+def kept_share(state):
+    """The kept rows' share of a 5rft run's planned tokens (train_pc state.json token_shares), or None."""
+    v = ((state or {}).get("token_shares") or {}).get(R4RFT_KEPT) if isinstance(state, dict) else None
+    return v if isinstance(v, (int, float)) else None
 
 
 def rpo_extra():
@@ -2622,6 +2631,8 @@ class Run:
         r4 = read_json(self.stage_dir(R4) / "stage_done.json")
         r4rep = read_json(self.stage_dir(R4) / "report.json") or {}
         r4t = read_json(self.stage_dir(R4) / "train" / "trained.json") or {}
+        if r4 and r4t.get("no_result"):            # a finished round 4 with no 4one model: nothing to start from
+            return self.round4_rft_skipped(R, res, ps(r4.get("id")))
         if not (r4 and r4t.get("pack") and not r4t.get("no_result") and r4rep.get("numbers")):
             raise Stop("--round4-rft needs a finished --round4 with a trained 4one model and its scores "
                        f"({self.rel(self.stage_dir(R4))}/stage_done.json, train/trained.json and report.json numbers). "
@@ -2639,6 +2650,11 @@ class Run:
             write_json(R / "entered.json", {"after": after, "time": now_s()})
         pack4 = self.rel(self.at(r4t["pack"]))
         ref = [self.rel(self.at(n)) for n in r4rep["numbers"]]
+        # round 4's own rule against the installed model: when 4one did not pass it, a model that beats 4one is not
+        # shown better than the installed one, so it is also judged against the installed model's round-4 runs
+        r4_passed = bool(r4rep.get("install"))
+        inst_ref = [self.rel(self.at(n)) for n in r4rep.get("ref_numbers") or [] if n]
+        lite = bool(r4rep.get("plan_lite"))
         est = rft_estimate(self.budget, a.round4_rft_processes, a.round4_rft_minutes, gpus=max(2, self.budget.gpus))
         rep = {"time": now_s(), "start": "4one", "start_pack": pack4, "round4_stamp": after, "ref_numbers": ref,
                "recipe": R4RFT_RECIPE, "processes": a.round4_rft_processes, "k": R4RFT_K, "temperature": R4RFT_T,
@@ -2661,7 +2677,7 @@ class Run:
             write_json(R / "data.json", {"records": records, "time": now_s()})
         work = self.rpa / R4RFT_WORK
         sampled = self.rft_sample(
-            R4RFT, R, work, lambda m: argv_job_rft(pack4, records, a.round4_rft_processes, m),
+            R4RFT, R, work, lambda m: argv_job_rft(pack4, records, a.round4_rft_processes, m, lite=lite),
             "rft_round4.txt",
             f"round 4 RFT 2/6 the 4one model answers {a.round4_rft_processes} composed requests job by job (k "
             f"{R4RFT_K}, T {R4RFT_T}; job B given job A's own answer; at most {a.round4_rft_minutes} min in all)",
@@ -2669,7 +2685,7 @@ class Run:
         srep = read_json(work / "report.json") or {}
         rep["sampling"] = {k: srep.get(k) for k in ("processes", "jobs", "kept", "yield_pct", "pass_at_1", "pass_at_k",
                                                     "easy_dropped", "family_dropped", "families", "labels", "by_job",
-                                                    "dpo", "minutes")}
+                                                    "stopped", "dpo", "minutes")}
         dec_rft = dec_rpo = None
         if int(sampled.get("rc") or 0) != 0:
             dec_rft = {"install": False, "why": "the job RFT kept no answer"}
@@ -2677,6 +2693,14 @@ class Run:
             self.step(f"round 4 RFT 3/6 training recipe {R4RFT_RECIPE} from the 4one model (1,200 steps at lr 0.03: "
                       "kept job answers 40%, 5one replay 60%)")
             t = self.train_stage(R4RFT, "train", R4RFT_RECIPE, f"{pack4}/nanochat_base")
+            got = kept_share(read_json(self.rpa / "local_run" / f"refine{R4RFT_RECIPE}" / "state.json")
+                             or read_json(self.out / f"{R4RFT}_train_state.json"))
+            rep["kept_share"] = {"planned": R4RFT_KEPT_SHARE, "reached": got}
+            if got is not None and got < R4RFT_KEPT_SHARE - 0.02:
+                rep["kept_share"]["note"] = (f"the kept rows are {got:.1%} of the round's tokens, not "
+                                             f"{R4RFT_KEPT_SHARE:.0%}: too few kept answers for the share even at "
+                                             "4 reads each; the replay took the rest")
+                log(f"NOTE: {rep['kept_share']['note']}")
             if t.get("no_result"):
                 dec_rft = {"install": False, "why": "no chunk beat the 4one model on validation"}
             else:
@@ -2688,19 +2712,37 @@ class Run:
                 dec_rft = self.paired_decision(n, ref, "round4rft")
                 rep["rft"] = dict(dec_rft, pack=t["pack"], model=t.get("model"), numbers=n,
                                   new=[read_json(self.at(x)) for x in n])
+                if dec_rft.get("install") and not r4_passed:
+                    rep["rft_vs_installed"] = self.vs_installed(n, inst_ref, "round4rft/installed")
                 if dec_rft.get("install"):
                     dec_rpo = self.round4_rpo(R, t, n, work)
                     rep["rpo"] = dec_rpo
+                    if dec_rpo.get("install") and not r4_passed:
+                        rep["rpo_vs_installed"] = self.vs_installed(dec_rpo.get("numbers") or [], inst_ref,
+                                                                    "round4rft/RPO installed")
                 else:
                     log(f"the RFT model did not pass ({dec_rft.get('why')}): no RPO (plan 4d runs only on a gain)")
         rep.setdefault("rft", dec_rft)
         rft_ok, rpo_ok = bool(dec_rft.get("install")), bool(dec_rpo and dec_rpo.get("install"))
-        rep["pick"] = "rpo" if rpo_ok else "rft" if rft_ok else "4one"
-        rep["decision"] = ("RPO passed, install on the PC" if rpo_ok else
-                           "RFT passed, install on the PC" if rft_ok else "kept the 4one model")
+        # an install candidate passed the rule against 4one AND (4one passed round 4's rule against the installed
+        # model, or it passed that rule itself against the installed model's round-4 runs)
+        rft_cand = rft_ok and (r4_passed or bool((rep.get("rft_vs_installed") or {}).get("install")))
+        rpo_cand = rpo_ok and (r4_passed or bool((rep.get("rpo_vs_installed") or {}).get("install")))
+        rep["round4_passed"] = r4_passed
+        rep["pick"] = "rpo" if rpo_cand else "rft" if rft_cand else "4one"
+        best = "RPO" if rpo_ok else "RFT" if rft_ok else None
+        rep["decision"] = ("RPO passed, install on the PC" if rpo_cand else
+                           "RFT passed, install on the PC" if rft_cand else
+                           f"{best} better than 4one; not an install candidate" if best else "kept the 4one model")
         rep["why"] = (f"RFT: {dec_rft.get('why')}" + (f"; RPO: {dec_rpo.get('why')}" if dec_rpo else
                                                        "; RPO not run" if not rft_ok else ""))
-        rep["pick_pack"] = (dec_rpo.get("pack") if rpo_ok else (rep.get("rft") or {}).get("pack") if rft_ok
+        if best and not r4_passed:
+            vi = rep.get("rpo_vs_installed" if rpo_ok else "rft_vs_installed") or {}
+            rep["why"] += (f"; 4one did not pass round 4's rule, so against the installed model: "
+                           f"{best} {vi.get('why') or 'not judged'}")
+            if rpo_ok and not rpo_cand and rft_cand:
+                rep["why"] += f"; RFT against the installed model: {(rep.get('rft_vs_installed') or {}).get('why')}"
+        rep["pick_pack"] = (dec_rpo.get("pack") if rpo_cand else (rep.get("rft") or {}).get("pack") if rft_cand
                             else pack4)
         rep["installed"] = False
         rep["not_measured"] = ("the gold set, the CPU short median and the step path: the PC checks them before "
@@ -2710,9 +2752,38 @@ class Run:
         log(f"\nround 4 RFT: {rep['decision']} ({rep['why']}); report: {res / 'rft_report.json'}")
         write_json(R / "stage_done.json", {"id": str(uuid.uuid4()), "stage": R4RFT, "after": after, "time": now_s(),
                                            "decision": rep["decision"], "why": rep["why"], "pick": rep["pick"],
-                                           "rft_passed": rft_ok, "rpo_passed": rpo_ok})
+                                           "rft_passed": rft_ok, "rpo_passed": rpo_ok,
+                                           "install_candidate": bool(rft_cand or rpo_cand)})
         self.pack_results()
         log("\nDONE (--round4-rft).")
+        return 0
+
+    def vs_installed(self, numbers, inst_ref, where):
+        """Round 4's rule for a model that beat 4one when 4one itself did not pass against the installed model: the
+        same paired_decision against the installed model's round-4 suite runs (its ref_numbers, the 289 set's two
+        seeds, whose per-request answers round 4's own paired delta read)."""
+        if not numbers or not inst_ref:
+            return {"install": False, "why": "no installed-model runs in round 4's report: not judged against it"}
+        return self.paired_decision(numbers, inst_ref, where)
+
+    def round4_rft_skipped(self, R, res, after):
+        """A finished round 4 whose 4one training had no result: the RFT has no model to start from. Ended (its
+        stamp names this round 4), so a --round4 --round4-rft session finishes instead of stopping every run."""
+        done = read_json(R / "stage_done.json")
+        if not (done and ps(done.get("after")) == after):
+            shutil.rmtree(R, ignore_errors=True)
+            rep = {"time": now_s(), "round4_stamp": after, "pick": "none", "installed": False,
+                   "decision": "skipped: 4one has no model",
+                   "why": "round 4's 4one training had no result (no chunk beat the start model on validation)"}
+            write_json(res / "rft_report.json", rep)
+            write_json(R / "report.json", rep)
+            write_json(R / "stage_done.json", {"id": str(uuid.uuid4()), "stage": R4RFT, "after": after,
+                                               "time": now_s(), "decision": rep["decision"], "why": rep["why"],
+                                               "pick": "none", "rft_passed": False, "rpo_passed": False,
+                                               "install_candidate": False})
+            done = read_json(R / "stage_done.json")
+        log(f"\nround 4 RFT: {done.get('decision')} ({done.get('why')}); report: {res / 'rft_report.json'}")
+        self.pack_results()
         return 0
 
     def round4_rpo(self, R, t, rft_numbers, work):

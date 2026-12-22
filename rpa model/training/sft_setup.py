@@ -98,7 +98,19 @@ def file_stats(folder, names=None, chars_per_token=CHARS_PER_TOKEN):
 FILE_MAX_VIEWS = {"rft_train.jsonl": 4.0,
                   # the split task's rows are short (a request and its numbered jobs, no context) and it is a format
                   # the model has never seen: 3 views are cheap and give it 8% of a round from ~20,000 rows
-                  "split_train.jsonl": 3.0}
+                  "split_train.jsonl": 3.0,
+                  # round 4's job RFT rows (recipe 5rft): checker-proven own answers too, and its 40% share of a
+                  # 1,200-step round is about 15.7M tokens; at 2 reads the kept rows of a capped sampling run (hundreds
+                  # to a few thousand jobs) give only a few percent of it, so they are read up to 4 times as well
+                  "jobrft_train.jsonl": 4.0}
+
+
+def token_shares(stats, views):
+    """{file: share of the planned training tokens} for a plan (views per row) over stats (rows, tokens per row):
+    what mixture_table prints as %tokens, as fractions (rounded to 4 places)."""
+    tok = {n: views[n] * stats[n][0] * stats[n][1] for n in views if n in stats}
+    total = sum(tok.values()) or 1.0
+    return {n: round(t / total, 4) for n, t in tok.items()}
 
 
 def plan_mixture(stats, budget_tokens, want=None, long_cap=LONG_CAP, catalog_min=CATALOG_MIN, max_views=MAX_VIEWS,
@@ -1138,8 +1150,9 @@ def plan_refine5(stats, budget_tokens):
 # the composed sets ultra was run on are held out), so REFINE5RFT_ULTRA goes to the kept rows: 40% kept, 60% replay.
 # Token shares, as 5one; the replay is REFINE5_SHARES and REFINE5_REPLAY scaled to REFINE5RFT_REPLAY5, so the 5one
 # mix keeps its own proportions (rft_train.jsonl of round 3 is an unnamed file there: part of the small replay).
-# At most REFINE2B_MAX_VIEWS views per row: with fewer kept rows than the share needs, plan_topup gives the rest of
-# their share to the replay (the mixture table says so), never more than two reads of one kept answer.
+# At most REFINE2B_MAX_VIEWS views per row, except the kept rows: FILE_MAX_VIEWS lets them be read up to 4 times; with
+# fewer kept rows than the share needs even then, plan_topup gives the rest of their share to the replay (the mixture
+# table says so, train_pc keeps the shares in its state.json and round3_run reports the kept share reached).
 REFINE5RFT_KEPT = {"jobrft_train.jsonl": 0.25}
 REFINE5RFT_ULTRA = 0.15                         # no cheap path to verified ultra rows: given to the kept rows
 REFINE5RFT_REPLAY5 = 0.60                       # the 5one mix as replay
@@ -1159,7 +1172,8 @@ def refine5rft_shares():
 
 def plan_refine5rft(stats, budget_tokens):
     """(views, stats used) for a 5rft run: refine5rft_shares as token shares, its replay over the other files,
-    REFINE4_DROP left out, at most REFINE2B_MAX_VIEWS views per row, 5one's view floor."""
+    REFINE4_DROP left out, at most REFINE2B_MAX_VIEWS views per row (the kept rows FILE_MAX_VIEWS), 5one's view
+    floor."""
     stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
     shares, replay = refine5rft_shares()
     return plan_topup(stats, budget_tokens, shares, replay, max_views=REFINE2B_MAX_VIEWS,

@@ -313,6 +313,32 @@ def vars_for_job(job, made):
     return [v for v in made if _name_words(v.get("name")) & words]
 
 
+def split_carry(flow, made, given, have, n):
+    """Selective split mode, after job n's verified flow: (the flow with its own clashing names renamed, made + the
+    variables it adds). A name an earlier job declared (made) or the request gave (given) that this job was NOT shown
+    (have) is this job's own (another file, another recipient): renamed <name>_<n>, so merge_flows does not make both
+    jobs share one variable; an INPUT named like something an earlier job MADE is this job reading that result (a back
+    reference vars_for_job did not recognise, e.g. "email the paid rows"): kept, so it links. Shared with the job RFT
+    (make_rft_data.sample_chain), so its later jobs are given what serving gives them."""
+    taken = {v.get("name") for v in made} | {v.get("name") for v in given}
+    shown = {v.get("name") for v in have}
+    made_dir = {v.get("name"): v.get("direction") for v in made}
+    for v in list(flow.get("variables") or []):
+        old = v.get("name") if isinstance(v, dict) else None
+        if old and old in made_dir and v.get("direction") == "input" \
+                and made_dir[old] in ("local", "output", "in_out"):
+            continue
+        if old and old in taken and old not in shown:
+            k, new = 2, f"{old}_{n}"
+            while new in taken or any(x.get("name") == new for x in flow.get("variables") or []):
+                k, new = k + 1, f"{old}_{n}_{k}"
+            flow = F.rename_variable(flow, old, new)
+            taken.add(new)
+    known = {v.get("name") for v in made} | {v.get("name") for v in given}
+    return flow, list(made) + [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict)
+                               and v.get("name") not in known]
+
+
 def split_job_mode():
     """OOA_SPLIT_JOB_MODE: "fast" (default: fast, one smart retry) or "same" (each job in the request's mode, as
     before 18 Dec)."""
@@ -1667,27 +1693,7 @@ class Router:
                     log.append({"source": "split", "ok": False, "jobs": len(jobs), "job": n})
                 return None
             if selective:
-                # a name an earlier job declared that this job was NOT shown is this job's own (another file,
-                # another recipient): renamed, so merge_flows does not make both jobs share one variable
-                taken = {v.get("name") for v in made} | {v.get("name") for v in given}
-                shown = {v.get("name") for v in have}
-                made_dir = {v.get("name"): v.get("direction") for v in made}
-                for v in list(flow.get("variables") or []):
-                    old = v.get("name") if isinstance(v, dict) else None
-                    # an INPUT named like something an earlier job MADE is this job reading that result (a back
-                    # reference vars_for_job did not recognise, e.g. "email the paid rows"): kept, so it links
-                    if old and old in made_dir and v.get("direction") == "input" \
-                            and made_dir[old] in ("local", "output", "in_out"):
-                        continue
-                    if old and old in taken and old not in shown:
-                        k, new = 2, f"{old}_{n}"
-                        while new in taken or any(x.get("name") == new for x in flow.get("variables") or []):
-                            k, new = k + 1, f"{old}_{n}_{k}"
-                        flow = F.rename_variable(flow, old, new)
-                        taken.add(new)
-                known = {v.get("name") for v in made} | {v.get("name") for v in given}
-                made += [dict(v) for v in flow.get("variables") or [] if isinstance(v, dict) and v.get("name")
-                         not in known]
+                flow, made = split_carry(flow, made, given, have, n)
             flows.append(flow)
             plan += list(r.get("plan") or [])
             if not selective:
