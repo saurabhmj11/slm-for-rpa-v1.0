@@ -64,3 +64,16 @@ def test_vague_request_with_ask_about_is_a_question_row(tmp_path):
                             "source": "gold"}
     assert "g003" not in rows and "kind" not in rows["g001"]
     assert open(inbox / "requests.csv", encoding="utf-8").readline().strip().endswith("ask_about")
+
+
+def test_leak_list_covers_every_human_and_golden_test_set():
+    """complex, safety and the golden test rows are kept out of training like the plain and beginner sets;
+    compose_requests is guarded by its held-out family pairs instead (compose_flows.tier)."""
+    import beginner_score as B
+    for pat in ("complex_requests", "safety_requests", "golden_eval"):
+        assert any(p.startswith(pat) for p in B.EVAL_SETS), pat
+    assert not any(p.startswith("compose_requests") for p in B.EVAL_SETS)
+    got = set(B.eval_prompts())
+    for name in ("complex_requests.jsonl", "safety_requests.jsonl"):
+        first = json.loads(open(B.Path(B.__file__).resolve().parent / name, encoding="utf-8").readline())
+        assert first["prompt"] in got, name

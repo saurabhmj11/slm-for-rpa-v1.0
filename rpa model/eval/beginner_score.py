@@ -164,7 +164,11 @@ def overlap_index(requests):
     return idx
 
 
-EVAL_SETS = ("plain_requests*.jsonl", "beginner_requests*.jsonl", "gold_requests*.jsonl")   # every test set (eval/, or flat in Colab)
+EVAL_SETS = ("plain_requests*.jsonl", "beginner_requests*.jsonl", "gold_requests*.jsonl",   # every test set (eval/, or
+             "complex_requests*.jsonl", "safety_requests*.jsonl", "golden_eval*.jsonl")   # flat in Colab)
+# eval/compose_requests.jsonl is not here: its processes are made only from held-out family pairs (compose_flows.tier),
+# which no generator composes for training, a stronger guard than text likeness
+GOLDEN_EVAL_DIR = Path(__file__).resolve().parent.parent / "data" / "golden" / "eval_candidates"   # golden test rows
 MAX_RATIO = 0.8                      # difflib ratio of the normalised texts: the same request with small edits
 
 
@@ -172,9 +176,10 @@ def eval_prompts(eval_dir=None):
     """Every test prompt of the EVAL_SETS files in eval_dir (default: this file's folder: eval/ in the repo,
     /content/ooa in Colab where the sets are copied next to it)."""
     d = Path(eval_dir) if eval_dir else Path(__file__).resolve().parent
+    dirs = [d] + ([GOLDEN_EVAL_DIR] if not eval_dir and GOLDEN_EVAL_DIR.is_dir() else [])
     out = []
     for pat in EVAL_SETS:
-        for p in sorted(d.glob(pat)):
+        for p in sorted(x for dd in dirs for x in dd.glob(pat)):
             for line in open(p, encoding="utf-8"):
                 if line.strip():
                     r = json.loads(line)
