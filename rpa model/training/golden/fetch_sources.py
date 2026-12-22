@@ -239,7 +239,7 @@ def run(out, offline=False, only=None, samples=None, limit=None, fallback=True, 
                          "(pick --out outside the repo, or pass --allow-in-repo)")
     excluded = set(cfg.get("excluded") or {})
     sources = cfg["sources"]
-    want = list(sources) if not only else only
+    want = [k for k, v in sources.items() if not v.get("separate")] if not only else only
     for s in want:
         if s in excluded:
             raise SystemExit(f"{s} is excluded (sources.yaml 'excluded'): {cfg['excluded'][s]}")

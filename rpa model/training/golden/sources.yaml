@@ -415,6 +415,26 @@ sources:
       files:
         level-1-api.json: test-data/level-1-api.json
 
+  wikisql:
+    separate: true                # fetched only by name: export_more.py makes its own file from it
+    name: WikiSQL, train split (crowd workers' questions)
+    url: https://github.com/salesforce/WikiSQL
+    license: BSD-3-Clause
+    sa: false
+    eval_only: false              # only the train split is read; dev and test stay for evaluation
+    revision: cffb423077756d04c1bac5bcd45167c86903fbcb
+    copyright: Copyright (c) 2017, Salesforce Research
+    fetch:
+      method: http
+      url_template: https://raw.githubusercontent.com/salesforce/WikiSQL/{revision}/{path}
+      files:
+        data.tar.bz2: data
+    reader: wikisql
+    filters: {}                   # checked row by row in wikisql.py
+    relevance: all
+    family_hint: web_rest_db
+    group_key: table_id
+
 # Never fetched or read (design section 1). fetch_sources.py and filter_human.py refuse these names.
 excluded:
   mind2web: AI-made or not human-origin

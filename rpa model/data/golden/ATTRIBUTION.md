@@ -130,6 +130,47 @@ Share-alike (CC BY-SA) training rows are only in train_sa.jsonl; eval rows and p
 - Rows: paraphrase_bank.json: 128, review_queue/requests.csv: 315
 - What we changed: request text kept or truncated, personal data replaced by placeholders; flow added for train and eval rows.
 
+## WikiSQL, train split (crowd workers' questions)
+
+- Source: https://github.com/salesforce/WikiSQL (Zhong et al., Seq2SQL, arXiv:1709.00103: Mechanical Turk workers paraphrased template questions, other workers checked them)
+- License: BSD-3-Clause (below)
+- Version: cffb423077756d04c1bac5bcd45167c86903fbcb
+- Copyright: Copyright (c) 2017, Salesforce Research
+- Rows: prompts/train_more.jsonl.gz: 5000 (each row carries its src_id and url)
+- What we changed: question text kept (whitespace collapsed); the release's query written as SQL with quoted column names and the table's own spelling of values; flow added (in-house template). The tables are from Wikipedia; only the column names and values a query names appear here.
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2017, Salesforce Research
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its
+  contributors may be used to endorse or promote products derived from
+  this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ## WebArena intents
 
 - Source: https://github.com/web-arena-x/webarena

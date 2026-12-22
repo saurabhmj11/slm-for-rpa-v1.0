@@ -29,6 +29,30 @@ def write(path, rows):
     path.write_bytes(gzip.compress(data, 9, mtime=0))
 
 
+def more_note():
+    """The README paragraph for export_more.py's file, when it is there."""
+    path = OUT / "train_more.jsonl.gz"
+    if not path.is_file():
+        return ""
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        count = sum(1 for _ in f)
+    return f"""`train_more.jsonl.gz` ({count:,} rows, same columns as train_full) is made separately by
+`training/golden/export_more.py`: WikiSQL train questions (BSD-3-Clause, not share-alike) with the dataset's own query
+as SQL with quoted names, run against its table. No question in it is in the two files above. Rows about named people
+were left out by header and word rules, which cannot catch every name. No person has checked these rows.
+
+"""
+
+
+def more_row():
+    path = OUT / "train_more.jsonl.gz"
+    if not path.is_file():
+        return ""
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        count = sum(1 for _ in f)
+    return f"| train_more.jsonl.gz | {count:,} | more training rows (WikiSQL), all single database questions |\n"
+
+
 def main(run):
     run = Path(run)
     train = read(run / "golden_out" / "data" / "train_sa.jsonl") + read(run / "golden_out" / "data" / "train.jsonl")
@@ -54,8 +78,8 @@ Made by `training/golden/export_prompts.py` from a `run_all.py` run. Open with g
 |---|---:|---|
 | human_prompts.jsonl.gz | {len(rows):,} | every human-written request; `flow` says whether it has a matched flow |
 | train_full.jsonl.gz | {len(train):,} | the training rows with their flows (all single database questions) |
-
-`flow`: train {n['train']:,}, eval_candidate {n['eval_candidate']:,}, none {n['none']:,}.
+{more_row()}
+{more_note()}`flow`: train {n['train']:,}, eval_candidate {n['eval_candidate']:,}, none {n['none']:,}.
 
 **Only rows with a flow are golden.** A `flow: none` row is a prompt with no answer: do not train or score on it as
 gold. No person has checked the eval candidates. {len(left_out)} requests were left out by the personal-data patterns;

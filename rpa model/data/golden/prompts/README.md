@@ -6,6 +6,12 @@ Made by `training/golden/export_prompts.py` from a `run_all.py` run. Open with g
 |---|---:|---|
 | human_prompts.jsonl.gz | 17,820 | every human-written request; `flow` says whether it has a matched flow |
 | train_full.jsonl.gz | 6,474 | the training rows with their flows (all single database questions) |
+| train_more.jsonl.gz | 5,000 | more training rows (WikiSQL), all single database questions |
+
+`train_more.jsonl.gz` (5,000 rows, same columns as train_full) is made separately by
+`training/golden/export_more.py`: WikiSQL train questions (BSD-3-Clause, not share-alike) with the dataset's own query
+as SQL with quoted names, run against its table. No question in it is in the two files above. Rows about named people
+were left out by header and word rules, which cannot catch every name. No person has checked these rows.
 
 `flow`: train 6,474, eval_candidate 559, none 10,787.
 

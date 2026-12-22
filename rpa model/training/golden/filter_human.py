@@ -367,6 +367,15 @@ def read_api_bank(sid, cfg, files, ctx):
                       dialogue_file=f, upstream_file=path), dict(path=path)
 
 
+def read_wikisql(sid, cfg, files, ctx):
+    import wikisql
+    for p, pv in files:
+        url = f"{cfg['url']}/blob/{pv.get('revision') or cfg['revision']}/data.tar.bz2"
+        for i, question, tid, sql, why in wikisql.records(p):
+            yield row(cfg, sid, question, f"train:{i}", url=url, group=f"db:wikisql:{tid}", db_id=tid,
+                      query=sql), dict(reject=why)
+
+
 READERS = {k[5:]: v for k, v in globals().items() if k.startswith("read_") and callable(v)}
 
 
@@ -382,6 +391,9 @@ def apply_filters(sid, cfg, cutoff, items, keep_unknown_edit=False):
     for r, m in items:
         if not r["text"]:
             why["empty_text"] += 1
+            continue
+        if m.get("reject"):                      # a reader that checks its own rows (WikiSQL)
+            why[m["reject"]] += 1
             continue
         if f.get("se_cutoff"):
             if not before(r["created"], cutoff):
