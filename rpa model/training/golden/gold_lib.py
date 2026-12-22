@@ -436,6 +436,76 @@ def unasked_actions(text, flow, index, k_whole=10, k_clause=6):
     return out
 
 
+# Steps a request need not word, for a template draft a person reviews only (never for auto gold): opening what a later
+# step uses, and finding / reading what a later step consumes. Anything not listed here is never "necessary".
+NEEDED_OPENS = {"ooa.excel/open", "ooa.word/open", "ooa.powerpoint/open", "ooa.browser/open"}
+NEEDED_READS = {"ooa.excel/get_cell", "ooa.excel/get_range", "ooa.excel/get_all_cells", "ooa.excel/get_sheet_names",
+                "ooa.email/list", "ooa.email/get", "ooa.file/list", "ooa.folder/list_subfolders",
+                "ooa.microsoft365/get_list_items", "ooa.csv/read", "ooa.pdf/extract_text", "ooa.pdf/extract_tables",
+                "ooa.browser/extract_table", "ooa.list/get_item"}
+_NOT_A_USE = ("open", "close", "save", "connect", "disconnect", "start_session", "end_session")
+
+
+def _changes_data(action, args):
+    """An option that makes an open / read step write something (a new file, a read mark, a label)."""
+    def on(key, default="no"):
+        return str(args.get(key, default)).strip().lower() not in ("", "no", "false", "0", "none")
+    if action == "ooa.email/get":
+        # the action's own default marks the email as read, so only an explicit "no" is safe (empty is the default)
+        return str(args.get("mark_read", "yes")).strip().lower() not in ("no", "false", "0")
+    return on("create") or on("output_file") or on("sensitivity_label")
+
+
+def necessary_steps(flow):
+    """{step number: number of the first later step that needs it} for the allow-listed steps of a flow. Numbers are
+    the sheet's (1-based, depth first). An opener needs a later step of its toolkit and session before the close; a
+    reader needs a later step that reads its output."""
+    import ooa_reward as R
+    if flow.get("subflows"):
+        return {}
+    steps = list(R.walk(flow.get("steps")))
+    out = {}
+    for i, s in enumerate(steps):
+        a, args = str(s.get("action") or ""), s.get("args") or {}
+        if a not in NEEDED_OPENS | NEEDED_READS or _changes_data(a, args):
+            continue
+        tk = a.split("/")[0]
+        names = {v for v in (s.get("out") or {}).values() if isinstance(v, str)}
+        for j in range(i + 1, len(steps)):
+            later = steps[j]
+            b, bargs = str(later.get("action") or ""), later.get("args") or {}
+            if a in NEEDED_OPENS:
+                if b.split("/")[0] != tk or bargs.get("session", "") != args.get("session", ""):
+                    continue
+                if b == f"{tk}/close":
+                    break
+                if b.split("/", 1)[1] not in _NOT_A_USE:
+                    out[i + 1] = j + 1
+                    break
+            else:
+                if b not in ("core/set", "core/log") and names & R.refs(bargs):
+                    out[i + 1] = j + 1
+                    break
+                names -= set((later.get("out") or {}).values())     # overwritten before anything read it
+    return out
+
+
+def split_necessary(flow, unasked):
+    """(still unasked, allowed steps). An action unasked_actions flagged is allowed only when EVERY step of it is
+    necessary."""
+    import ooa_reward as R
+    needed = necessary_steps(flow)
+    steps = list(R.walk(flow.get("steps")))
+    left, allowed = [], []
+    for a in unasked:
+        nums = [n for n, s in enumerate(steps, 1) if s.get("action") == a]
+        if nums and all(n in needed for n in nums):
+            allowed += [{"step": n, "action": a, "needed_for": needed[n]} for n in nums]
+        else:
+            left.append(a)
+    return left, sorted(allowed, key=lambda x: x["step"])
+
+
 def _action_words(a, index):
     e = (index.by_id.get(a) if index is not None else None) or {}
     w = set(re.findall(r"[a-z]+", (a.split("/")[-1] + " " + str(e.get("name", ""))).lower()))

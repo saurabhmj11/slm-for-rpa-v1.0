@@ -11,7 +11,24 @@ g-55255b39e927,"MS Flow send an email, add addresses from SharePoint list",NO DR
 g-a3bb21362957,Power Automate Flow: Rename a file's attachment with the mail receive time and storing the attchment,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-682a130f4196,Read from Excel and post message to Teams channel,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-4df63fbec136,Power Automate: Take one email with two attachments and save each attachment into a different folder,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
-g-77af3e6a4d44,Send email if a cell value matches,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
+g-77af3e6a4d44,Send email if a cell value matches,"1. Open your Excel file (added: needed for step 2)
+2. Read the cell you choose (added: needed for step 4)
+3. Close the workbook
+4. If the cell holds the value you expect
+   5. Sign in to your mailbox
+   6. Send your email
+   7. Sign out of the mailbox
+You will be asked for:
+ - The Excel file to check.
+ - Cell to check.
+ - The value that should trigger the email.
+ - Your incoming mail server (ask IT).
+ - Your mailbox user name.
+ - Your mailbox password.
+ - Your outgoing mail server (ask IT).
+ - Who gets the email.
+ - Subject.
+ - Text of the email.","It checks one cell once (on the sheet the workbook opens on) and sends one email if what the cell shows matches the value you type, written the same way. If you meant a whole column or a partial match, do not say yes.",,
 g-357826f9dc1c,Retrieve data from single line of text from Sharepoint list and save it as CSV file,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-5676a8b461bf,Download attachment from Outlook and Open in Excel,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-42bde874e61f,Extract Data from PDF and Add to Worksheet,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
@@ -87,8 +104,31 @@ g-29d07691e571,copy file from local share to Shared one drive folder,"1. Copy th
 You will be asked for:
  - The file on the local share.
  - Where it goes in the OneDrive folder that syncs on this computer (folder and file name).",This works only if the shared OneDrive folder is synced on this computer. It copies one file and stops if a file with that name is already there.,,
-g-9812ba00caef,Automating sending bulk emails from an excel file,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
-g-1c4c7d240ed6,Save each sheet in a workbook to separate CSV files,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
+g-9812ba00caef,Automating sending bulk emails from an excel file,"1. Open your list of people (added: needed for step 2)
+2. Read all the rows (added: needed for step 5)
+3. Close the workbook
+4. Sign in to your mailbox
+5. For each row of the Excel file
+   6. Send your email to the address in this row
+7. Sign out of the mailbox
+You will be asked for:
+ - Excel file with one row per person.
+ - Your incoming mail server (ask IT).
+ - Your mailbox user name.
+ - Your mailbox password.
+ - Your outgoing mail server (ask IT).
+ - Name of the column that holds the email address.
+ - Subject of the email.
+ - Text of the email.","Every row gets the same subject and text, one email per row of the sheet the workbook opens on, hidden and filtered-out rows too. A row without an address may stop the run part way, and running again emails the earlier rows again. If each email must be personalised or carry a file, do not say yes.",,
+g-1c4c7d240ed6,Save each sheet in a workbook to separate CSV files,"1. Open your workbook
+2. Get the names of all sheets (added: needed for step 3)
+3. For each sheet in the workbook
+   4. Read everything on this sheet (added: needed for step 5)
+   5. Save it as a CSV file named after the sheet, in your folder
+6. Close the workbook
+You will be asked for:
+ - The workbook to export.
+ - Folder for the CSV files.","Hidden sheets, rows and columns are saved too, written as Excel shows them. A CSV file with the same name as a sheet is overwritten. A sheet whose name has < > | or a quote mark may stop the run.",,
 g-4024bcc4a93a,Save multiple sheets to .pdf,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-b1bf8d8d0b2d,Copy Sharepoint folder to local drive,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,
 g-898c38d1e984,Download xlsx file from password protected website,NO DRAFT - the computer could not make one it trusts. Do not mark this row yes.,,,

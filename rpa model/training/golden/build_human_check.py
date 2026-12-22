@@ -19,15 +19,15 @@ import golden_common as C  # noqa: E402
 import gold_lib as L  # noqa: E402
 
 OUT = C.REPO / "data" / "golden" / "human_check"
-TEMPLATE_SOURCE = "office_template"
+TEMPLATE_SOURCE = "office_template"   # the same as verify_gold.TEMPLATE_SOURCE
 PICKS = HERE / "human_check_picks.txt"
 COLUMNS = ["id", "request", "steps", "check this", "verdict", "fix"]
 NO_DRAFT = "NO DRAFT - the computer could not make one it trusts. Do not mark this row yes."
 KEEP = ("id", "src", "src_id", "url", "license", "license_sa", "eval_only")
 
 
-def plain_steps(flow, cat):
-    """One numbered line per step, sub-steps indented."""
+def plain_steps(flow, cat, allowed=()):
+    """One numbered line per step, sub-steps indented; steps the request does not word are marked."""
     from ooa_format import step_text
     lines = []
 
@@ -43,6 +43,8 @@ def plain_steps(flow, cat):
                             go(x.get("steps"), depth + 1)
 
     go(flow.get("steps"), 0)
+    for a in allowed:
+        lines[a["step"] - 1] += f" (added: needed for step {a['needed_for']})"
     asked = [v["description"] for v in flow.get("variables") or [] if v.get("direction") == "input"]
     if asked:
         lines.append("You will be asked for:")
@@ -52,20 +54,23 @@ def plain_steps(flow, cat):
 
 def draft_from_template(req, index, cat):
     """(candidate_source, flow, why). An office_templates draft is kept only when it passes every automatic check of
-    verify_gold, the same as any other draft."""
+    verify_gold; a person reviews it, so necessary open / read steps pass too (put in req["allowed_steps"])."""
     import extract_requests as X
     import office_templates as T
     import verify_gold as V
+    req.pop("allowed_steps", None)
     got = T.candidate(req["text"])
     if not got:
         return None, None, []
     row = dict(req, flow=got[1], candidate_source=TEMPLATE_SOURCE, candidate_request="", mode="match",
                substitutions=[], format_words=req.get("format_words") or X.format_words(req["text"]))
-    kept, why, _ = V.check_row(row, index, cat, "auto")
+    kept, why, _ = V.check_row(row, index, cat, "auto", person_reviews=True)
     if kept is None:
         return None, None, [f"template {got[0]}: {w}" for w in why]
     if not T.reviewed(got[0], req["text"]):
         return None, None, [f"template {got[0]}: not reviewed for this wording"]
+    if kept.get("allowed_steps"):
+        req["allowed_steps"] = kept["allowed_steps"]
     return TEMPLATE_SOURCE, kept["flow"], []
 
 
@@ -89,14 +94,14 @@ def write(out, rows, cat):
     out.mkdir(parents=True, exist_ok=True)
     C.write_jsonl(out / "flows.jsonl",
                   [dict({k: r.get(k) for k in KEEP}, request=r["text"], flow=r["flow"], no_draft_reasons=r["why"],
-                        **({"candidate_source": r["candidate_source"]} if r.get("candidate_source") else {}))
+                        **{k: r[k] for k in ("candidate_source", "allowed_steps") if r.get(k)})
                    for r in rows])
     with open(out / "sheet.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
         import office_templates as T
         for r in rows:
-            steps = plain_steps(r["flow"], cat) if r["flow"] else NO_DRAFT
+            steps = plain_steps(r["flow"], cat, r.get("allowed_steps") or ()) if r["flow"] else NO_DRAFT
             note = T.CHECK_NOTES.get(r["flow"]["id"], "") if r.get("candidate_source") == TEMPLATE_SOURCE else ""
             w.writerow([r["id"], excel_safe(r["text"]), steps, note, "", ""])
 

@@ -57,10 +57,24 @@ REVIEWED = {
     "copy_all_from_subfolders": r"copy all files from multiple subfolders into a folder(?: on (?:ubuntu|linux|windows))?",
     "pdf_split_pages":
         r"split each page of a pdf file into a separate file,? with a given file ?name output pattern",
+    "email_on_cell_value": r"send e-?mail if a cell value matches",
+    "bulk_email_from_excel": r"automating sending bulk emails from an excel file",
+    "sheets_to_csv": r"save each sheet in a workbook to separate csv files",
     "local_to_onedrive": r"copy (?:a )?file from (?:a )?local share to (?:a )?shared one ?drive folder",
 }
 # shown to the person in the sheet's "check this" column
 CHECK_NOTES = {
+    "email_on_cell_value":
+        "It checks one cell once (on the sheet the workbook opens on) and sends one email if what the cell shows "
+        "matches the value you type, written the same way. If you meant a whole column or a partial match, do not say "
+        "yes.",
+    "bulk_email_from_excel":
+        "Every row gets the same subject and text, one email per row of the sheet the workbook opens on, hidden and "
+        "filtered-out rows too. A row without an address may stop the run part way, and running again emails the "
+        "earlier rows again. If each email must be personalised or carry a file, do not say yes.",
+    "sheets_to_csv":
+        "Hidden sheets, rows and columns are saved too, written as Excel shows them. A CSV file with the same name "
+        "as a sheet is overwritten. A sheet whose name has < > | or a quote mark may stop the run.",
     "sharepoint_text_to_csv":
         "This saves that one column for every item of the list (up to 100000 items). If you meant one item only, or "
         "more columns, do not say yes.",
@@ -257,10 +271,12 @@ def sheets_to_csv(f, text):
     f.add("ooa.excel/get_sheet_names", "Get the names of all sheets", out={"names": f.local("sheet_names", "List")})
     f.ask("target_folder", "Folder for the CSV files.")
     f.steps.append(f.each("$sheet_names", "sheet_name", "For each sheet in the workbook", lambda: [
-        f.s("ooa.excel/get_all_cells", "Read everything on this sheet", {"sheet": "$sheet_name"},
+        # every row as it is shown: no header guessing, blank rows kept, values as Excel's own CSV export writes them
+        f.s("ooa.excel/get_all_cells", "Read everything on this sheet",
+            {"sheet": "$sheet_name", "header": False, "keep_blank_rows": True, "read_as": "text"},
             {"table": f.local("sheet_rows", "Table")}),
         f.s("ooa.csv/write", "Save it as a CSV file named after the sheet, in your folder",
-            {"table": "$sheet_rows", "path": "${target_folder}/${sheet_name}.csv"})]))
+            {"table": "$sheet_rows", "path": "${target_folder}/${sheet_name}.csv", "header": False})]))
     f.close_book()
 
 
@@ -456,8 +472,8 @@ def bulk_email(f, text):
 @template("email_on_cell_value", [r"^send email if a cell value matches\b"], handles={"email", "cond"})
 def cell_email(f, text):
     f.open_book(f.ask("excel_file", "The Excel file to check."), "Open your Excel file", read_only=True)
-    f.add("ooa.excel/get_cell", "Read the cell you choose", {"cell": f.ask("cell", "Cell to check.")},
-          {"value": f.local("cell_value")})
+    f.add("ooa.excel/get_cell", "Read the cell you choose",
+          {"cell": f.ask("cell", "Cell to check."), "read_as": "text"}, {"value": f.local("cell_value")})
     f.close_book()
     f.ask("expected_value", "The value that should trigger the email.")
 

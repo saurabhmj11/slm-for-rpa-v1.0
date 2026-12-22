@@ -11,7 +11,9 @@ Checks (design section 2.3); a row that fails any of them is rejected with its r
   bookkeeping  connect / disconnect, Excel / Word / PowerPoint open -> save -> close, list started before add_item
   clauses      ooa_format.uncovered_clauses is empty: every clause that names something to do maps to an action, and
                (strict) a step names that clause's verb
-  unasked      no intent action and no delete / move the request does not ask for
+  unasked      no intent action and no delete / move the request does not ask for. Only for an office_template draft
+               a person reviews: an allow-listed open / find / read step a later step depends on passes and is recorded
+               in allowed_steps (gold_lib.necessary_steps); never for auto rows
   format       every format word the request says is served; a format-explicit request gets no other format
   literals     every literal arg (column, sheet, value, pattern, days ...) is in the request or lifted to an input
   foreign      no capitalised detail of the generator's own request is left in the flow's texts
@@ -41,12 +43,13 @@ import golden_common as C  # noqa: E402
 import gold_lib as L  # noqa: E402
 
 SPOT_SHARE = 0.2
+TEMPLATE_SOURCE = "office_template"
 BATCH_MAX_WRONG = 0.05
 DB_SHAPE = ["ooa.database/connect", "ooa.database/query", "ooa.database/disconnect"]
 
 
-def check_row(row, index, cat, tier="auto"):
-    """(kept row or None, reasons, warnings)."""
+def check_row(row, index, cat, tier="auto", person_reviews=False):
+    """(kept row or None, reasons, warnings). person_reviews: a person will read this draft before it counts."""
     text, flow = row.get("text") or "", row.get("flow")
     reasons, warn = [], []
     if not isinstance(flow, dict):
@@ -63,7 +66,7 @@ def check_row(row, index, cat, tier="auto"):
     must = L.must_of(fixed)
     if not must:
         return None, ["the flow has only core steps"], warn
-    soft = []
+    soft, allowed = [], []
     soft += ["bookkeeping: " + x for x in L.bookkeeping_issues(fixed)]
     if row.get("mode") == "db_question":
         sql = next((str(s.get("value")) for s in row.get("substitutions") or [] if s.get("kind") == "source SQL"), "")
@@ -77,7 +80,10 @@ def check_row(row, index, cat, tier="auto"):
     else:
         soft += ["uncovered clause: " + c for c in L.coverage_issues(text, fixed, index)]
         soft += ["no step does: " + c for c in L.verb_issues(text, fixed, index)]
-        soft += ["not asked for: " + a for a in L.unasked_actions(text, fixed, index)]
+        unasked = L.unasked_actions(text, fixed, index)
+        if (person_reviews or tier == "human") and row.get("candidate_source") == TEMPLATE_SOURCE:
+            unasked, allowed = L.split_necessary(fixed, unasked)
+        soft += ["not asked for: " + a for a in unasked]
         soft += L.format_issues(text, row.get("format_words") or [], fixed)
         soft += ["literal: " + x for x in L.literal_issues(text, fixed)]
         soft += L.question_issues(text)
@@ -95,6 +101,9 @@ def check_row(row, index, cat, tier="auto"):
         return None, reasons, warn
     intent, glue = L.split_must(must)
     out = dict(row)
+    out.pop("allowed_steps", None)
+    if allowed:
+        out["allowed_steps"] = allowed
     out.update(flow=fixed, must=must, must_intent=intent, must_glue=glue, repairs=notes, tier=tier,
                warnings=warn, spot_check=tier == "auto" and L.stable_frac(row["id"], "spot") < SPOT_SHARE)
     return out, [], warn
