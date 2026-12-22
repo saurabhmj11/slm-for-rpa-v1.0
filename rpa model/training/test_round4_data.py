@@ -231,6 +231,41 @@ def test_end_to_end_held_out_requests_never_come_back():
         assert sft.exists()
 
 
+def test_end_to_end_job_rft_chains_are_split_checked_held_out_free_and_seeded():
+    """make_round4_data --chains (round 4 job RFT prompts): one row per train-tier composed process, its jobs exactly
+    as the serving splitter cuts the request, each job's gold flow passing the checker and its must list, no held-out
+    request or job, the families of the jobs; the other files are not made; a seed gives the same file."""
+    schema = _schema()
+    if not schema:
+        print("  (skipped: set OOA_SCHEMA or OOA_PLATFORM)")
+        return
+    records = _records(schema)
+    cat = C.load_cat(str(CATALOG))
+    with tempfile.TemporaryDirectory() as d:
+        held = R4.HeldOut(dirs=[str(HERE.parent / "eval")])
+        skip = M.eval_skip_keys([str(HERE.parent / "eval" / "compose_requests.jsonl")])
+        man = R4.build_chains(records, cat, Path(d, "a"), 4, 40, skip=skip, guard=M.leak_guard(), held=held,
+                              log=lambda *_: None)
+        rows = _read(Path(d, "a", "records", R4.CHAINS_FILE))
+        assert len(rows) == 40 == man["report"]["rows"] and man["report"]["jobs"] == sum(len(r["jobs"]) for r in rows)
+        assert json.loads(Path(d, "a", "chains_manifest.json").read_text())["asked"] == 40
+        assert not Path(d, "a", "splitjobs_train.jsonl").exists() and not Path(d, "a", "manifest.json").exists()
+        for r in rows:
+            assert r["kind"] == "chain" and r["source"] == "jobrft:" + "+".join(r["families"])
+            assert r["jobs"] == RS.split_request(r["request"]) and 2 <= len(r["jobs"]) <= 4
+            assert len(r["flows"]) == len(r["must"]) == len(r["families"]) == len(r["jobs"])
+            assert M.tier_ok(r["families"], "train")
+            assert not held.hit(r["request"]) and not any(held.hit(j) for j in r["jobs"])
+            for job, flow, must in zip(r["jobs"], r["flows"], r["must"]):
+                assert must == C.must_of(flow) and must
+                assert not M.flow_problems(cat, job, flow)                     # the gold passes the checker
+        assert len({r["request"] for r in rows}) == len(rows)
+        R4.build_chains(records, cat, Path(d, "b"), 4, 40, skip=skip, guard=M.leak_guard(), held=held,
+                        log=lambda *_: None)
+        a, b = (Path(d, x, "records", R4.CHAINS_FILE).read_bytes() for x in ("a", "b"))
+        assert a == b
+
+
 if __name__ == "__main__":
     tests = [f for n, f in sorted(globals().items()) if n.startswith("test_")]
     for t in tests:

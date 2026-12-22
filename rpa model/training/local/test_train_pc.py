@@ -1961,6 +1961,17 @@ def test_recipe_5one_is_registered_with_the_round4_run_shape():
     assert P.RECIPES["4jobs"] == {"steps": 4300, "chunks": 6, "lr": 0.08, "warmup_chunks": 1, "keep_best": False,
                                   "eval_rows": 192}
 
+
+def test_recipe_5rft_is_registered_with_the_job_rft_run_shape():
+    """Round 4's job RFT run (notes/ROUND4_FIX_PLAN.md 4c): 1200 steps at lr 0.03, the last chunk kept, a data hint
+    for --check; 5one is unchanged."""
+    r = P.RECIPES["5rft"]
+    assert (r["steps"], r["lr"], r["keep_best"]) == (1200, 0.03, False) and not r.get("epoch")
+    assert r["steps"] % r["chunks"] == 0 and r["warmup_chunks"] == 1 and "5rft" in P.RECIPE_DATA
+    assert P.RECIPES["5one"] == {"steps": 2500, "chunks": 5, "lr": 0.05, "warmup_chunks": 1, "keep_best": False,
+                                 "eval_rows": 192}
+
+
 if __name__ == "__main__":     # the plain runner: every test that takes no pytest fixture
     import inspect
     fails = 0

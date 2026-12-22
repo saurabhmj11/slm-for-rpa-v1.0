@@ -44,8 +44,14 @@ Writes OUT/splitjobs_train.jsonl, OUT/val_splitjobs.jsonl, OUT/bookkeep_train.js
 and OUT/manifest.json (counts, seed, options, skip reasons). --install copies the three row files into sft_render.
 Each file draws from its own seeded generator: a seed gives the same files.
 
+--chains N (a separate run; round 4 job RFT, notes/ROUND4_FIX_PLAN.md 4c, round3_run --round4-rft): only N train-tier
+composed processes joined and held-out-checked as the split-job rows are, one row per process with its jobs as the
+serving splitter cuts them and each job's gold flow and must list (make_chains), into OUT/records/jobrft_records.jsonl
+and OUT/chains_manifest.json. Nothing is rendered: make_rft_data.py --chains samples the model on them job by job.
+
     python training/make_round4_data.py --out train_data/round4 [--seed 4] [--splitjobs 25000] [--bookkeep 6000]
         [--val-splitjobs 300] [--records FILE] [--gen-records 20000] [--sft-render DIR] [--plan-lite] [--install]
+    python training/make_round4_data.py --out train_data/round4rft --chains 3000 [--seed 4] [--records FILE]
 """
 import argparse
 import copy
@@ -85,6 +91,7 @@ HARD_GOLD_DROPOUT = 0.5         # plan 4b: gold dropout on composed rows and row
 HARD_ACTIONS = 6                # (render_report's own value, 0.2, on every other row: Renderer.dropout_for)
 COMPOSED_SOURCES = ("bookkeep:compose:",)
 HELDOUT_DEFAULT = RPA / "train_data" / "round3" / "4jobs" / "records" / "eval"
+CHAINS_FILE = "jobrft_records.jsonl"    # --chains: the job RFT's composed processes (make_rft_data.py --chains)
 FILES = {"splitjobs": ("splitjobs_records.jsonl", "splitjobs_train.jsonl"),
          "val_splitjobs": ("val_splitjobs_records.jsonl", "val_splitjobs.jsonl"),
          "bookkeep": ("bookkeep_records.jsonl", "bookkeep_train.jsonl")}
@@ -289,6 +296,74 @@ def make_splitjobs(records, n, rng, cat, split, skip, guard, held, exclude=froze
              "jobs": dict(sorted(Counter(r["job"] for r in rows).items())),
              "given_variables": {str(k): v for k, v in sorted(given_n.items())}, "skipped": dict(why.most_common())}
     return rows, stats
+
+
+# ------------------------------------------------------------------------------------- job RFT prompts (plan 4c)
+
+def make_chains(records, n, rng, cat, skip, guard, held):
+    """n train-tier composed processes for the round-4 job RFT (notes/ROUND4_FIX_PLAN.md 4c; make_rft_data.py
+    --chains samples them): 2-4 generator records joined by compose_flows exactly as make_splitjobs joins them (the
+    serving splitter must cut the joined request into exactly the parts, every job's gold rebuilt in prefix order and
+    checked), none held out (HeldOut on the request and on every job), at most PER_SEQ per action sequence. A row:
+    {"kind": "chain", "request", "jobs": [job texts in order], "flows": [each job's gold flow], "must": [each job's
+    must list], "families": [each job's generator family], "source": "jobrft:<families>"}. The gold earlier variables
+    are not kept: the sampler gives each job what the model's OWN earlier answers declared. -> (rows, stats)."""
+    by = M.by_family(records)
+    fams = sorted(by)
+    lens = {f: [len(r["request"]) for r in by[f]] for f in fams}
+    why, shapes, seen, procs = Counter(), Counter(), set(), Counter()
+    rows, tries = [], 0
+    while len(rows) < n and tries < max(1, n) * 40 and len(fams) >= 2:
+        tries += 1
+        k = rng.choices([s for s, _ in PROCESS_SIZES], [w for _, w in PROCESS_SIZES])[0]
+        fs = rng.sample(fams, min(k, len(fams)))
+        if not M.tier_ok(fs, "train"):
+            why["held-out pair"] += 1
+            continue
+        parts = [M.short_choice(by[f], lens[f], (C.MAX_REQUEST - 16 * k) // k, rng) for f in fs]
+        got = M.compose_jobs(parts, rng, cat, skip, guard, why)
+        if got is None:
+            continue
+        new, rec = got
+        if held.hit(rec["request"]) or any(held.hit(r["request"]) for r in new):
+            why["held-out prompt"] += 1
+            continue
+        if rec["request"] in seen:
+            why["same request"] += 1
+            continue
+        shape = tuple(C.must_of(rec["flow"]))
+        if shapes[shape] >= PER_SEQ:
+            why["sequence quota"] += 1
+            continue
+        shapes[shape] += 1
+        seen.add(rec["request"])
+        procs[len(new)] += 1
+        rows.append({"kind": "chain", "request": rec["request"], "jobs": [r["request"] for r in new],
+                     "flows": [r["flow"] for r in new], "must": [C.must_of(r["flow"]) for r in new],
+                     "families": [base_family(p) for p in parts], "source": "jobrft:" + "+".join(base_family(p)
+                                                                                               for p in parts)})
+    stats = {"rows": len(rows), "processes": dict(sorted(procs.items())), "jobs": sum(len(r["jobs"]) for r in rows),
+             "families": len({f for r in rows for f in r["families"]}), "tries": tries,
+             "skipped": dict(why.most_common())}
+    return rows, stats
+
+
+def build_chains(records, cat, out, seed, n, skip=(), guard=None, held=None, log=print):
+    """The job RFT prompts alone (--chains): OUT/records/jobrft_records.jsonl and OUT/chains_manifest.json, from their
+    own seeded generator (seed x 1000 + 4: none of the other files' draws). -> manifest dict."""
+    guard = guard or M.NoGuard()
+    held = held or HeldOut()
+    out = Path(out)
+    (out / "records").mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    rows, st = make_chains(records, n, random.Random(seed * 1000 + 4), cat, skip, guard, held)
+    write_lines(out / "records" / CHAINS_FILE, [json.dumps(r, ensure_ascii=False) + "\n" for r in rows])
+    log(f"jobrft chains: {len(rows):,} processes  " + json.dumps({k: v for k, v in st.items() if k != "skipped"}))
+    man = {"seed": seed, "asked": n, "file": f"records/{CHAINS_FILE}", "report": st, "input_records": len(records),
+           "held_out_hashes": len(held), "held_out_files": held.files, "minutes": round((time.time() - t0) / 60, 1)}
+    with open(out / "chains_manifest.json", "w", encoding="utf-8") as fo:
+        json.dump(man, fo, indent=1)
+    return man
 
 
 # --------------------------------------------------------------------------------------------------- bookkeeping
@@ -578,6 +653,8 @@ def main(argv=None):
     ap.add_argument("--no-leak-guard", action="store_true", help="skip the fuzzy eval-prompt check (tests only)")
     ap.add_argument("--plan-lite", action="store_true", help="answers in plan-lite (sft_setup.plan_lite_row)")
     ap.add_argument("--install", action="store_true", help="copy the row files into --sft-render")
+    ap.add_argument("--chains", type=int, default=0, help="only the job RFT prompts: this many train-tier composed "
+                    "processes into OUT/records/jobrft_records.jsonl (round 4 plan 4c; no rows rendered)")
     a = ap.parse_args(argv)
     C.R.configure(a.catalog, a.schema)
     cat = C.load_cat(a.catalog)
@@ -591,6 +668,11 @@ def main(argv=None):
         records = generate_records(a.gen_records, a.seed, a.catalog, a.schema)
     held = HeldOut(dirs=list(a.eval_dir) + list(a.heldout_dir))
     print(f"held-out prompts: {len(held):,} hashes from {len(held.files)} files")
+    if a.chains > 0:
+        man = build_chains(records, cat, a.out, a.seed, a.chains, skip=M.eval_skip_keys(a.skip_requests),
+                           guard=M.NoGuard() if a.no_leak_guard else M.leak_guard(), held=held)
+        print(json.dumps({"chains": man["report"]["rows"], "jobs": man["report"]["jobs"], "minutes": man["minutes"]}))
+        return 0 if man["report"]["rows"] else 1
     man = build(records, cat, a.out, a.seed, a.splitjobs, a.bookkeep, a.val_splitjobs,
                 skip=M.eval_skip_keys(a.skip_requests), guard=M.NoGuard() if a.no_leak_guard else M.leak_guard(),
                 held=held, sft=a.sft_render, plan_lite=a.plan_lite)

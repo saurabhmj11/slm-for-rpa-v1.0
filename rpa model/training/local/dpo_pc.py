@@ -1,7 +1,7 @@
 """Round 3 stage 3d (notes/ROUND_4_PLAN.md C step 5, only if loops or overrun persist after 3c): DPO on this PC.
 
     python training/local/dpo_pc.py --model DIR[@STEP] [--pairs train_data/rft/dpo_pairs.jsonl] [--check]
-                                    [--beta 0.1] [--nll 0.2] [--lr 5e-6] [--batch 8] [--max-pairs 5000]
+                                    [--beta 0.1] [--nll 0.2] [--lr 5e-6] [--batch 8] [--max-pairs 5000] [--steps N]
 
 Pairs: make_rft_data.py --pairs 5000 writes train_data/rft/dpo_pairs.jsonl, rows {"prompt" (the served user turn),
 "chosen", "rejected", "kind" ("sample" or "anchor": gold vs one code corruption), "label", ...}. All of it is code or
@@ -219,7 +219,13 @@ def ref_header(path, model_sig):
 
 
 def plan(pairs, a):
+    """(train pairs, held-out pairs, batches). --steps N (0: --epochs passes, as before): exactly N batches, the
+    training pairs read again in further passes (each pass shuffled anew) when one pass is shorter."""
     train, held = split_heldout(pairs[:a.max_pairs] if a.max_pairs else pairs)
+    steps = int(getattr(a, "steps", 0) or 0)
+    if steps > 0 and train:
+        one = len(make_batches(train, a.batch, ANCHOR_SHARE, a.seed, 1)) or 1
+        return train, held, make_batches(train, a.batch, ANCHOR_SHARE, a.seed, -(-steps // one))[:steps]
     batches = make_batches(train, a.batch, ANCHOR_SHARE, a.seed, a.epochs)
     return train, held, batches
 
@@ -492,6 +498,8 @@ def main(argv=None):
     ap.add_argument("--lr", type=float, default=LR)
     ap.add_argument("--batch", type=int, default=BATCH)
     ap.add_argument("--epochs", type=int, default=EPOCHS)
+    ap.add_argument("--steps", type=int, default=0, help="exactly this many optimizer steps (0: --epochs passes); "
+                    "round 4's RPO: 600")
     ap.add_argument("--every", type=int, default=EVERY)
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--device", default=None)
@@ -535,7 +543,7 @@ def main(argv=None):
     model, meta, heldout = train(a, str(rpa), d8, step, tok_dir, device, train_pairs, held, batches, ref, work, sig)
     out_root = work / "out"
     out_d8 = out_root / "chatsft_checkpoints" / "d8"
-    settings = {"beta": a.beta, "nll": a.nll, "lr": a.lr, "batch": a.batch, "epochs": a.epochs,
+    settings = {"beta": a.beta, "nll": a.nll, "lr": a.lr, "batch": a.batch, "epochs": a.epochs, "steps": len(batches),
                 "anchor_share": ANCHOR_SHARE, "pairs": str(pairs_f), "train_pairs": len(train_pairs),
                 "heldout_pairs": len(held), "start": f"{d8}@{step}"}
     save_model(out_d8, len(batches), model, d8, step, meta, {"dpo": dict(settings, heldout=heldout)})

@@ -155,13 +155,19 @@ RECIPES = {"2b": {"steps": 800, "chunks": 8, "lr": 0.08, "warmup_chunks": 2, "ke
            # 2500 steps (about 1.1 passes of the ~82M-token mix) at lr 0.05 (3jobs at 0.04 had the best 289 score),
            # 5 chunks of 500, the first warmed up, the LAST chunk kept (never picked by bpb, as 4jobs); validation
            # adds the held-out wired job / split rows like 4jobs when sft_setup lists 5one with the 4jobs recipes
-           "5one": {"steps": 2500, "chunks": 5, "lr": 0.05, "warmup_chunks": 1, "keep_best": False, "eval_rows": 192}}
+           "5one": {"steps": 2500, "chunks": 5, "lr": 0.05, "warmup_chunks": 1, "keep_best": False, "eval_rows": 192},
+           # 5rft (round 4 job RFT, notes/ROUND4_FIX_PLAN.md 4c; sft_setup.plan_refine5rft): the 4one model's own
+           # checker-passed, in-order exact job answers 40% (the plan's 25% plus the 15% of ultra rows there is no cheap
+           # path to), 5one replay 60%; 1,200 steps at lr 0.03 from the 4one model, 4 chunks of 300, the first warmed
+           # up, the LAST chunk kept (never picked by bpb, as 5one); validation as 5one
+           "5rft": {"steps": 1200, "chunks": 4, "lr": 0.03, "warmup_chunks": 1, "keep_best": False, "eval_rows": 192}}
 # the data step that makes a recipe's own files (train_pc --check names it when they are missing)
 RECIPE_DATA = {"3jobs": "make_round3_data.py", "4jobs": "make_round3_data.py --stage 4jobs",
                "4jobsprobe": "make_round3_data.py --stage 4jobs",
                "4rft": "make_rft_data.py --rule strict, then make_round3_data.py --stage 4jobs --samples "
                        "train_data/rft/failures.jsonl",
-               "5one": "make_round3_data.py --stage 4jobs and the round-4 data step (sft_setup.RECIPE_NEEDS['5one'])"}
+               "5one": "make_round3_data.py --stage 4jobs and the round-4 data step (sft_setup.RECIPE_NEEDS['5one'])",
+               "5rft": "round3_run.py --round4, then make_rft_data.py --chains (round3_run.py --round4-rft)"}
 
 
 def mark_split_task(meta, recipe):
@@ -983,7 +989,8 @@ def main(argv=None):
             env["OOA_VAL_EXTRA"] = "1"                 # + the held-out data-flow rows (sft_setup tasks_block)
         if state.get("recipe") in T.SPLIT_RECIPES:
             env["OOA_VAL_JOBS"] = "1"                  # + the held-out job and split rows (sft_setup.VAL_JOBS_FILES)
-        if state.get("recipe") in T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES + tuple(getattr(T, "REFINE5_RECIPES", ())):
+        if state.get("recipe") in T.REFINE4_RECIPES + T.REFINE4RFT_RECIPES + tuple(getattr(T, "REFINE5_RECIPES", ())) \
+                + tuple(getattr(T, "REFINE5RFT_RECIPES", ())):
             env["OOA_VAL_4JOBS"] = "1"                 # + the held-out wired job / split rows (sft_setup.VAL_4JOBS_FILES)
         SC.ddp_env(env, world_k)                       # several GPUs: NCCL error handling + timeout (one GPU: nothing)
         # keep-best: validation before the first and after the last step of every chunk (also on a CPU)

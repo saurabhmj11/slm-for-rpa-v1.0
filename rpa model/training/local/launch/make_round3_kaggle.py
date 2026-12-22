@@ -51,6 +51,9 @@ EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 
                 # from the installed model, the suite twice, the plan's install rule): about 25 GPU h on T4 x2
                 # over 3 sessions; the result is round3_results/round4/report.json. A pass is installed on the PC;
                 # "--round4 --round4-install" installs it here (the model zip then holds it)
+                # "--round4-rft": after a finished round 4, the job RFT on the 4one model (plan 4c: its own answers
+                # job by job, recipe 5rft) and RPO only if it passes (4d): about 12 GPU h on T4 x2 (about 19 h with
+                # RPO) over 2 sessions; the result is round3_results/round4/rft_report.json. Nothing is installed
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
 

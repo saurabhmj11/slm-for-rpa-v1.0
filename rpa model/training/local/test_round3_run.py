@@ -160,6 +160,10 @@ class Fake:
             self.clock.add(MIN["make_round3_data.py"])
             o = rpa / self.opt(a, "--out")
             o.mkdir(parents=True, exist_ok=True)
+            if "--chains" in a:                    # the job RFT's composed processes only
+                (o / "records").mkdir(parents=True, exist_ok=True)
+                (o / "records" / "jobrft_records.jsonl").write_text('{"kind": "chain"}\n', encoding="utf-8")
+                return 0
             for f in ("splitjobs_train.jsonl", "bookkeep_train.jsonl", "splitjobs_records.jsonl"):
                 (o / f).write_text('{"r4": 1}\n', encoding="utf-8")
             return 0
@@ -289,6 +293,18 @@ class Fake:
                 (rft / "report.json").write_text(json.dumps({"probe": True, "probe_pass1_pct": 40 + self.n,
                                                              "complete": True}), encoding="utf-8")
                 return 0
+            if "--chains" in a:                   # the job RFT (make_rft_data --chains): kept rows, pairs, report
+                with open(rft / "samples.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"minutes": m}) + "\n")
+                kept = getattr(self, "job_kept", 900)
+                (rft / "report.json").write_text(json.dumps({"processes": 300, "jobs": 810, "kept": kept,
+                                                             "yield_pct": 38.0}), encoding="utf-8")
+                (rft / "dpo_pairs.jsonl").write_text('{"prompt": "p", "chosen": "c", "rejected": "r"}\n',
+                                                     encoding="utf-8")
+                sft = rpa / "train_data" / "sft_render"
+                sft.mkdir(parents=True, exist_ok=True)
+                (sft / "jobrft_train.jsonl").write_text("{}\n" if kept else "", encoding="utf-8")
+                return 0 if kept else 1
             with open(rft / "samples.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"minutes": m}) + "\n")
             for f in ("report.json", "failures.jsonl", "dpo_pairs.jsonl"):
@@ -1565,6 +1581,214 @@ def test_round4_decision_rules():
         (src / "a_train.jsonl").write_text("2\n", encoding="utf-8")
         assert R.round4_rows(src, sft) == ["a_train.jsonl"]
         assert not (sft / "round4_backup" / "a_train.jsonl").exists()     # its own earlier copy is never backed up
+
+
+# ------------------------------------------------------------------------------------------------- --round4-rft
+# per-request composed recall: 4one 0.7 (round 4: the installed model 0.5), the RFT model 0.85, the RPO model 0.95
+def _rft_answers(rft=0.85, rpo=0.95):
+    one = {"round4/train/suite": 0.7, "round4/ref/": 0.5, "round4rft/train/": rft, "round4rft/rpo/": rpo}
+    return {k: {f"c{i}": {"set": "composed", "recall": v, "right": v > 0.8} for i in range(20)}
+            for k, v in one.items()}
+
+
+R4RFT_NUMS = {"round4/train/suite": {"s289": 110, "composed_split": 25}, "round4/ref/": {"s289": 102,
+              "composed_split": 19}, "round4rft/train/": {"s289": 111, "composed_split": 30},
+              "round4rft/rpo/": {"s289": 112, "composed_split": 33}}
+
+
+def _rft_fake(answers=None, nums=None):
+    fake = Fake()
+    fake.nums = dict(nums or R4RFT_NUMS)
+    fake.answers = answers if answers is not None else _rft_answers()
+    return fake
+
+
+def _rft_kinds(calls):
+    out = []
+    for c in calls:
+        n = Path(c[0]).name
+        if n == "round3_suite.py" and c[1] == "run":
+            out.append("sample " + Path(c[c.index("--") + 1]).name[:-3])
+        elif n == "round3_suite.py" and c[1] == "score":
+            out.append("score " + c[c.index("--out") + 1].split("round4rft/")[-1])
+        elif n == "make_round4_data.py":
+            out.append("chains" if "--chains" in c else "make_round4_data")
+        else:
+            out.extend(_r4_kinds([c]))
+    return out
+
+
+def _rft_report(t):
+    return json.loads((Path(t) / "round3_results" / "round4" / "rft_report.json").read_text(encoding="utf-8"))
+
+
+def _round4_done(t, answers=None):
+    """A v7 folder where --round4 has finished (4one trained and scored, not installed)."""
+    root, kit = _round4_pc(t)
+    fake = _rft_fake(answers)
+    rc, out = run(root, kit, fake, "--round4")
+    assert rc == 0, out[-2000:]
+    return root, kit
+
+
+def test_round4_rft_runs_after_round4_rpo_only_after_a_pass_nothing_installed_second_run_does_nothing():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_done(t)
+        rpa = root / "rpa model"
+        installed = sorted(p.name for p in (rpa / "nanochat_base" / "chatsft_checkpoints" / "d8").iterdir())
+        fake = _rft_fake()
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 0, out[-3000:]
+        assert _rft_kinds(fake.calls) == [
+            "chains", "sample make_rft_data", "check", "train 5rft", "pack", "score train/suite",
+            "score train/suite_seed2", "dpo_pc", "pack", "score rpo/suite", "score rpo/suite_seed2"]
+        assert fake.calls[0] == R.argv_chains(R.R4RFT_PROCESSES)
+        smp = fake.calls[1]
+        assert smp[smp.index("--pack") + 1] == "local_run/round3/round4/train/pack"
+        rf = smp[smp.index("--") + 1:]
+        assert rf[rf.index("--chains") + 1] == "train_data/round4rft/records/jobrft_records.jsonl"
+        assert rf[rf.index("--k") + 1] == "8" and rf[rf.index("--temperature") + 1] == "0.7"
+        assert rf[rf.index("--n") + 1] == "3000" and rf[rf.index("--minutes") + 1] == str(R.R4RFT_MINUTES)
+        assert rf[rf.index("--work") + 1] == R.R4RFT_WORK and "--pairs" in rf
+        tr = [c for c in fake.calls if c[0].endswith("train_pc.py") and "--check" not in c][0]
+        assert tr[tr.index("--start") + 1] == "local_run/round3/round4/train/pack/nanochat_base" and "--restart" in tr
+        dpo = next(c for c in fake.calls if c[0].endswith("dpo_pc.py"))
+        assert dpo[dpo.index("--model") + 1] == "local_run/round3/round4rft/train/pack/nanochat_base"
+        assert dpo[dpo.index("--pairs") + 1] == R.R4RFT_WORK + "/dpo_pairs.jsonl"
+        assert dpo[-6:] == ["--beta", "0.1", "--nll", "0.2", "--steps", "600"]
+        sc = [c for c in fake.calls if c[1:2] == ["score"]]
+        assert all(c[c.index("--selfcheck") + 1] == "off" for c in sc)
+        rep = _rft_report(t)
+        assert rep["pick"] == "rpo" and rep["decision"] == "RPO passed, install on the PC" and not rep["installed"]
+        assert rep["rft"]["install"] and rep["rft"]["paired_composed_recall"]["lo"] > 0
+        assert rep["rft"]["s289_mean"] == 111 and rep["rft"]["ref_s289_mean"] == 110       # against 4one
+        assert rep["rpo"]["install"] and rep["rpo"]["ref_s289_mean"] == 111                # against the RFT model
+        assert rep["ref_numbers"][0] == "local_run/round3/round4/train/suite/numbers.json"
+        assert rep["pick_pack"] == "local_run/round3/round4rft/rpo/pack"
+        assert rep["sampling"]["kept"] == 900 and "none" in rep["ultra_rows"]
+        est = rep["estimate_gpu_hours_2xT4"]
+        assert est["sampling"] == R.R4RFT_MINUTES / 60 and est["total_with_rpo"] > est["total_rft_only"] > 0
+        assert est["rft_train_1200_steps"] > 0 and est["sampling_whole_list"] > est["sampling"]
+        st = R.read_json(rpa / "local_run" / "round3" / "round4rft" / "stage_done.json")
+        r4 = R.read_json(rpa / "local_run" / "round3" / "round4" / "stage_done.json")
+        assert st["after"] == r4["id"] and st["rft_passed"] and st["rpo_passed"]
+        assert sorted(p.name for p in (rpa / "nanochat_base" / "chatsft_checkpoints" / "d8").iterdir()) == installed
+        assert not any(c[1:2] == ["install"] for c in fake.calls)
+        again = _rft_fake()
+        rc, out = run(root, kit, again, "--round4-rft")
+        assert rc == 0 and again.calls == [] and "round 4 RFT already done" in out
+
+
+def test_round4_rft_refuses_without_a_finished_round4_train():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _rft_fake()
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 1 and fake.calls == [] and "needs a finished --round4" in out
+        r4 = root / "rpa model" / "local_run" / "round3" / "round4"       # round 4 ended without a 4one model
+        r4.mkdir(parents=True, exist_ok=True)
+        (r4 / "stage_done.json").write_text(json.dumps({"id": "x", "stage": "round4"}), encoding="utf-8")
+        (r4 / "train").mkdir()
+        (r4 / "train" / "trained.json").write_text(json.dumps({"no_result": True}), encoding="utf-8")
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 1 and fake.calls == [] and "needs a finished --round4" in out
+        assert not (Path(t) / "round3_results" / "round4" / "rft_report.json").exists()
+
+
+def test_round4_rft_gate_fail_runs_no_rpo_and_both_flags_run_round4_first():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _rft_fake(_rft_answers(rft=0.6))                # the RFT model below 4one on composed recall
+        rc, out = run(root, kit, fake, "--round4", "--round4-rft")
+        assert rc == 0, out[-3000:]
+        kinds = _rft_kinds(fake.calls)
+        assert kinds.index("train 5one") < kinds.index("chains") < kinds.index("train 5rft")
+        assert "dpo_pc" not in kinds and not any("rpo/" in k for k in kinds)
+        assert "no RPO" in out
+        rep = _rft_report(t)
+        assert rep["pick"] == "4one" and rep["decision"] == "kept the 4one model" and "rpo" not in rep
+        assert not rep["rft"]["install"] and not rep["rft"]["composed_ok"] and "RPO not run" in rep["why"]
+        st = R.read_json(root / "rpa model" / "local_run" / "round3" / "round4rft" / "stage_done.json")
+        assert not st["rft_passed"] and not st["rpo_passed"]
+        assert _r4_report(t)["decision"]                       # round 4's own report is there too
+    with tempfile.TemporaryDirectory() as t:                   # the sampling kept nothing: no training at all
+        root, kit = _round4_done(t)
+        fake = _rft_fake()
+        fake.job_kept = 0
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 0, out[-3000:]
+        assert _rft_kinds(fake.calls) == ["chains", "sample make_rft_data"]
+        rep = _rft_report(t)
+        assert rep["pick"] == "4one" and "kept no answer" in rep["why"]
+
+
+def test_round4_rft_budget_stop_resumes_without_redoing_steps():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_done(t)
+        fake = _rft_fake()
+        rc, out = run(root, kit, fake, "--round4-rft", "--hours", "3")   # data 30 min, then sampling cut by the budget
+        assert rc == 3 and "time budget at round4rft/sampling" in out, out[-1500:]
+        first = float(fake.calls[1][fake.calls[1].index("--minutes") + 1])
+        assert _rft_kinds(fake.calls) == ["chains", "sample make_rft_data"] and first < R.R4RFT_MINUTES
+        assert not R.read_json(root / "rpa model" / "local_run" / "round3" / "round4rft" / "stage_done.json")
+        fake2 = _rft_fake()
+        rc, out = run(root, kit, fake2, "--round4-rft", "--hours", "5")   # the rest of the sampling, some chunks
+        assert rc == 3 and "round4rft/train (recipe 5rft)" in out, out[-1500:]
+        kinds = _rft_kinds(fake2.calls)
+        assert kinds[0] == "sample make_rft_data" and "chains" not in kinds
+        left = float(fake2.calls[0][fake2.calls[0].index("--minutes") + 1])
+        assert abs(first + left - R.R4RFT_MINUTES) < 1e-6
+        ran = getattr(fake2, "chunks_run", [])
+        assert 1 <= len(ran) < 4 and ran == [("5rft", k) for k in range(len(ran))], ran
+        fake3 = _rft_fake()
+        rc, out = run(root, kit, fake3, "--round4-rft")
+        assert rc == 0, out[-1500:]
+        kinds = _rft_kinds(fake3.calls)
+        assert "chains" not in kinds and "sample make_rft_data" not in kinds and kinds[:2] == ["check", "train 5rft"]
+        tr = [c for c in fake3.calls if c[0].endswith("train_pc.py") and "--check" not in c]
+        assert "--restart" not in tr[0] and fake3.chunks_run == [("5rft", k) for k in range(len(ran), 4)]
+        assert _rft_report(t)["pick"] == "rpo"
+        again = _rft_fake()
+        assert run(root, kit, again, "--round4-rft")[0] == 0 and again.calls == []
+
+
+def test_round4_rft_starts_over_on_a_new_4one_and_its_calls_parse():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_done(t)
+        assert run(root, kit, _rft_fake(), "--round4-rft")[0] == 0
+        r4 = root / "rpa model" / "local_run" / "round3" / "round4" / "stage_done.json"
+        st = R.read_json(r4)
+        st["id"] = "another-4one"
+        r4.write_text(json.dumps(st), encoding="utf-8")
+        fake = _rft_fake()
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 0, out[-2000:]
+        assert _rft_kinds(fake.calls)[:2] == ["chains", "sample make_rft_data"]
+        assert R.read_json(root / "rpa model" / "local_run" / "round3" / "round4rft" / "stage_done.json")["after"] \
+            == "another-4one"
+    calls = [R.argv_chains(3000), R.argv_dpo("p/nanochat_base", "x.jsonl", "w", True) + R.rpo_extra(),
+             R.argv_train_stage("5rft", "p/nanochat_base")]
+    job = R.argv_job_rft("pack", "r.jsonl", 3000, 120)
+    k = job.index("--")
+    calls += [job[k + 1:], job[:k + 1] + ["x.py"]]
+    bad = []
+    for a in calls:
+        r = TK.parse_with(a[0], a[1:])
+        if "error" in r:
+            bad.append((a, r))
+    assert not bad, bad
+
+
+def test_rft_estimate_uses_measured_times():
+    with tempfile.TemporaryDirectory() as t:
+        b = R.Budget(None, 10, Path(t) / "timings.json", Clock(), gpus=2)
+        e0 = R.rft_estimate(b, 3000, 300)
+        assert e0["sampling"] == 5.0 and abs(e0["sampling_whole_list"] - 3000 * 2.7 * 10 / 3600) < 0.01
+        assert abs(e0["rft_train_1200_steps"] - R.EST["train_chunk"] / R.GPU_SPEEDUP / 500 * 1200 / 60) < 0.01
+        b.record("train_chunk:5one", 30, gpus=2)
+        b.record("suite", 60, gpus=2)
+        e1 = R.rft_estimate(b, 3000, 300)
+        assert abs(e1["rft_train_1200_steps"] - 30 / 500 * 1200 / 60) < 0.01 and e1["rft_suite_2_seeds"] == 2.0
 
 
 if __name__ == "__main__":

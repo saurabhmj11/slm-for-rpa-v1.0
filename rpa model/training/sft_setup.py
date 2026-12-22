@@ -1130,6 +1130,42 @@ def plan_refine5(stats, budget_tokens):
                       min_views=REFINE4RFT_MIN_VIEWS), stats
 
 
+# 5rft (round 4 job RFT, notes/ROUND4_FIX_PLAN.md 4c; train_pc --recipe 5rft, from the 4one model): the model's own
+# job answers that the checker passes and that are in-order exact against the job's must list (make_rft_data.py
+# --chains -> jobrft_train.jsonl), then the 5one mix as replay. The plan's table: kept rows 25%, verified ultra
+# outputs rewritten as single fast-call rows 15%, 5one replay 60%. There is no cheap way to the ultra rows (ultra
+# answers a composed request in about 13 calls, 24.5 s on a T4: 3,000 train requests would be about 20 GPU h, and
+# the composed sets ultra was run on are held out), so REFINE5RFT_ULTRA goes to the kept rows: 40% kept, 60% replay.
+# Token shares, as 5one; the replay is REFINE5_SHARES and REFINE5_REPLAY scaled to REFINE5RFT_REPLAY5, so the 5one
+# mix keeps its own proportions (rft_train.jsonl of round 3 is an unnamed file there: part of the small replay).
+# At most REFINE2B_MAX_VIEWS views per row: with fewer kept rows than the share needs, plan_topup gives the rest of
+# their share to the replay (the mixture table says so), never more than two reads of one kept answer.
+REFINE5RFT_KEPT = {"jobrft_train.jsonl": 0.25}
+REFINE5RFT_ULTRA = 0.15                         # no cheap path to verified ultra rows: given to the kept rows
+REFINE5RFT_REPLAY5 = 0.60                       # the 5one mix as replay
+REFINE5RFT_RECIPES = ("5rft",)
+RECIPE_NEEDS["5rft"] = tuple(REFINE5RFT_KEPT) + RECIPE_NEEDS["5one"]
+SPLIT_RECIPES = SPLIT_RECIPES + REFINE5RFT_RECIPES     # it replays the job, split and state rows of 5one: both marks
+STEP_RECIPES = STEP_RECIPES + REFINE5RFT_RECIPES
+
+
+def refine5rft_shares():
+    """(token shares of the named files, replay share of the other files) of a 5rft run; they sum to 1."""
+    out = {n: round(s * REFINE5RFT_REPLAY5, 6) for n, s in REFINE5_SHARES.items()}
+    kept = next(iter(REFINE5RFT_KEPT))
+    out[kept] = round(REFINE5RFT_KEPT[kept] + REFINE5RFT_ULTRA, 6)
+    return out, round(REFINE5_REPLAY * REFINE5RFT_REPLAY5, 6)
+
+
+def plan_refine5rft(stats, budget_tokens):
+    """(views, stats used) for a 5rft run: refine5rft_shares as token shares, its replay over the other files,
+    REFINE4_DROP left out, at most REFINE2B_MAX_VIEWS views per row, 5one's view floor."""
+    stats = {n: s for n, s in stats.items() if n not in REFINE4_DROP}
+    shares, replay = refine5rft_shares()
+    return plan_topup(stats, budget_tokens, shares, replay, max_views=REFINE2B_MAX_VIEWS,
+                      min_views=REFINE4RFT_MIN_VIEWS), stats
+
+
 # plan-lite answers (plan A "Format A/B"): the plan lines become action ids only, on one line,
 # "1. excel/open > 2. loop files: file/copy"; the Flow is unchanged (parse_answer reads a plan line without "(id)"
 # as text, so nothing downstream changes). make_round3_data --plan-lite writes the 4jobs files this way and all but
@@ -1301,6 +1337,8 @@ def plan_for_local(sft_dir, mode, steps, tokens_per_step, smoltalk_rows=0, smolt
         views, stats = plan_refine4rft(stats, b, read_mix4(sft_dir))
     elif mode == "refine" and recipe in REFINE5_RECIPES:
         views, stats = plan_refine5(stats, b)
+    elif mode == "refine" and recipe in REFINE5RFT_RECIPES:
+        views, stats = plan_refine5rft(stats, b)
     elif mode == "refine":
         views = plan_topup(stats, b, REFINE_SHARES, REFINE_REPLAY)
     else:

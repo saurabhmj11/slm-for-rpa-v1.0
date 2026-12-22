@@ -414,6 +414,54 @@ def test_a_round4_session_is_finished_on_its_own_stamp_not_round3s_final():
     assert not K.round4_run({}) and not K.round4_run(None)
 
 
+def _rft_session(t, rc, extra, r4_stamp, rft_stamp):
+    """A restored session whose run was round3_run with EXTRA extra (--round4-rft, maybe after --round4), round 4's and
+    the RFT's stamps there or not. -> (save state, the verdict text, the working folder)."""
+    kit, out, man = _upload(t)
+    inp, work = _env(t)
+    shutil.copytree(out, inp / "round3-kit")
+    K.cell_check(need_gpu=False)
+    assert K.restore(K.find_kit(), K.find_previous(), work) is True
+    rpa = work / "v7" / "rpa model"
+    if r4_stamp:
+        K.write_json(rpa / K.ROUND4_STAMP, {"id": "r4", "stage": "round4", "time": "2026-12-20T10:00:00",
+                                            "decision": "passed, install on the PC", "why": "289 and composed pass"})
+    if rft_stamp:
+        K.write_json(rpa / K.ROUND4RFT_STAMP, {"id": "rft", "stage": "round4rft", "after": "r4", "pick": "rft",
+                                               "time": "2026-12-21T10:00:00",
+                                               "decision": "RFT passed, install on the PC",
+                                               "why": "RFT: 289 and composed pass; RPO: 289 mean 104 below 108"})
+    _w(work / "round3_results/kaggle_run_log.txt", "log", time.time())
+    K.write_json(work / K.RUN_RC, {"rc": rc, "extra": extra})
+    st = K.save(work)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        K.verdict(st, rc)
+    return st, buf.getvalue(), work
+
+
+def test_a_round4_rft_session_is_finished_on_the_rft_stamp_only():
+    with tempfile.TemporaryDirectory() as t:           # round 4 done earlier; the RFT stopped for the budget
+        st, text, work = _rft_session(t, 3, "--round4-rft", True, False)
+        assert not st["finished"] and st["round4rft"] is None and "round4" not in st
+        assert "round 4 RFT: not done" in text and "RUN AGAIN" in text and "IS FINISHED" not in text
+        assert not (work / K.RESULTS_ZIP).exists()
+    with tempfile.TemporaryDirectory() as t:           # --round4 --round4-rft: round 4's stamp alone is not the end
+        st, text, work = _rft_session(t, 0, "--round4 --round4-rft", True, False)
+        assert not st["finished"] and st["round4"]["decision"] and st["round4rft"] is None
+        assert "round 4: done" in text and "round 4 RFT: not done" in text and "RUN AGAIN" in text
+    with tempfile.TemporaryDirectory() as t:           # the RFT done: finished, the results zip, no model zip
+        st, text, work = _rft_session(t, 0, "--hours 9 --round4-rft", True, True)
+        assert st["finished"] and st["round4rft"]["pick"] == "rft"
+        assert "ROUND 4 RFT IS FINISHED" in text and "RUN AGAIN" not in text
+        assert (work / K.RESULTS_ZIP).exists() and not (work / K.MODEL_ZIP).exists()
+    with tempfile.TemporaryDirectory() as t:           # its stamp, but rc 3: run again
+        st, text, work = _rft_session(t, 3, "--round4-rft", True, True)
+        assert not st["finished"] and "RUN AGAIN" in text
+    assert K.round4rft_run({"extra": "--round4 --round4-rft"}) and not K.round4rft_run({"extra": "--round4"})
+    assert not K.round4_run({"extra": "--round4-rft"}) and not K.round4rft_run(None)
+
+
 def test_a_stopped_save_carries_on():
     with tempfile.TemporaryDirectory() as t:
         kit, out, man = _upload(t)

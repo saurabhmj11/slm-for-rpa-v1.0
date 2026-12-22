@@ -4,6 +4,7 @@ Python, so a run can move between the Windows PC and a GPU notebook in either di
     python round3_run.py --root ROOT [--hours H] [--redo STAGE] [--until STAGE] [--no-install] [--restart]
                          [--allow-cpu] [--dtype auto|float32|bfloat16|float16] [--workers N] [...]
     python round3_run.py --root ROOT --round4 [--hours H] [--round4-install] [...]
+    python round3_run.py --root ROOT --round4-rft [--hours H] [--round4-rft-minutes M] [...]
 
 ROOT is the folder that holds "rpa model" (the v7 folder). As on the PC: round3_results (logs, reports, redo marks)
 and d8_backup_before_round3 sit next to it (--out / --backup to put them elsewhere), and the stages' own folders are
@@ -17,6 +18,15 @@ suite on the new model and the installed model's 289 set (two seeds each, self-c
 mean >= 108 and the paired composed recall CI lower bound above 0). A pass is installed only with --round4-install (the
 gold set and the CPU median are the PC's to check). Its folder is local_run/round3/round4, its report
 round3_results/round4/report.json.
+
+--round4-rft (after a finished --round4, or with it in one line; notes/ROUND4_FIX_PLAN.md 4c, 4d; Run.round4_rft): the
+job RFT on the 4one model: make_round4_data --chains (about 3,000 train-tier composed requests cut by the serving
+splitter), make_rft_data --chains (the 4one model answers them job by job, each job given its own earlier answers'
+variables, k 8 at T 0.7; kept when the checker passes and the must list is in-order exact; easy rows and each family
+capped), train_pc --recipe 5rft from 4one (1,200 steps at lr 0.03), the suite (two seeds, self-check off) and round 4's
+rule against 4one; only when it passes, RPO (dpo_pc, beta 0.1, NLL 0.2, 600 steps) on kept-or-gold vs the model's own
+failed answers, gated the same way against the RFT model. Nothing is installed. Folder local_run/round3/round4rft,
+report round3_results/round4/rft_report.json (with the GPU-hour estimate per step).
 
 Time budget (--hours H, for a 12 h notebook session): before every step the runner estimates whether it fits
 (per-step estimates, refined by the times it measured, local_run/round3/timings.json). When it does not, it stops
@@ -98,7 +108,9 @@ EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 90, "eva
        "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 225, "pairs": 10,
        # --round4: training/make_round4_data.py (split-job rows, bookkeeping drills; its own generators, CPU) and
        # the 4jobs data step in its round-4 form (make_round3_data --stage 4jobs --round4)
-       "data_r4": 60, "data4r4": 45}
+       "data_r4": 60, "data4r4": 45,
+       # --round4-rft: the job RFT's composed processes (make_round4_data.py --chains; its generators, CPU)
+       "data_chain": 20}
 # the loop's probe: prompts sampled (k = 8) by each round's model; minutes at most per run. The plan's ~1.5 GPU h on a
 # 4060 is ~3.75 h on a T4 (EST rft_probe 225). A probe is only used whole (every prompt answered: the go / stop
 # numbers compare the same 500 prompts); a cut one resumes from its samples on the next run.
@@ -460,6 +472,71 @@ def round4_rows(src, sft):
         write_text(sft / R4_BACKUP / (f.name + ".ours"), now_s())    # later copies replace it, never back it up
         done.append(f.name)
     return done
+
+
+# --round4-rft (notes/ROUND4_FIX_PLAN.md 4c, 4d; Run.round4_rft): the job RFT on top of the 4one model --round4
+# trained, then RPO only when the RFT model passed. Its folder local_run/round3/round4rft (its stamp names round 4's:
+# a new 4one starts it over), its report round3_results/round4/rft_report.json. Nothing is installed: a pass is
+# reported for the PC, as round 4's is without --round4-install.
+R4RFT = "round4rft"
+R4RFT_RECIPE = "5rft"
+R4RFT_DATA_DIR = "train_data/round4rft"            # make_round4_data.py --chains -> records/jobrft_records.jsonl
+R4RFT_WORK = "train_data/round4rft/rft"            # make_rft_data.py --chains --work (samples, report, pairs)
+R4RFT_PROCESSES = 3000                             # the plan: about 3,000 train-tier composed requests
+R4RFT_K, R4RFT_T = 8, 0.7
+R4RFT_PAIRS = 5000                                 # RPO pairs at most (600 steps of 8 read about 4,800)
+R4RFT_MINUTES = 300                                # sampling minutes in all (split over sessions; --round4-rft-minutes)
+RPO_BETA, RPO_NLL, RPO_STEPS = 0.1, 0.2, 600
+# GPU-hour estimate per step (the report's "estimate"): a job prompt answered 8 times takes about JOB_PROMPT_S
+# seconds on one T4 (the loop probe's 225 min for 500 whole composed prompts of ~2.7 jobs: ~27 s a prompt, a job
+# about a third), training minutes per step from 5one's chunk (500 steps) time, a suite run SUITE_RUN_MIN minutes
+# until measured (eval_pc scores on both GPUs)
+JOB_PROMPT_S = 10.0
+JOBS_PER_PROCESS = 2.7                             # make_round4_data.PROCESS_SIZES: 2 x .45 + 3 x .4 + 4 x .15
+R4_CHUNK_STEPS = 500                               # recipe 5one's chunk (2500 steps in 5)
+SUITE_RUN_MIN = 150
+
+
+def argv_chains(n, out=R4RFT_DATA_DIR):
+    return ["training/make_round4_data.py", "--out", out, "--chains", str(n)]
+
+
+def argv_job_rft(pack, records, n, minutes, work=R4RFT_WORK, pairs=R4RFT_PAIRS):
+    """make_rft_data --chains on the 4one pack (round3_suite run: the pack is the model, as 3c samples 3b)."""
+    return [L + "round3_suite.py", "run", "--pack", pack, "--", L + "make_rft_data.py", "--chains", records, "--n",
+            str(n), "--k", str(R4RFT_K), "--temperature", str(R4RFT_T), "--rule", "strict", "--minutes", ps(minutes),
+            "--work", work, "--pairs", str(pairs)]
+
+
+def rpo_extra():
+    return ["--beta", str(RPO_BETA), "--nll", str(RPO_NLL), "--steps", str(RPO_STEPS)]
+
+
+def rft_estimate(budget, processes, sample_minutes, suite_minutes=None, gpus=2):
+    """GPU hours per step of --round4-rft on `gpus` T4s, from the timing constants (EST) and what timings.json
+    measured. Sampling runs on one GPU (make_rft_data); it is capped at sample_minutes, so both the capped and the
+    whole-request-list figures are given. -> {step: hours, ..., "total": hours, "notes": [...]}"""
+    g = max(1, int(gpus))
+    one = budget.measured(gpu_key("train_chunk:5one", g)) if g > 1 else budget.measured("train_chunk:5one")
+    chunk = one if one is not None else budget.est1("train_chunk") / (GPU_SPEEDUP if g > 1 else 1.0)
+    per_step = chunk / R4_CHUNK_STEPS
+    suite = budget.measured(gpu_key("suite", g)) or suite_minutes or SUITE_RUN_MIN
+    full_sample = processes * JOBS_PER_PROCESS * JOB_PROMPT_S / 60
+    sample = min(full_sample, float(sample_minutes))
+    dpo = budget.est1("dpo") + EST["pack"]
+    h = {"chains_data_cpu": round(EST["data_chain"] / 60, 2), "sampling": round(sample / 60, 2),
+         "sampling_whole_list": round(full_sample / 60, 2), "rft_train_1200_steps": round(per_step * 1200 / 60, 2),
+         "rft_suite_2_seeds": round(2 * suite / 60, 2), "rpo_600_steps": round(dpo / 60, 2),
+         "rpo_suite_2_seeds": round(2 * suite / 60, 2)}
+    h["total_rft_only"] = round(h["chains_data_cpu"] + h["sampling"] + h["rft_train_1200_steps"] +
+                                h["rft_suite_2_seeds"], 2)
+    h["total_with_rpo"] = round(h["total_rft_only"] + h["rpo_600_steps"] + h["rpo_suite_2_seeds"], 2)
+    h["notes"] = [f"{g} T4 GPU(s); sampling on one GPU at about {JOB_PROMPT_S:g} s per job prompt (k={R4RFT_K}), "
+                  f"{JOBS_PER_PROCESS} jobs a process, capped at {sample_minutes} min",
+                  f"training {per_step * 60:.1f} s a step ({'measured' if one is not None else 'EST'} 5one chunk of "
+                  f"{R4_CHUNK_STEPS} steps)", f"a suite run {suite:g} min, the 4one reference reused from round 4",
+                  "hours are session hours on the notebook clock (Kaggle counts the whole session)"]
+    return h
 
 
 def needs_no_compile(has_gpu, cap):
@@ -1928,11 +2005,14 @@ class Run:
         self.mark_done("3b", {"lever": ps(g.get("lever")), "pack": pack, "gate": self.rel(gf), "numbers": n,
                               "numbers2": n2, "step": ps(gs.get("lever")), "g1": probe.get("lever") == "go"})
 
-    def rft_sample(self, s, D, work, argv_fn, log_name, title, title_b):
+    def rft_sample(self, s, D, work, argv_fn, log_name, title, title_b, full=None, reserve=STATE_MINUTES, audit=True):
         """make_rft_data on one model (3c, or an extra 3c round): sampling split over sessions under a budget
         (D/rft_progress.json counts the minutes spent on the answers still there), then reward audit (b) on the
-        answers. -> D/sampled.json {rc, audit_b} (written once both are done)."""
+        answers. full: the sampling minutes in all (default --rft-minutes); reserve: minutes kept back for
+        make_rft_data's own extra time (the state answers); audit False: no reward audit (b) (audit_b None).
+        -> D/sampled.json {rc, audit_b} (written once both are done)."""
         a = self.a
+        full = a.rft_minutes if full is None else full
         sampled = read_json(D / "sampled.json")
         if sampled:
             return sampled
@@ -1944,11 +2024,11 @@ class Run:
         spent = float(prog.get("spent") or 0)
         if prog.get("stamp") and (prog["stamp"] != stamp0 or not (work / "samples.jsonl").exists()):
             spent = 0.0
-        left = max(0, a.rft_minutes - spent)
+        left = max(0, full - spent)
         self.step(title)
         minutes, capped = left, False
         if self.budget.on:
-            room = self.budget.room() - STATE_MINUTES - EST["answers"] - EST["audit_b"]
+            room = self.budget.room() - reserve - (EST["answers"] + EST["audit_b"] if audit else 0)
             if room < EST["rft_min"]:
                 raise BudgetStop(f"{s}/sampling")
             if room < left:
@@ -1965,6 +2045,9 @@ class Run:
         fresh = rep.exists() and rep.stat().st_mtime > began - 1
         if rc != 0 and not fresh:
             raise Stop(f"the sampling step stopped (exit {rc}). Run this script again to continue it.")
+        if not audit:
+            write_json(D / "sampled.json", {"rc": rc, "audit_b": None})
+            return read_json(D / "sampled.json")
         self.step(title_b)
         ans = D / "answers.jsonl"
         self.py_run(None, argv_answers(self.rel(work / "samples.jsonl"), self.rel(ans)))
@@ -2499,18 +2582,191 @@ class Run:
         log("\nDONE (--round4).")
         return 0
 
+    # ---- --round4-rft: the job RFT and RPO on the 4one model (notes/ROUND4_FIX_PLAN.md 4c, 4d)
+    def paired_decision(self, new, ref, where):
+        """round4_decision on two suite runs each (numbers.json paths) with the paired composed in-order recall delta
+        of their per-request answers (s289.json beside them), as Run.round4 reads its rule."""
+        self.need(f"{where}/gate", "gate")
+        paired, fn = None, load_paired_delta()
+        new_a = answer_runs([self.at(f) for f in answers_beside(new)])
+        ref_a = answer_runs([self.at(f) for f in answers_beside(ref)])
+        if fn and new_a and ref_a:
+            try:
+                paired = fn(new_a, ref_a, "composed", "recall")
+            except Exception as e:                    # noqa: BLE001 (no paired result: the rule does not pass)
+                log(f"(the paired composed delta failed: {e}; without it the rule does not pass)")
+        return round4_decision([read_json(self.at(n)) for n in new], [read_json(self.at(n)) for n in ref], paired)
+
+    def two_seeds(self, name, pack, d):
+        """The suite on pack, seed 1 (every set) and seed 2 (SEED2_SETS), the self-check off as round 4 scores."""
+        sc = R4_SELFCHECK
+        n1 = self.suite(name, pack, d / "suite", selfcheck=sc)
+        n2 = self.seed2(name, pack, d / "suite_seed2", why="the second seed (the rule reads the mean of both runs)",
+                        selfcheck=sc)
+        return [n1, n2]
+
+    def round4_rft(self):
+        """The job RFT (plan 4c) and, only when its model passes, RPO (4d), on the 4one model a finished --round4
+        trained (its pack local_run/round3/round4/train/pack; its suite runs there are the paired reference):
+        chains data -> the 4one model answers about 3,000 composed requests job by job (each job given its own earlier
+        answers' variables), k = 8 at T 0.7, kept when the checker passes and in-order exact -> recipe 5rft from 4one
+        -> the suite (2 seeds, self-check off) -> the rule against 4one (289 mean >= 108, paired composed recall CI
+        lower bound > 0) -> RPO (beta 0.1, NLL 0.2, 600 steps, dpo_pc) on the kept-or-gold vs own-failure pairs, from
+        the RFT model -> the same rule against the RFT model -> report. Every step is kept (data.json, sampled.json,
+        train_stage's trained.json, the suites tied to their packs, rpo.json, the stamp), so a run stopped for the
+        budget continues and a finished one does nothing again; a new 4one (round 4's stamp id) starts it over.
+        Nothing is installed: a pass is reported for the PC (the gold set and the CPU median are measured there)."""
+        a = self.a
+        R = self.stage_dir(R4RFT)
+        res = self.out / R4
+        r4 = read_json(self.stage_dir(R4) / "stage_done.json")
+        r4rep = read_json(self.stage_dir(R4) / "report.json") or {}
+        r4t = read_json(self.stage_dir(R4) / "train" / "trained.json") or {}
+        if not (r4 and r4t.get("pack") and not r4t.get("no_result") and r4rep.get("numbers")):
+            raise Stop("--round4-rft needs a finished --round4 with a trained 4one model and its scores "
+                       f"({self.rel(self.stage_dir(R4))}/stage_done.json, train/trained.json and report.json numbers). "
+                       "Run --round4 first (or both: --round4 --round4-rft).")
+        after = ps(r4.get("id"))
+        done = read_json(R / "stage_done.json")
+        if done and ps(done.get("after")) == after:
+            log(f"\nround 4 RFT already done ({done.get('time')}): {done.get('decision')} ({done.get('why')}); "
+                f"report: {res / 'rft_report.json'}")
+            self.pack_results()
+            return 0
+        e = read_json(R / "entered.json")
+        if not e or ps(e.get("after")) != after:          # another 4one (or a first run): start over
+            shutil.rmtree(R, ignore_errors=True)
+            write_json(R / "entered.json", {"after": after, "time": now_s()})
+        pack4 = self.rel(self.at(r4t["pack"]))
+        ref = [self.rel(self.at(n)) for n in r4rep["numbers"]]
+        est = rft_estimate(self.budget, a.round4_rft_processes, a.round4_rft_minutes, gpus=max(2, self.budget.gpus))
+        rep = {"time": now_s(), "start": "4one", "start_pack": pack4, "round4_stamp": after, "ref_numbers": ref,
+               "recipe": R4RFT_RECIPE, "processes": a.round4_rft_processes, "k": R4RFT_K, "temperature": R4RFT_T,
+               "estimate_gpu_hours_2xT4": est,
+               "ultra_rows": "none: no cheap path to verified ultra outputs (about 13 calls, 24.5 s per composed "
+                             "request on a T4); their 15% share went to the kept rows (sft_setup.REFINE5RFT_ULTRA)"}
+        log(f"\nround 4 RFT: about {est['total_rft_only']} h on 2 T4s without RPO, {est['total_with_rpo']} h with it "
+            f"(sampling capped at {a.round4_rft_minutes} min; the whole list would take "
+            f"{est['sampling_whole_list']} h)")
+        records = f"{R4RFT_DATA_DIR}/records/jobrft_records.jsonl"
+        if not read_json(R / "data.json"):
+            self.step(f"round 4 RFT 1/6 the job RFT prompts: {a.round4_rft_processes} train-tier composed requests cut "
+                      "by the serving splitter (make_round4_data --chains; held-out prompts and their jobs left out)")
+            argv = argv_chains(a.round4_rft_processes)
+            if not (self.rpa / argv[0]).exists():
+                raise Stop(f"{argv[0]} is not in the kit: the job RFT has no prompts")
+            self.need("round4rft/data", "data_chain")
+            if self.py_run("data_round4rft.txt", argv, key="data_chain") != 0 or not (self.rpa / records).exists():
+                raise Stop("the job RFT data step stopped (see above). Run this script again to continue it.")
+            write_json(R / "data.json", {"records": records, "time": now_s()})
+        work = self.rpa / R4RFT_WORK
+        sampled = self.rft_sample(
+            R4RFT, R, work, lambda m: argv_job_rft(pack4, records, a.round4_rft_processes, m),
+            "rft_round4.txt",
+            f"round 4 RFT 2/6 the 4one model answers {a.round4_rft_processes} composed requests job by job (k "
+            f"{R4RFT_K}, T {R4RFT_T}; job B given job A's own answer; at most {a.round4_rft_minutes} min in all)",
+            "", full=a.round4_rft_minutes, reserve=0, audit=False)
+        srep = read_json(work / "report.json") or {}
+        rep["sampling"] = {k: srep.get(k) for k in ("processes", "jobs", "kept", "yield_pct", "pass_at_1", "pass_at_k",
+                                                    "easy_dropped", "family_dropped", "families", "labels", "by_job",
+                                                    "dpo", "minutes")}
+        dec_rft = dec_rpo = None
+        if int(sampled.get("rc") or 0) != 0:
+            dec_rft = {"install": False, "why": "the job RFT kept no answer"}
+        else:
+            self.step(f"round 4 RFT 3/6 training recipe {R4RFT_RECIPE} from the 4one model (1,200 steps at lr 0.03: "
+                      "kept job answers 40%, 5one replay 60%)")
+            t = self.train_stage(R4RFT, "train", R4RFT_RECIPE, f"{pack4}/nanochat_base")
+            if t.get("no_result"):
+                dec_rft = {"install": False, "why": "no chunk beat the 4one model on validation"}
+            else:
+                self.step("round 4 RFT 4/6 the eval suite on the RFT model (two seeds, self-check off); the 4one "
+                          "model's round-4 runs are the paired reference")
+                n = self.two_seeds("round4rft", t["pack"], R / "train")
+                self.step(f"round 4 RFT 5/6 the rule against 4one: 289 mean of 2 runs >= {R4_MIN_289}, paired "
+                          "composed recall CI lower bound above 0")
+                dec_rft = self.paired_decision(n, ref, "round4rft")
+                rep["rft"] = dict(dec_rft, pack=t["pack"], model=t.get("model"), numbers=n,
+                                  new=[read_json(self.at(x)) for x in n])
+                if dec_rft.get("install"):
+                    dec_rpo = self.round4_rpo(R, t, n, work)
+                    rep["rpo"] = dec_rpo
+                else:
+                    log(f"the RFT model did not pass ({dec_rft.get('why')}): no RPO (plan 4d runs only on a gain)")
+        rep.setdefault("rft", dec_rft)
+        rft_ok, rpo_ok = bool(dec_rft.get("install")), bool(dec_rpo and dec_rpo.get("install"))
+        rep["pick"] = "rpo" if rpo_ok else "rft" if rft_ok else "4one"
+        rep["decision"] = ("RPO passed, install on the PC" if rpo_ok else
+                           "RFT passed, install on the PC" if rft_ok else "kept the 4one model")
+        rep["why"] = (f"RFT: {dec_rft.get('why')}" + (f"; RPO: {dec_rpo.get('why')}" if dec_rpo else
+                                                       "; RPO not run" if not rft_ok else ""))
+        rep["pick_pack"] = (dec_rpo.get("pack") if rpo_ok else (rep.get("rft") or {}).get("pack") if rft_ok
+                            else pack4)
+        rep["installed"] = False
+        rep["not_measured"] = ("the gold set, the CPU short median and the step path: the PC checks them before "
+                               "installing the picked pack")
+        write_json(res / "rft_report.json", rep)
+        write_json(R / "report.json", rep)
+        log(f"\nround 4 RFT: {rep['decision']} ({rep['why']}); report: {res / 'rft_report.json'}")
+        write_json(R / "stage_done.json", {"id": str(uuid.uuid4()), "stage": R4RFT, "after": after, "time": now_s(),
+                                           "decision": rep["decision"], "why": rep["why"], "pick": rep["pick"],
+                                           "rft_passed": rft_ok, "rpo_passed": rpo_ok})
+        self.pack_results()
+        log("\nDONE (--round4-rft).")
+        return 0
+
+    def round4_rpo(self, R, t, rft_numbers, work):
+        """Plan 4d on the RFT model that passed: dpo_pc (beta 0.1, NLL 0.2, 600 steps; resumable, stopped for the
+        budget only right after a resume checkpoint) on the job RFT's pairs, its pack, the suite (2 seeds) and the
+        same rule against the RFT model. -> its decision dict (kept in R/rpo.json once made)."""
+        P = R / "rpo"
+        got = read_json(P / "rpo.json")
+        if got:
+            return got
+        pairs = work / "dpo_pairs.jsonl"
+        if not pairs.exists() or not pairs.stat().st_size:
+            write_json(P / "rpo.json", {"install": False, "why": "no RPO pairs (no labelled own failure)"})
+            return read_json(P / "rpo.json")
+        self.step(f"round 4 RFT 6/6 RPO from the RFT model (beta {RPO_BETA}, NLL {RPO_NLL}, {RPO_STEPS} steps): kept "
+                  "or gold answers over the model's own dropped-clause, format-swap and missing-glue answers")
+        dwork = P / "dpo"
+        if not (P / "pack" / "pack.json").exists():
+            started = P / "started.json"
+            restart = not started.exists()
+            has_resume = (dwork / "resume" / "state.json").exists()
+            self.budget.need("round4rft/RPO", EST["dpo_resume"] if has_resume else self.budget.est("dpo"))
+            if restart:
+                write_json(started, {"time": now_s()})
+            argv = argv_dpo(f"{self.rel(self.at(t['pack']))}/nanochat_base", self.rel(pairs), self.rel(dwork),
+                            restart) + rpo_extra()
+            self.cool(120)
+            rc = self.py_run("dpo_round4rft.txt", argv, watch=DpoWatch(self.budget, dwork),
+                             key=None if has_resume else "dpo")
+            if rc == KILLED:
+                raise BudgetStop("round4rft/RPO")
+            if rc != 0:
+                raise Stop(f"RPO stopped (exit {rc}). Run this script again to continue it.")
+            self.make_pack(dwork / "out" / "chatsft_checkpoints" / "d8", P / "pack", "", dwork / "out" / "tokenizer")
+        n = self.two_seeds("round4rpo", P / "pack", P)
+        dec = self.paired_decision(n, rft_numbers, "round4rft/RPO")
+        dec.update(pack=self.rel(P / "pack"), numbers=n, new=[read_json(self.at(x)) for x in n],
+                   dpo_report=read_json(dwork / "dpo_report.json"))
+        write_json(P / "rpo.json", dec)
+        return read_json(P / "rpo.json")
+
     # ---- the whole run
     def run(self):
         self.setup()
         self.backup_and_kit()
         self.old_kit_stamps()
         self.redo()
-        if self.a.code_check and self.a.round4:
+        if self.a.code_check and (self.a.round4 or self.a.round4_rft):
             raise Stop("--code-check and --round4 are two separate runs: give one of them")
         if self.a.code_check:
             return self.code_check()
-        if self.a.round4:
-            return self.round4()
+        if self.a.round4 or self.a.round4_rft:
+            rc = self.round4() if self.a.round4 else 0
+            return self.round4_rft() if self.a.round4_rft and rc == 0 else rc
         if not self.stage_3a():
             return 0
         self.stage_audit()
@@ -2565,6 +2821,13 @@ def build_parser():
     ap.add_argument("--round4-install", action="store_true", help="--round4: install the 4one model here when it "
                     "passes the rule (default: a pass is left for the PC, which checks the gold set and the CPU "
                     "median first); with a finished round 4 that passed, installs it without scoring again")
+    ap.add_argument("--round4-rft", action="store_true", help="after a finished --round4 (or with it): the job RFT on "
+                    "the 4one model (notes/ROUND4_FIX_PLAN.md 4c; recipe 5rft) and, only when it passes the rule "
+                    "against 4one, RPO (4d); report in round3_results/round4/rft_report.json; nothing is installed")
+    ap.add_argument("--round4-rft-processes", type=int, default=R4RFT_PROCESSES, help="--round4-rft: composed "
+                    "requests the 4one model answers job by job")
+    ap.add_argument("--round4-rft-minutes", type=int, default=R4RFT_MINUTES, help="--round4-rft: sampling minutes in "
+                    "all (split over sessions; what is answered by then is used)")
     ap.add_argument("--split-minutes", type=int, default=120)
     ap.add_argument("--margin", type=int, default=5)
     ap.add_argument("--workers", type=int, default=2, help="CPU processes for the data steps and scoring")
