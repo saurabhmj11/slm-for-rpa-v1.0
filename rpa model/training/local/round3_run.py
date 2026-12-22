@@ -3,11 +3,20 @@ Python, so a run can move between the Windows PC and a GPU notebook in either di
 
     python round3_run.py --root ROOT [--hours H] [--redo STAGE] [--until STAGE] [--no-install] [--restart]
                          [--allow-cpu] [--dtype auto|float32|bfloat16|float16] [--workers N] [...]
+    python round3_run.py --root ROOT --round4 [--hours H] [--round4-install] [...]
 
 ROOT is the folder that holds "rpa model" (the v7 folder). As on the PC: round3_results (logs, reports, redo marks)
 and d8_backup_before_round3 sit next to it (--out / --backup to put them elsewhere), and the stages' own folders are
 "rpa model/local_run/round3/<stage>" with stage_done.json stamps chained by "after" (3a, audit, probe, 3b, 3c, 3d,
 final). A stage that stopped writes no stamp; running the same line again continues where it stopped.
+
+--round4 runs round 4's "4one" step instead of the round-3 stages (notes/ROUND4_FIX_PLAN.md 4b and 7; Run.round4):
+the 4jobs files made again in their round-4 form (make_round3_data --round4) and training/make_round4_data.py's rows
+(copied into sft_render), in the answer format round 3 chose, train_pc --recipe 5one from the installed model, the
+suite on the new model and the installed model's 289 set (two seeds each, self-check off), then the install rule (289
+mean >= 108 and the paired composed recall CI lower bound above 0). A pass is installed only with --round4-install (the
+gold set and the CPU median are the PC's to check). Its folder is local_run/round3/round4, its report
+round3_results/round4/report.json.
 
 Time budget (--hours H, for a 12 h notebook session): before every step the runner estimates whether it fits
 (per-step estimates, refined by the times it measured, local_run/round3/timings.json). When it does not, it stops
@@ -86,7 +95,10 @@ EST = {"backup": 5, "kit": 2, "data3a": 120, "check": 3, "train_chunk": 90, "eva
        "rft_min": 10, "answers": 5, "audit_b": 10, "dpo": 120, "dpo_resume": 30, "best": 2, "install": 3,
        # the recursive plan (notes/RECURSIVE_PLAN.md): probes (G0 logit lens, jobs-forced-to-ultra composed, the
        # retry offline probe), the 3c2 loop (stats, probe set, a 500-prompt k=8 probe per model), the self-check
-       "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 225, "pairs": 10}
+       "g0": 30, "retry": 3, "loop_stats": 10, "probe_set": 3, "rft_probe": 225, "pairs": 10,
+       # --round4: training/make_round4_data.py (split-job rows, bookkeeping drills; its own generators, CPU) and
+       # the 4jobs data step in its round-4 form (make_round3_data --stage 4jobs --round4)
+       "data_r4": 60, "data4r4": 45}
 # the loop's probe: prompts sampled (k = 8) by each round's model; minutes at most per run. The plan's ~1.5 GPU h on a
 # 4060 is ~3.75 h on a T4 (EST rft_probe 225). A probe is only used whole (every prompt answered: the go / stop
 # numbers compare the same 500 prompts); a cut one resumes from its samples on the next run.
@@ -310,8 +322,11 @@ def argv_gate(stage, out, args):
     return [L + "round3_gate.py", "stage", stage, "--out", out] + list(args)
 
 
-def argv_data4(workers, lite=False, no_g1=False, samples=None, state_samples=None, plan_lite_first=False):
-    """make_round3_data --stage 4jobs. plan_lite_first: the probe's plan-lite call (--plan-lite before --workers)."""
+def argv_data4(workers, lite=False, no_g1=False, samples=None, state_samples=None, plan_lite_first=False,
+               round4=False):
+    """make_round3_data --stage 4jobs. plan_lite_first: the probe's plan-lite call (--plan-lite before --workers).
+    round4: the rows recipe 5one's shares assume (make_round3_data --round4: wired twins, job 1 rows, depth 4, 35%
+    stop rows); off, the command is round 3's as it was."""
     if plan_lite_first:
         return [L + "make_round3_data.py", "--stage", "4jobs", "--plan-lite", "--workers", str(workers)]
     a = [L + "make_round3_data.py", "--stage", "4jobs", "--workers", str(workers)]
@@ -320,16 +335,18 @@ def argv_data4(workers, lite=False, no_g1=False, samples=None, state_samples=Non
     a += ["--plan-lite"] if lite else []
     a += ["--no-g1"] if no_g1 else []
     a += ["--state-samples", state_samples] if state_samples else []
+    a += ["--round4"] if round4 else []
     return a
 
 
-def argv_suite(pack, out, minutes, workers, eval_dir=None, mine=None, only=(), seed=0):
+def argv_suite(pack, out, minutes, workers, eval_dir=None, mine=None, only=(), seed=0, selfcheck=None):
     a = [L + "round3_suite.py", "score", "--pack", pack, "--out", out, "--minutes", ps(minutes), "--threads",
          str(max(2, workers))]
     a += ["--eval-dir", eval_dir] if eval_dir else []
     a += ["--my-requests", mine] if mine else []
     a += ["--only"] + list(only) if only else []
     a += ["--seed-offset", str(seed)] if seed else []
+    a += ["--selfcheck", selfcheck] if selfcheck else []
     return a
 
 
@@ -337,6 +354,112 @@ def argv_train_stage(recipe, start_root, extra=(), allow_cpu=False, no_compile=F
     a = [L + "train_pc.py", "--mode", "refine", "--recipe", recipe, "--start", start_root, "--data",
          "train_data/sft_render"] + list(extra)
     return a + (["--allow-cpu"] if allow_cpu else []) + (["--no-compile"] if no_compile else [])
+
+
+# --round4 (notes/ROUND4_FIX_PLAN.md 4b and 7): the "4one" SFT run, recipe 5one, from the installed model, then the
+# plan's install rule. Its folder is local_run/round3/round4 (not a STAGES entry: it never joins the round-3 chain, so
+# --redo / --until and the PC kit's stamps are untouched); its report round3_results/round4/report.json.
+R4 = "round4"
+R4_RECIPE = "5one"
+R4_MIN_289 = 108                   # install rule: the 289 set's mean over the two seeds at least this
+R4_DATA_DIR = "train_data/round4"
+# the 4jobs data step's sft_render files that recipe 5one reads (wired_jobs, grammar_split, state, own_fix): round 4
+# always makes them again once, in their round-4 form (argv_data4 round4=True: 5one's shares assume wired twins, job 1
+# rows, depth 4, 35% stop rows and own_fix from the model's real failures; round 3's files are the rows the plan
+# blames), with its own timing key and stamp (local_run/round3/round4/data4.json)
+R4_BACKUP = "round4_backup"        # sft_render/<this>/: a file a round-4 file of the same name replaced, moved once
+R4_RFT = "train_data/rft"          # 3c's sampling folder: failures.jsonl (own_fix), state_samples.jsonl (state rows)
+# the suites run with the serving self-check off on both sides: the reference pack carries the installed
+# render_report (settings.selfcheck may be on) and the 4one pack sft_render's, so leaving it to each pack would score
+# the two models in different serving set-ups
+R4_SELFCHECK = "off"
+
+
+def argv_data_round4(lite=False):
+    """The round-4 data step (its own generators only); its *_train.jsonl rows go into sft_render (round4_rows).
+    lite: plan-lite answers, as the 4jobs files of this round are (one answer format in one round)."""
+    return ["training/make_round4_data.py", "--out", R4_DATA_DIR] + (["--plan-lite"] if lite else [])
+
+
+def round4_decision(new_nums, ref_nums, paired=None, least=R4_MIN_289):
+    """The plan's install rule for the 4one model (notes/ROUND4_FIX_PLAN.md 7), as far as a notebook can measure it:
+    the 289 set's mean over the two seed runs at least `least`, and the paired composed in-order recall delta against
+    the installed model (round3_gate.paired_delta over both seeds' per-request answers) with its CI lower bound above
+    0. A mean of 0 or a lower bound below 0 is a model that is not shown better, and the installed model stays;
+    without a paired result nothing passes (the mean composed numbers are reported only: 2 runs of 150 requests sit
+    well inside the noise). The gold set and the CPU median are not measured here, so a pass is still the PC's to
+    install (Run.round4). new_nums / ref_nums: the numbers.json dicts of the seed runs. -> {"install", "why", ...}"""
+    def mean(runs, key):
+        v = [r.get(key) for r in runs if isinstance(r, dict) and isinstance(r.get(key), (int, float))]
+        return round(sum(v) / len(v), 2) if v and len(v) == len(runs) else None
+    s289, ref289 = mean(new_nums, "s289"), mean(ref_nums, "s289")
+    comp, ref_comp = mean(new_nums, "composed_split"), mean(ref_nums, "composed_split")
+    out = {"s289_runs": [r.get("s289") if isinstance(r, dict) else None for r in new_nums], "s289_mean": s289,
+           "ref_s289_runs": [r.get("s289") if isinstance(r, dict) else None for r in ref_nums],
+           "ref_s289_mean": ref289, "composed_mean": comp, "ref_composed_mean": ref_comp, "least_289": least,
+           "paired_composed_recall": paired}
+    ok289 = s289 is not None and s289 >= least
+    if paired and paired.get("n") and paired.get("lo") is not None:
+        how, okc = "paired composed in-order recall CI lower bound > 0", paired["lo"] > 0
+        bad = f"composed not shown better than the installed model (paired delta {paired.get('mean')}, CI " \
+              f"[{paired.get('lo')}, {paired.get('hi')}] over {paired.get('n')} requests)"
+    else:
+        how, okc = "paired composed answers missing", False
+        bad = "no paired composed result (per-request answers missing): the install rule cannot be read"
+    out.update(composed_rule=how, composed_ok=okc, s289_ok=ok289, install=bool(ok289 and okc))
+    why = [] if ok289 else [f"289 mean {s289} below {least}"]
+    why += [] if okc else [bad]
+    out["why"] = "; ".join(why) or "289 and composed pass"
+    return out
+
+
+def load_paired_delta():
+    """round3_gate.paired_delta from the gate file beside this runner (the kit's own), or None when that file has no
+    such function or cannot be loaded (an older kit: the decision then reads the mean composed numbers)."""
+    f = Path(__file__).resolve().parent / "round3_gate.py"
+    try:
+        spec = importlib.util.spec_from_file_location("_round4_gate", f)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:                                  # noqa: BLE001 (any failure: the fallback rule)
+        return None
+    fn = getattr(mod, "paired_delta", None)
+    return fn if callable(fn) else None
+
+
+def answer_runs(files):
+    """eval_pc per-request answer files -> [{id: answer}] (unreadable files left out)."""
+    runs = []
+    for f in files:
+        d = read_json(f)
+        if isinstance(d, dict):
+            runs.append({k: v for k, v in d.items() if isinstance(v, dict)})
+    return runs
+
+
+def round4_rows(src, sft):
+    """The round-4 data step's training files (src/*_train.jsonl) into sft_render, where train_pc --recipe 5one
+    reads them (as make_round3_data --stage 4jobs writes its files there). Only *_train.jsonl: sft_setup.file_stats
+    trains on those names, so a records or held-out file never becomes training rows by sitting in sft_render. A
+    file of the same name already there that this step did not put there (no <name>.ours mark) is moved to
+    sft_render/round4_backup/ first, once. -> [names copied] (a file already equal to its source is left as it is)."""
+    src, sft = Path(src), Path(sft)
+    done = []
+    for f in sorted(src.glob("*_train.jsonl")) if src.is_dir() else []:
+        dst = sft / f.name
+        if dst.exists() and dst.stat().st_size == f.stat().st_size and dst.read_bytes() == f.read_bytes():
+            continue
+        bk = sft / R4_BACKUP / f.name
+        if dst.exists() and not bk.exists() and not (sft / R4_BACKUP / (f.name + ".ours")).exists():
+            bk.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(bk))
+        tmp = dst.with_name(dst.name + ".tmp")
+        shutil.copyfile(f, tmp)
+        os.replace(tmp, dst)
+        (sft / R4_BACKUP).mkdir(parents=True, exist_ok=True)
+        write_text(sft / R4_BACKUP / (f.name + ".ours"), now_s())    # later copies replace it, never back it up
+        done.append(f.name)
+    return done
 
 
 def needs_no_compile(has_gpu, cap):
@@ -990,12 +1113,13 @@ class Run:
             return full, False
         return int(room), True
 
-    def suite(self, s, pack, d, only=(), seed=0):
-        """The eval suite of one pack (Suite in the ps1). -> its numbers.json (relative path)."""
+    def suite(self, s, pack, d, only=(), seed=0, selfcheck=None):
+        """The eval suite of one pack (Suite in the ps1). selfcheck: round3_suite --selfcheck on / off (None: the
+        pack's own setting, as before). -> its numbers.json (relative path)."""
         d = self.at(d)
         nums, tie = d / "numbers.json", d / "numbers_pack.json"
         pid = self.pack_id(pack)
-        sets = ",".join(only) + (f"|seed {seed}" if seed else "")
+        sets = ",".join(only) + (f"|seed {seed}" if seed else "") + (f"|selfcheck {selfcheck}" if selfcheck else "")
         t = read_json(tie)
         if nums.exists() and t and pid and ps(t.get("id")) == pid and ps(t.get("sets")) == sets:
             return self.rel(nums)
@@ -1008,7 +1132,7 @@ class Run:
         self.cool(60)
         argv = argv_suite(self.rel(pack), self.rel(d), minutes, self.a.workers,
                           self.rel(self.eval_dir) if self.eval_dir.exists() else None,
-                          str(self.mine) if self.mine else None, only, seed)
+                          str(self.mine) if self.mine else None, only, seed, selfcheck)
         rc = self.py_run(f"suite_{s}.txt", argv, key=None if capped else "suite")
         if rc == 4 and capped:
             raise BudgetStop(f"{s}/suite")
@@ -1019,10 +1143,11 @@ class Run:
         write_json(tie, {"id": pid, "pack": self.rel(pack), "sets": sets, "time": now_s()})
         return self.rel(nums)
 
-    def seed2(self, s, pack, d):
-        why = "the second seed before its gate decides (paired mode)" if gate_paired() else "the model passed its gate"
+    def seed2(self, s, pack, d, why=None, selfcheck=None):
+        why = why or ("the second seed before its gate decides (paired mode)" if gate_paired() else
+                      "the model passed its gate")
         self.step(f"{s}: {why}; scoring it again with other seeds (the gate is read on the mean of both runs)")
-        return self.suite(f"{s}_seed2", pack, d, SEED2_SETS, SEED2_OFFSET)
+        return self.suite(f"{s}_seed2", pack, d, SEED2_SETS, SEED2_OFFSET, selfcheck)
 
     def make_pack(self, model, pack, sft_from="", tok=""):
         self.need("pack", "pack")
@@ -2230,14 +2355,162 @@ class Run:
         if not (self.a.no_install and pick and pick.get("pack")):
             self.mark_done("final", {"lever": installed, "pick": ps(pick.get("pick")) if pick else "", "selfcheck": sc})
 
+    # ---- --round4: the "4one" SFT run and the plan's install rule (notes/ROUND4_FIX_PLAN.md 4b and 7)
+    def round4_plan_lite(self):
+        """The answer format of this round's rows: round 3's probe decision (its stamp's plan_lite) when the probe
+        ran, else what the last 4jobs data step wrote (sft_render/mix_4jobs.json "plan_lite"). The 4jobs files and the
+        round-4 rows are then made in that one format, so a 5one round never mixes plan-lite and full plan lines."""
+        probe = read_json(self.stamp_file("probe"))
+        if isinstance(probe, dict) and "plan_lite" in probe:
+            return bool(probe.get("plan_lite"))
+        return bool((read_json(self.sft / "mix_4jobs.json") or {}).get("plan_lite"))
+
+    def round4(self):
+        """data -> train 5one from the installed model -> the suite on the new model (2 seeds) and the installed
+        model's 289 set (2 seeds, the paired reference), all with the self-check off -> the install rule -> report.
+        Every step is kept (the data stamps, train_stage's trained.json, the suite's numbers tied to their pack, the
+        stamp), so a run stopped for the budget continues and a finished one does nothing again. The reference pack is
+        made from the model installed when round 4 began, before anything here can install: the comparison stays
+        against that model. A model that passes is installed only with --round4-install: the gold set and the CPU
+        short median of the plan's install rule are not measured here, so by default a pass ends as "passed, install
+        on the PC" (a later run with --round4-install installs it from the kept results)."""
+        a = self.a
+        R = self.stage_dir(R4)
+        res = self.out / R4
+        done = read_json(R / "stage_done.json")
+        want_install = bool(a.round4_install and not a.no_install)
+        if done and not (want_install and done.get("passed") and not done.get("installed")):
+            log(f"\nround 4 already done ({done.get('time')}): {done.get('decision')} ({done.get('why')}); "
+                f"report: {res / 'report.json'}")
+            self.pack_results()
+            return 0
+        R.mkdir(parents=True, exist_ok=True)
+        ref = R / "pack_ref"
+        if not (ref / "pack.json").exists():
+            cur = installed_step(self.d8)
+            self.step(f"round 4 1/5 the installed model (step {cur}): the start of 4one and the paired reference")
+            self.make_pack(self.d8, ref, self.rpa / "sft", "")
+            write_json(R / "start.json", {"installed_step": cur, "time": now_s()})
+        start = read_json(R / "start.json") or {}
+        if not read_json(R / "data.json"):
+            lite = self.round4_plan_lite()
+            self.step("round 4 2/5 the data: the 4jobs files in their round-4 form (wired twins, job 1 rows, depth 4, "
+                      "35% stop rows, own_fix from real failures), then the round-4 rows "
+                      f"(plan-lite {'on' if lite else 'off'})")
+            d4 = read_json(R / "data4.json") or {}
+            if not d4 or bool(d4.get("plan_lite")) != lite:
+                rft = self.rpa / R4_RFT
+                fails, ss = rft / "failures.jsonl", rft / "state_samples.jsonl"
+                if not fails.exists():
+                    log(f"no {R4_RFT}/failures.jsonl (3c did not sample): own_fix rows are code corruptions again")
+                self.cool(60)
+                self.need("round4/4jobs data", "data4r4", EST["data4"])
+                argv = argv_data4(a.workers, lite=lite, samples=self.rel(fails) if fails.exists() else None,
+                                  state_samples=self.rel(ss) if ss.exists() else None, round4=True)
+                if self.py_run("data_4jobs.txt", argv, key="data4r4") != 0:
+                    raise Stop("the 4jobs data step (round-4 form) stopped (see above). Run this script again to "
+                               "continue it.")
+                d4 = {"plan_lite": lite, "samples": fails.exists(), "state_samples": ss.exists(), "time": now_s()}
+                write_json(R / "data4.json", d4)
+            r4 = argv_data_round4(lite)
+            made = []
+            if (self.rpa / r4[0]).exists():
+                self.need("round4/data", "data_r4")
+                if self.py_run("data_round4.txt", r4, key="data_r4") != 0:
+                    raise Stop("the round-4 data step stopped (see above). Run this script again to continue it.")
+                made = round4_rows(self.rpa / R4_DATA_DIR, self.sft)
+                log(f"round-4 rows in sft_render: {', '.join(made) or 'none new'}")
+            else:
+                log(f"{r4[0]} is not in the kit: the round-4 files (split-job rows, bookkeeping drills) are absent; "
+                    "recipe 5one gives their share to the other files")
+            write_json(R / "data.json", {"round4_script": (self.rpa / r4[0]).exists(), "copied": made,
+                                         "plan_lite": lite, "data4": d4, "time": now_s()})
+        self.step(f"round 4 3/5 training recipe {R4_RECIPE} from the installed model (step "
+                  f"{start.get('installed_step')})")
+        t = self.train_stage(R4, "train", R4_RECIPE, f"{self.rel(ref)}/nanochat_base")
+        rep = {"time": now_s(), "recipe": R4_RECIPE, "start_step": start.get("installed_step"),
+               "ref_pack": self.rel(ref), "plan_lite": (read_json(R / "data.json") or {}).get("plan_lite")}
+        if t.get("no_result"):
+            dec = {"install": False, "why": "no chunk beat the start model on validation"}
+        else:
+            sc = R4_SELFCHECK
+            self.step(f"round 4 4/5 the eval suite on the 4one model (two seeds) and the installed model's 289 set "
+                      f"(two seeds, the paired reference), the self-check {sc} on both")
+            n1 = self.suite("round4", t["pack"], R / "train" / "suite", selfcheck=sc)
+            n2 = self.seed2("round4", t["pack"], R / "train" / "suite_seed2",
+                            why="the second seed (the install rule reads the mean of both runs)", selfcheck=sc)
+            r1 = self.suite("round4_ref", ref, R / "ref" / "suite", PAIRED_REF_SETS, selfcheck=sc)
+            r2 = self.suite("round4_ref_seed2", ref, R / "ref" / "suite_seed2", PAIRED_REF_SETS, SEED2_OFFSET,
+                            selfcheck=sc)
+            self.step(f"round 4 5/5 the install rule: 289 mean of 2 runs >= {R4_MIN_289}, paired composed recall CI "
+                      "lower bound above 0 against the installed model")
+            self.need("round4/gate", "gate")
+            paired, fn = None, load_paired_delta()
+            new_a = answer_runs([self.at(f) for f in answers_beside([n1, n2])])
+            ref_a = answer_runs([self.at(f) for f in answers_beside([r1, r2])])
+            if fn and new_a and ref_a:
+                try:
+                    paired = fn(new_a, ref_a, "composed", "recall")
+                except Exception as e:                    # noqa: BLE001 (no paired result: nothing installs)
+                    log(f"(the paired composed delta failed: {e}; without it the install rule does not pass)")
+            dec = round4_decision([read_json(self.at(n1)), read_json(self.at(n2))],
+                                  [read_json(self.at(r1)), read_json(self.at(r2))], paired)
+            rep.update(pack=t["pack"], model=t.get("model"), numbers=[n1, n2], ref_numbers=[r1, r2],
+                       new=[read_json(self.at(n1)), read_json(self.at(n2))],
+                       ref=[read_json(self.at(r1)), read_json(self.at(r2))], selfcheck_scored=sc,
+                       not_measured="the gold set, the CPU short median and the step path (the 289 and composed sets "
+                                    "are scored with the step path off): the PC checks them before installing")
+        rep.update(dec)
+        installed = False
+        cur_rr = read_json(self.rpa / "sft" / "render_report.json") or {}
+        if dec.get("install") and not want_install:
+            log(f"4one passed the install rule ({dec['why']}); not installed: the gold set and the CPU short median "
+                "are not measured here. Install it on the PC after checking them (or run again with "
+                "--round4-install to install it here)")
+        elif dec.get("install"):
+            pk = self.at(t["pack"])
+            # the step path: off. No step gate ran on 4one (its sets were scored with the step path off), so the
+            # installed model's step setting is not carried over to a model it was never measured on
+            self.need("round4/install", "install")
+            if self.py_run(None, argv_install(self.rel(pk), False)) != 0:
+                raise Stop("installing the 4one model failed (see above)")
+            installed = True
+            rep["step_on"] = False
+            # round3_suite install writes settings.selfcheck false: a self-check the old model had passed its gate
+            # for is off now (its gate ran on that model, not on 4one); said here, never turned back on blindly
+            if (cur_rr.get("settings") or {}).get("selfcheck") is True:
+                rep["selfcheck_dropped"] = True
+                log("NOTE: the model installed before had the serving self-check on; it is off for 4one (no "
+                    "self-check gate ran on it). Run the selfcheck stage's gate on 4one before turning it on again")
+        else:
+            log(f"4one is not installed ({dec.get('why')}): the installed model stays")
+        rep["installed"] = installed
+        rep["decision"] = "installed" if installed else ("passed, install on the PC" if dec.get("install")
+                                                         else "kept the installed model")
+        write_json(res / "report.json", rep)
+        write_json(R / "report.json", rep)
+        log(f"\nround 4: {rep['decision']} ({rep.get('why')}); 289 mean {rep.get('s289_mean')} (installed "
+            f"{rep.get('ref_s289_mean')}), composed mean {rep.get('composed_mean')} (installed "
+            f"{rep.get('ref_composed_mean')}); report: {res / 'report.json'}")
+        write_json(R / "stage_done.json", {"id": str(uuid.uuid4()), "stage": R4, "time": now_s(),
+                                           "decision": rep["decision"], "why": rep.get("why"),
+                                           "passed": bool(dec.get("install")), "installed": installed})
+        self.pack_results()
+        log("\nDONE (--round4).")
+        return 0
+
     # ---- the whole run
     def run(self):
         self.setup()
         self.backup_and_kit()
         self.old_kit_stamps()
         self.redo()
+        if self.a.code_check and self.a.round4:
+            raise Stop("--code-check and --round4 are two separate runs: give one of them")
         if self.a.code_check:
             return self.code_check()
+        if self.a.round4:
+            return self.round4()
         if not self.stage_3a():
             return 0
         self.stage_audit()
@@ -2286,6 +2559,12 @@ def build_parser():
     ap.add_argument("--skip-split-test", action="store_true")
     ap.add_argument("--code-check", action="store_true", help="score only: the installed model with the serving code "
                     "now (long requests job by job, then the 289 set once); about 2-3 h on two T4s, nothing trained")
+    ap.add_argument("--round4", action="store_true", help="round 4 (notes/ROUND4_FIX_PLAN.md 4b, 7) instead of the "
+                    "round-3 stages: the round-4 data, recipe 5one from the installed model, the suite (2 seeds) and "
+                    "the install rule; about 25 GPU h on two T4s; report in round3_results/round4/report.json")
+    ap.add_argument("--round4-install", action="store_true", help="--round4: install the 4one model here when it "
+                    "passes the rule (default: a pass is left for the PC, which checks the gold set and the CPU "
+                    "median first); with a finished round 4 that passed, installs it without scoring again")
     ap.add_argument("--split-minutes", type=int, default=120)
     ap.add_argument("--margin", type=int, default=5)
     ap.add_argument("--workers", type=int, default=2, help="CPU processes for the data steps and scoring")

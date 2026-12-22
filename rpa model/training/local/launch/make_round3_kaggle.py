@@ -47,6 +47,10 @@ GPU_HOURS_LEFT = None   # SET THIS every session: the GPU hours Kaggle shows as 
                         # (Kaggle stops a session when they run out, before the save cell; None: 12 h assumed)
 EXTRA = ""      # more options for round3_run.py, normally empty (e.g. "--until 3b"; "--skip-ultra" saves about 8 h)
                 # "--code-check": score only the new serving code (a code update), no training: about 2-3 h
+                # "--round4": round 4's "4one" step instead of the round-3 stages (round-4 data, recipe 5one
+                # from the installed model, the suite twice, the plan's install rule): about 25 GPU h on T4 x2
+                # over 3 sessions; the result is round3_results/round4/report.json. A pass is installed on the PC;
+                # "--round4 --round4-install" installs it here (the model zip then holds it)
 INPUT = os.environ.get("KAGGLE_INPUT_DIR", "/kaggle/input")
 
 

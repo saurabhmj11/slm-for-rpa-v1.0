@@ -106,6 +106,8 @@ class Fake:
         self.probe_need = None             # the loop's probe: a lower --minutes leaves it cut (exit 4)
         self.n = 0
         self.envs = []
+        self.nums = {}                     # suite score: --out part -> its numbers.json (default {"s289": 100})
+        self.answers = {}                  # suite score: --out part -> its s289.json per-request answers (none)
 
     def __call__(self, cmd, env, cwd, log_path, watch):
         argv = [str(c) for c in cmd[1:]]
@@ -153,6 +155,13 @@ class Fake:
             made.mkdir(parents=True, exist_ok=True)
             if "--stage" not in a:
                 (made / "jobs_records.jsonl").write_text("{}\n", encoding="utf-8")
+            return 0
+        if script == "make_round4_data.py":
+            self.clock.add(MIN["make_round3_data.py"])
+            o = rpa / self.opt(a, "--out")
+            o.mkdir(parents=True, exist_ok=True)
+            for f in ("splitjobs_train.jsonl", "bookkeep_train.jsonl", "splitjobs_records.jsonl"):
+                (o / f).write_text('{"r4": 1}\n', encoding="utf-8")
             return 0
         if script == "train_pc.py":
             return 0 if "--check" in a else self.train(a, rpa, watch)
@@ -260,7 +269,11 @@ class Fake:
                 self.clock.add(m)
                 return 4
             self.clock.add(MIN["suite score"])
-            (out / "numbers.json").write_text(json.dumps({"s289": 100}), encoding="utf-8")
+            nums = next((v for k, v in self.nums.items() if k in out.as_posix()), {"s289": 100})
+            (out / "numbers.json").write_text(json.dumps(nums), encoding="utf-8")
+            ans = next((v for k, v in self.answers.items() if k in out.as_posix()), None)
+            if ans is not None:
+                (out / "s289.json").write_text(json.dumps(ans), encoding="utf-8")
             return 0
         if sub == "run":
             m = float(self.opt(a, "--minutes"))
@@ -1317,6 +1330,241 @@ def test_a_stopped_step_ends_its_ranks_in_sessions_of_their_own():
         alive = Path(f"/proc/{rank}").exists() and "Z" not in \
             (Path(f"/proc/{rank}/stat").read_text().split(")")[-1].split()[0] if Path(f"/proc/{rank}").exists() else "Z")
         assert not alive and pr.poll() is not None
+
+
+# ------------------------------------------------------------------------------------------------- --round4
+R4_GOOD = {"round4/train/suite": {"s289": 110, "composed_split": 25},
+           "round4/ref/": {"s289": 102, "composed_split": 19}}
+# per-request answers (s289.json): 4one in-order recall 1.0 on every composed request, the installed model 0.5
+R4_ANS_GOOD = {"round4/train/suite": {f"c{i}": {"set": "composed", "recall": 1.0, "right": True} for i in range(20)},
+               "round4/ref/": {f"c{i}": {"set": "composed", "recall": 0.5, "right": False} for i in range(20)}}
+
+
+def _round4_pc(t, script=True):
+    """A v7 folder with the installed model and the kit, the kit holding make_round4_data.py (or not)."""
+    root, kit = fresh_pc(t, step=20000)
+    if script:
+        p = kit / "rpa model" / "training" / "make_round4_data.py"
+        p.write_text("# kit stub\n", encoding="utf-8")
+    return root, kit
+
+
+def _r4_fake(nums=R4_GOOD, answers=R4_ANS_GOOD):
+    fake = Fake()
+    fake.nums = dict(nums)
+    fake.answers = dict(answers or {})
+    return fake
+
+
+def _r4_kinds(calls):
+    """Each call as a short kind, in order (the round-4 path's shape)."""
+    out = []
+    for c in calls:
+        n = Path(c[0]).name
+        if n == "train_pc.py":
+            out.append("check" if "--check" in c else "train " + c[c.index("--recipe") + 1])
+        elif n == "round3_suite.py":
+            out.append(c[1] + ((" " + c[c.index("--out") + 1].split("round4/")[-1]) if c[1] == "score" else ""))
+        else:
+            out.append(n[:-3] + (" 4jobs" if "--stage" in c else ""))
+    return out
+
+
+def _r4_report(t):
+    return json.loads((Path(t) / "round3_results" / "round4" / "report.json").read_text(encoding="utf-8"))
+
+
+def test_round4_data_train_5one_suite_two_seeds_gate_install_and_a_second_run_does_nothing():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        rpa = root / "rpa model"
+        old = rpa / "train_data" / "sft_render" / "bookkeep_train.jsonl"
+        old.write_text('{"old": 1}\n', encoding="utf-8")
+        fake = _r4_fake()
+        rc, out = run(root, kit, fake, "--round4", "--round4-install")
+        assert rc == 0, out[-3000:]
+        assert _r4_kinds(fake.calls) == [
+            "pack", "make_round3_data 4jobs", "make_round4_data", "check", "train 5one", "pack",
+            "score train/suite", "score train/suite_seed2", "score ref/suite", "score ref/suite_seed2", "install"]
+        d4 = fake.calls[1]                                   # the 4jobs files always made again, round-4 form
+        assert d4[d4.index("--stage") + 1] == "4jobs" and "--round4" in d4 and "--plan-lite" not in d4
+        assert "--samples" not in d4                         # no 3c failures in this folder: corruptions
+        tr = [c for c in fake.calls if c[0].endswith("train_pc.py") and "--check" not in c][0]
+        assert tr[tr.index("--start") + 1] == "local_run/round3/round4/pack_ref/nanochat_base" and "--restart" in tr
+        assert fake.calls[2] == R.argv_data_round4()
+        sc = [c for c in fake.calls if c[1:2] == ["score"]]
+        assert all(c[c.index("--selfcheck") + 1] == "off" for c in sc)     # the same serving set-up on both sides
+        assert "--only" not in sc[0] and "--seed-offset" in sc[1] and "--seed-offset" not in sc[0]
+        assert sc[2][sc[2].index("--only") + 1] == "289" and "--seed-offset" in sc[3]
+        inst = fake.calls[-1]
+        assert inst[inst.index("--pack") + 1] == "local_run/round3/round4/train/pack" and "--step-on" not in inst
+        sft = rpa / "train_data" / "sft_render"
+        assert (sft / "splitjobs_train.jsonl").read_text(encoding="utf-8") == '{"r4": 1}\n'
+        assert (sft / "bookkeep_train.jsonl").read_text(encoding="utf-8") == '{"r4": 1}\n'
+        assert (sft / "round4_backup" / "bookkeep_train.jsonl").read_text(encoding="utf-8") == '{"old": 1}\n'
+        assert not (sft / "splitjobs_records.jsonl").exists()
+        rep = _r4_report(t)
+        assert rep["installed"] and rep["s289_mean"] == 110 and rep["ref_s289_mean"] == 102
+        assert rep["composed_mean"] == 25 and rep["ref_composed_mean"] == 19 and rep["start_step"] == 20000
+        assert rep["composed_rule"].startswith("paired") and rep["paired_composed_recall"]["lo"] > 0
+        assert rep["step_on"] is False and rep["plan_lite"] is False
+        assert not any(stamps(root).values())                                  # the round-3 chain untouched
+        assert (Path(t) / "round3_results.zip").exists()
+        again = _r4_fake()
+        rc, out = run(root, kit, again, "--round4", "--round4-install")
+        assert rc == 0 and again.calls == [], again.calls
+        assert "round 4 already done" in out
+
+
+def test_round4_a_pass_is_left_for_the_pc_unless_round4_install():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _r4_fake()
+        rc, out = run(root, kit, fake, "--round4")
+        assert rc == 0, out[-3000:]
+        assert "install" not in _r4_kinds(fake.calls) and "Install it on the PC" in out
+        rep = _r4_report(t)
+        assert rep["install"] and not rep["installed"] and rep["decision"] == "passed, install on the PC"
+        st = R.read_json(root / "rpa model" / "local_run" / "round3" / "round4" / "stage_done.json")
+        assert st["passed"] and not st["installed"]
+        again = _r4_fake()                                   # a plain second run: done
+        assert run(root, kit, again, "--round4")[0] == 0 and again.calls == []
+        inst = _r4_fake()                                    # --round4-install: installs from the kept scores
+        rc, out = run(root, kit, inst, "--round4", "--round4-install")
+        assert rc == 0, out[-1500:]
+        assert [k for k in _r4_kinds(inst.calls) if k != "check"] == ["install"]
+        assert _r4_report(t)["installed"]
+
+
+def test_round4_selfcheck_on_before_is_reported_dropped_after_install():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        rr = root / "rpa model" / "sft" / "render_report.json"
+        d = R.read_json(rr) or {}
+        d.setdefault("settings", {}).update(selfcheck=True, step=True)
+        rr.parent.mkdir(parents=True, exist_ok=True)
+        rr.write_text(json.dumps(d), encoding="utf-8")
+        fake = _r4_fake()
+        rc, out = run(root, kit, fake, "--round4", "--round4-install")
+        assert rc == 0, out[-3000:]
+        assert "--step-on" not in fake.calls[-1]            # no step gate ran on 4one: installed with step off
+        rep = _r4_report(t)
+        assert rep["installed"] and rep["selfcheck_dropped"] and "self-check on" in out
+
+
+def test_round4_gate_fail_installs_nothing_and_a_missing_data_script_is_optional():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t, script=False)
+        worse = {"round4/train/suite": {f"c{i}": {"set": "composed", "recall": 0.4} for i in range(20)},
+                 "round4/ref/": {f"c{i}": {"set": "composed", "recall": 0.5} for i in range(20)}}
+        fake = _r4_fake(answers=worse)
+        rc, out = run(root, kit, fake, "--round4", "--round4-install")
+        assert rc == 0, out[-3000:]
+        kinds = _r4_kinds(fake.calls)
+        assert "install" not in kinds and "make_round4_data" not in kinds and "train 5one" in kinds
+        assert "make_round4_data.py is not in the kit" in out
+        rep = _r4_report(t)
+        assert not rep["installed"] and not rep["composed_ok"] and rep["s289_ok"]
+        assert rep["decision"] == "kept the installed model"
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _r4_fake(answers=None)                        # higher means, but no per-request answers: no pass
+        assert run(root, kit, fake, "--round4", "--round4-install")[0] == 0
+        assert "install" not in _r4_kinds(fake.calls)
+        rep = _r4_report(t)
+        assert not rep["install"] and "no paired composed result" in rep["why"]
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _r4_fake(nums={})                             # every suite at s289 100: below 108
+        assert run(root, kit, fake, "--round4", "--round4-install")[0] == 0
+        assert "install" not in _r4_kinds(fake.calls)
+        rep = _r4_report(t)
+        assert not rep["install"] and "289 mean 100" in rep["why"]
+
+
+def test_round4_data_follows_round3s_answer_format_and_real_failures():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        rpa = root / "rpa model"
+        (rpa / "train_data" / "sft_render" / "mix_4jobs.json").write_text('{"plan_lite": true}', encoding="utf-8")
+        rft = rpa / "train_data" / "rft"
+        rft.mkdir(parents=True, exist_ok=True)
+        (rft / "failures.jsonl").write_text("{}\n", encoding="utf-8")
+        fake = _r4_fake()
+        rc, out = run(root, kit, fake, "--round4")
+        assert rc == 0, out[-3000:]
+        d4 = next(c for c in fake.calls if Path(c[0]).name == "make_round3_data.py")
+        assert "--plan-lite" in d4 and "--round4" in d4 and d4[d4.index("--samples") + 1] == "train_data/rft/failures.jsonl"
+        r4 = next(c for c in fake.calls if Path(c[0]).name == "make_round4_data.py")
+        assert r4 == R.argv_data_round4(True) and "--plan-lite" in r4
+        data = R.read_json(rpa / "local_run" / "round3" / "round4" / "data.json")
+        assert data["plan_lite"] is True and data["data4"]["samples"] is True
+    with tempfile.TemporaryDirectory() as t:                 # the probe's decision wins over the mix file
+        root, kit = _round4_pc(t)
+        rpa = root / "rpa model"
+        (rpa / "train_data" / "sft_render" / "mix_4jobs.json").write_text('{"plan_lite": true}', encoding="utf-8")
+        p = rpa / "local_run" / "round3" / "probe"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / "stage_done.json").write_text('{"plan_lite": false}', encoding="utf-8")
+        fake = _r4_fake()
+        assert run(root, kit, fake, "--round4")[0] == 0
+        d4 = next(c for c in fake.calls if Path(c[0]).name == "make_round3_data.py")
+        assert "--plan-lite" not in d4
+
+
+def test_round3_data_round4_switches_reach_the_generators_only_when_asked():
+    import make_round3_data as MR
+    n = {"wired": 10, "grammar": 5, "state": 4, "fix": 2, "pairdrill": 1}
+    plain = MR.records4_cmds("src", Path("tmp"), "cat", "schema", 3, n)
+    r4 = MR.records4_cmds("src", Path("tmp"), "cat", "schema", 3, n, round4=True)
+    for c in plain:
+        assert not {"--wired-twin-share", "--wired-first-share", "--wired-depths", "--stop-share"} & set(c)
+    assert r4[0][-6:] == ["--wired-twin-share", "1", "--wired-first-share", "0.3", "--wired-depths",
+                          "2:0.5,3:0.35,4:0.15"]
+    assert r4[1][-2:] == ["--stop-share", "0.35"] and r4[2:] == plain[2:]
+    assert "--round4" not in R.argv_data4(2) and R.argv_data4(2, round4=True)[-1] == "--round4"
+
+
+def test_round4_budget_stop_resumes_without_restart():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = _r4_fake()
+        rc, out = run(root, kit, fake, "--round4", "--hours", "3")     # data about 1 h, then 2 of 4 45-min chunks
+        assert rc == 3 and "time budget at round4/train (recipe 5one)" in out, out[-1500:]
+        assert fake.chunks_run == [("5one", 0), ("5one", 1)]
+        assert not R.read_json(root / "rpa model" / "local_run" / "round3" / "round4" / "stage_done.json")
+        fake2 = _r4_fake()
+        rc, out = run(root, kit, fake2, "--round4", "--round4-install")
+        assert rc == 0, out[-1500:]
+        kinds = _r4_kinds(fake2.calls)
+        assert "make_round4_data" not in kinds and "make_round3_data 4jobs" not in kinds and kinds[0] == "check"
+        tr = [c for c in fake2.calls if c[0].endswith("train_pc.py") and "--check" not in c]
+        assert "--restart" not in tr[0] and fake2.chunks_run == [("5one", 2), ("5one", 3)]
+        assert kinds[-1] == "install"
+
+
+def test_round4_decision_rules():
+    good = [{"s289": 110, "composed_split": 20}, {"s289": 106, "composed_split": 22}]
+    ref = [{"s289": 104, "composed_split": 21}, {"s289": 100, "composed_split": 21}]
+    up = {"n": 150, "mean": 0.05, "lo": 0.01, "hi": 0.09}
+    d = R.round4_decision(good, ref, up)
+    assert d["install"] and d["s289_mean"] == 108 and d["composed_mean"] == 21
+    assert not R.round4_decision(good, ref)["install"]                                  # no paired result
+    assert not R.round4_decision(good, ref, {"n": 150, "mean": 0.0, "lo": -0.03, "hi": 0.03})["install"]   # null
+    assert not R.round4_decision(good, ref, {"n": 150, "mean": 0.02, "lo": 0.0, "hi": 0.04})["install"]    # not > 0
+    assert not R.round4_decision(good, ref, {"n": 0, "mean": None, "lo": None, "hi": None})["install"]
+    assert not R.round4_decision([good[0], {}], ref, up)["install"]                    # a run without numbers
+    assert R.round4_decision(good, [], up)["install"] and R.load_paired_delta() is not None
+    with tempfile.TemporaryDirectory() as t:
+        src, sft = Path(t) / "r4", Path(t) / "sft"
+        src.mkdir()
+        sft.mkdir()
+        (src / "a_train.jsonl").write_text("1\n", encoding="utf-8")
+        (src / "a_val.jsonl").write_text("v\n", encoding="utf-8")
+        assert R.round4_rows(src, sft) == ["a_train.jsonl"] and R.round4_rows(src, sft) == []
+        (src / "a_train.jsonl").write_text("2\n", encoding="utf-8")
+        assert R.round4_rows(src, sft) == ["a_train.jsonl"]
+        assert not (sft / "round4_backup" / "a_train.jsonl").exists()     # its own earlier copy is never backed up
 
 
 if __name__ == "__main__":

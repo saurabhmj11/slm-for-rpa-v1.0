@@ -405,6 +405,12 @@ EVAL4 = ("wired_heldout_jobs.jsonl", "wired_composed_eval.jsonl", "split_noseq_e
 ORACLE_SUMMARY = Path("local_run") / "eval_split_oracle" / "summary.json"    # score_split.py --oracle writes it
 PLAN_BACKUP = "planfull_backup"  # sft_render/<this>/: base files as rendered, while plan-lite copies are in place
 PLAN_LITE_BASE = tuple(T.REFINE4_BASE) + ("jobs_train.jsonl",)   # base rows: all but PLAN_LITE_KEEP made plan-lite
+# --round4 (recipe 5one, notes/ROUND4_FIX_PLAN.md 4b): the generator switches 5one's shares assume (sft_setup
+# REFINE5_WIRED / REFINE5_STATE). Round 3's wired rows were head links with no twin (job B learned to drop its own
+# read), never job 1 and never depth 4, and only 15% of its state rows were stop rows; these switches make the rows the
+# plan's table names. Off (the default) the commands and the records stamp are round 3's, unchanged.
+ROUND4_WIRED = ("--wired-twin-share", "1", "--wired-first-share", "0.3", "--wired-depths", "2:0.5,3:0.35,4:0.15")
+ROUND4_STATE = ("--stop-share", "0.35")
 
 
 def oracle_mix(path):
@@ -454,16 +460,17 @@ def noseq_split_rows(pool, train_requests):
     return out
 
 
-def records4_cmds(src, tmp, cat, schema, seed, n, samples=None, state_samples=None):
+def records4_cmds(src, tmp, cat, schema, seed, n, samples=None, state_samples=None, round4=False):
     """The generator commands of stage 4jobs (run side by side): G1 + G2 + the held-out wired sets, G3, the split
-    pool for the no-sequence-word sets, the second-job pair drills (pair2_drills.py; --n 0 writes an empty file)."""
+    pool for the no-sequence-word sets, the second-job pair drills (pair2_drills.py; --n 0 writes an empty file).
+    round4: G1 with ROUND4_WIRED (twins, job 1 rows, depth 4) and G3 with ROUND4_STATE (35% stop rows)."""
     py = sys.executable
     a = [py, str(JOBS_SCRIPT), str(src), str(tmp), "--catalog", str(cat), "--seed", str(seed), "--n-jobs", "0",
          "--n-split", "0", "--n-val-jobs", "0", "--n-val-split", "0", "--n-wired", str(n["wired"]),
          "--n-grammar-split", str(n["grammar"]), "--n-heldout-wired", str(HELDOUT_WIRED),
-         "--n-heldout-processes", str(EVAL_COMPOSED)]
+         "--n-heldout-processes", str(EVAL_COMPOSED)] + (list(ROUND4_WIRED) if round4 else [])
     b = [py, str(TRAINING / "make_state_rows.py"), str(src), str(tmp / "state"), "--n", str(n["state"]),
-         "--seed", str(seed), "--catalog", str(cat), "--schema", str(schema)]
+         "--seed", str(seed), "--catalog", str(cat), "--schema", str(schema)] + (list(ROUND4_STATE) if round4 else [])
     if state_samples:
         b += ["--from-samples", str(state_samples)]
     c = [py, str(TRAINING / "request_grammar.py"), str(tmp / "split_pool.jsonl"), "--n", str(SPLIT_POOL),
@@ -579,11 +586,15 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
         n[k] = getattr(a, f"n_{k}4", 0) or n[k]
     MB.log(f"\n[4jobs] {a.rows4:,}-row round: " + ", ".join(f"{k} {v:,}" for k, v in n.items())
            + (f"; oracle split advice {mix} ({oracle})" if mix else "; the plan's shares (no oracle-split advice)")
-           + f"; plan-lite {'on' if a.plan_lite else 'off'}")
+           + f"; plan-lite {'on' if a.plan_lite else 'off'}"
+           + ("; round-4 switches: " + " ".join(ROUND4_WIRED + ROUND4_STATE) if getattr(a, "round4", False) else ""))
     golds = work / "records" / FILES["jobs"][0]
     opts = {"n": n, "seed": a.seed, "source": file_sig(src), "jobs": file_sig(golds), "mix": mix,
             "samples": file_sig(a.samples) if a.samples else "-",
             "state_samples": file_sig(a.state_samples) if a.state_samples else "-"}
+    round4 = bool(getattr(a, "round4", False))
+    if round4:                       # only when on: a round-3 run's stamp stays as it was (its records are kept)
+        opts["round4"] = {"wired": list(ROUND4_WIRED), "state": list(ROUND4_STATE)}
     rec_d = work4 / "records"
     if not records_stamp(work4, opts) or not all((rec_d / v[0]).exists() for v in FILES4.values()):
         tmp = work4 / "records.tmp"
@@ -593,7 +604,8 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
         MB.log("\n[4jobs 1/3] making the G1-G4 records and the held-out sets")
         logs = ("wired_data.log", "state_data.log", "split_pool.log", "pairdrill_data.log")
         MB.run_parallel([(c, work4 / lf) for c, lf in zip(records4_cmds(src, tmp, cat, schema, a.seed, n,
-                                                                             a.samples, a.state_samples), logs)],
+                                                                             a.samples, a.state_samples, round4),
+                                                               logs)],
                         min(4, workers), "records 4jobs")
         fixes = fix4_cmds(tmp, [tmp / FILES4["wired"][0], golds], cat, schema, a.seed, n["fix"], a.samples)
         MB.run_parallel([(c, work4 / f"fix_data_{i}.log") for i, c in enumerate(fixes)], min(2, workers), "fix rows")
@@ -628,6 +640,7 @@ def stage4(a, rpa, sft, work, src, cat, schema, base_ex, empty_ix, common, worke
     fin = rec_d / "finish.json"
     man = {"stage": STAGE4, "rows4": a.rows4, "counts": n, "mix": g, "oracle_advice": bool(mix), "no_g1": no_g1,
            "plan_lite": a.plan_lite, "plan_lite_base": base, "records": records, "rows": rows,
+           "round4": opts.get("round4") or False, "samples": opts["samples"],
            "render": {k: render_counts(work4, k) for k in names},
            "fix_sources": json.loads(fin.read_text(encoding="utf-8")) if fin.exists() else {},
            "eval_dir": str(rec_d / "eval"), "context_version": ctx, "minutes": round((time.time() - t0) / 60, 1)}
@@ -663,7 +676,12 @@ def main(argv=None):
                                                            f"{ORACLE_SUMMARY}); its advice moves G1 / G2")
     ap.add_argument("--no-g1", action="store_true", help="4jobs: the probe killed G1 (plan D): the wired job rows "
                                                          "are not trained (G1 share 0 in the mix file); G2-G4 stay")
+    ap.add_argument("--round4", action="store_true", help="4jobs: the rows recipe 5one's shares assume (round 4): "
+                    "wired rows with 1:1 twins, job 1 rows 0.3, depth 4 at 15%% (make_jobs_data "
+                    "--wired-*), 35%% stop rows (make_state_rows --stop-share)")
     a = ap.parse_args(argv)
+    if a.round4 and a.stage != STAGE4:
+        ap.error("--round4 goes with --stage 4jobs")
     t0 = time.time()
     rpa = Path(a.rpa)
     sft = rpa / "train_data" / "sft_render"

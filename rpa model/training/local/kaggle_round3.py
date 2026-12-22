@@ -66,6 +66,10 @@ RESULTS_ZIP = "round3_results.zip"
 MODEL_ZIP = "round3_model.zip"
 STAGES = ("3a", "audit", "probes", "probe", "3b", "3c", "3c2", "3d", "selfcheck", "final")
 STAMP_AFTER = {"probe": "audit"}     # probes is a side branch: probe's stamp still names audit's (as round3_run)
+# round3_run --round4 (Run.round4) is not a STAGES entry: its own stamp, in its own folder. A session that ran it is
+# finished on that stamp, never on round 3's "final" (which a finished round 3 left behind)
+ROUND4_FLAG = "--round4"
+ROUND4_STAMP = "local_run/round3/round4/stage_done.json"
 SKIP_NAMES = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
 SKIP_SUFFIXES = (".pyc",)
 SESSION_HOURS = 12.0                 # Kaggle stops a session after 12 hours
@@ -304,6 +308,20 @@ def installed_step(rpa):
     steps = [int(m.group(1)) for f in (d8.glob("model_*.pt") if d8.is_dir() else [])
              for m in [re.match(r"model_(\d+)\.pt$", f.name)] if m]
     return max(steps) if steps else None
+
+
+def round4_run(rc_info):
+    """True when this session's run was round3_run --round4: cell_run keeps the options it passed (EXTRA) in RUN_RC."""
+    try:
+        return ROUND4_FLAG in shlex.split(str((rc_info or {}).get("extra") or ""))
+    except ValueError:
+        return False
+
+
+def round4_status(rpa):
+    """Round 4's stamp (Run.round4 writes it when the round ended: installed, passed or kept), or None."""
+    st = read_json(Path(rpa) / ROUND4_STAMP)
+    return st if isinstance(st, dict) and st.get("stage") == "round4" else None
 
 
 def describe(stages):
@@ -788,7 +806,8 @@ def cell_run(hours=11, extra="", dtype=None, quota_hours=None):
     except Exception as e:                            # noqa: BLE001  (the save cell must still run)
         log(f"the run could not be started or followed: {type(e).__name__}: {e}")
     write_json(working / RUN_RC, {"rc": rc, "hours": round(h, 2), "minutes": round((time.time() - t) / 60, 1),
-                                  "killed": killed, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+                                  "killed": killed, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                  "extra": extra or ""})
     log(f"\nround3_run.py ended with exit code {rc} after {(time.time() - t) / 3600:.1f} h"
         + (" (stopped for the time budget: another session continues)" if rc == 3 else ""))
     return rc
@@ -903,7 +922,12 @@ def save(working=None, budget_gb=BUDGET_GB):
         return {}
     rpa = working / KIT / RPA
     stages = stages_status(rpa)
-    finished = bool(stages.get("final"))
+    rc = read_json(working / RUN_RC, {}) or {}
+    r4 = round4_run(rc)
+    r4_done = round4_status(rpa) if r4 else None
+    # a --round4 session is finished on round 4's own stamp and an exit that was not a budget stop (rc 3: run again);
+    # round 3's "final" (left by a finished round 3) says nothing about it
+    finished = bool(r4_done and rc.get("rc") != 3) if r4 else bool(stages.get("final"))
     old = read_json(w / WORK_STATE, {}) if w.exists() else {}
     if old.get("complete"):                          # an older save, already restored into v7: rebuilt from v7
         shutil.rmtree(working / (WORK + ".old"), ignore_errors=True)
@@ -924,7 +948,7 @@ def save(working=None, budget_gb=BUDGET_GB):
         # the model zip: a newly installed model, or the self-check turned on for the model installed already (final
         # installed nothing, the selfcheck gate passed on it): its setting (sft/render_report.json settings.selfcheck)
         # and frozen pair table (sft/self_check_pairs.json) must reach the PC, where the server reads them
-        sc_on = str((stages.get("final") or {}).get("selfcheck")) == "on"
+        sc_on = not r4 and str((stages.get("final") or {}).get("selfcheck")) == "on"
         if installed_step(rpa) is not None and (sc_on or any(
                 r.startswith(f"{KIT}/{RPA}/nanochat_base/chatsft_checkpoints/d8/") for r in changed)):
             model_zip(working, working / MODEL_ZIP)
@@ -940,7 +964,6 @@ def save(working=None, budget_gb=BUDGET_GB):
     files.update({rel: [v[0], v[1], stored_name(rel), parts[rel]] for rel, v in kept.items()})
     deleted = sorted(rel for rel in kit_files if rel not in now and rel not in files)
     deleted += sorted(rel for rel, _w in dropped if rel in kit_files)
-    rc = read_json(working / RUN_RC, {}) or {}
     restored = read_json(working / RESTORED, {}) or {}
     state = {"complete": False, "saved": time.strftime("%Y-%m-%d %H:%M:%S"), "session": restored.get("session", 1),
              "attempt": attempt,
@@ -949,6 +972,9 @@ def save(working=None, budget_gb=BUDGET_GB):
              "stages": {s: ({"lever": v.get("lever"), "time": v.get("time")} if v else None)
                         for s, v in stages.items()},
              "installed_step": installed_step(rpa)}
+    if r4:
+        state["round4"] = ({"decision": r4_done.get("decision"), "why": r4_done.get("why"), "time": r4_done.get("time")}
+                           if r4_done else None)
     log_f = working / RESULTS / RUN_LOG              # the end of the run log, readable in the Output as it is
     if log_f.exists():
         w.mkdir(parents=True, exist_ok=True)
@@ -987,10 +1013,15 @@ def save(working=None, budget_gb=BUDGET_GB):
 def verdict(state, rc=None):
     """The closing message: finished, or what to click for the next session."""
     stages = state.get("stages") or {}
-    lines = ["", "=" * 100, "stages: " + ", ".join(f"{s} {('done (' + str(v.get('lever') or 'ok') + ')') if v else 'not done'}"
-                                                   for s, v in stages.items())]
+    r4 = "round4" in state
+    if r4:                                           # a --round4 run: its own step, not the round-3 chain
+        d = state.get("round4")
+        lines = ["", "=" * 100, "round 4: " + (f"done ({d.get('decision')}: {d.get('why')})" if d else "not done")]
+    else:
+        lines = ["", "=" * 100, "stages: " + ", ".join(
+            f"{s} {('done (' + str(v.get('lever') or 'ok') + ')') if v else 'not done'}" for s, v in stages.items())]
     if state.get("finished"):
-        lines += ["ROUND 3 IS FINISHED.",
+        lines += [f"ROUND {4 if r4 else 3} IS FINISHED.",
                   f"Output tab of this notebook version: download {RESULTS_ZIP} and send it back."
                   + (f" {MODEL_ZIP} holds the installed model for the PC (see READ_ME_KAGGLE.txt)."
                      if (working_dir() / MODEL_ZIP).exists() else "")]

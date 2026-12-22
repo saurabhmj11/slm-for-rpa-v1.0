@@ -368,6 +368,52 @@ def test_selfcheck_on_without_a_new_model_still_makes_the_model_zip():
             assert "rpa model/sft/self_check_pairs.json" in set(z.namelist())
 
 
+def _round4_session(t, rc, round3_final, r4_stamp, install):
+    """A restored session whose run was round3_run --round4 (RUN_RC rc), round 3's final stamp there or not, round 4's
+    stamp there or not, a new model installed or not. -> (save state, the verdict text)."""
+    kit, out, man = _upload(t)
+    inp, work = _env(t)
+    shutil.copytree(out, inp / "round3-kit")
+    K.cell_check(need_gpu=False)
+    assert K.restore(K.find_kit(), K.find_previous(), work) is True
+    rpa = work / "v7" / "rpa model"
+    if round3_final:
+        prev = "start"
+        for s in K.STAGES:
+            prev = _stamp(rpa, s, f"id-{K.STAMP_AFTER[s]}" if s in K.STAMP_AFTER else prev)
+    if r4_stamp:
+        K.write_json(rpa / K.ROUND4_STAMP, {"id": "r4", "stage": "round4", "time": "2026-12-20T10:00:00",
+                                            "decision": "installed" if install else "kept the installed model",
+                                            "why": "289 and composed pass"})
+    if install:
+        _w(rpa / "nanochat_base/chatsft_checkpoints/d8/model_022500.pt", b"n" * 50, time.time())
+    _w(work / "round3_results/kaggle_run_log.txt", "log", time.time())
+    K.write_json(work / K.RUN_RC, {"rc": rc, "extra": "--round4"})
+    st = K.save(work)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        K.verdict(st, rc)
+    return st, buf.getvalue(), work
+
+
+def test_a_round4_session_is_finished_on_its_own_stamp_not_round3s_final():
+    with tempfile.TemporaryDirectory() as t:           # round 3 finished earlier; round 4 stopped for the budget
+        st, text, work = _round4_session(t, 3, True, False, False)
+        assert not st["finished"] and st["round4"] is None
+        assert "RUN AGAIN" in text and "ROUND 3 IS FINISHED" not in text
+        assert not (work / K.RESULTS_ZIP).exists()
+    with tempfile.TemporaryDirectory() as t:           # round 4 done and installed, no round-3 final at all
+        st, text, work = _round4_session(t, 0, False, True, True)
+        assert st["finished"] and st["round4"]["decision"] == "installed"
+        assert "ROUND 4 IS FINISHED" in text and "RUN AGAIN" not in text
+        assert (work / K.RESULTS_ZIP).exists() and (work / K.MODEL_ZIP).exists()
+    with tempfile.TemporaryDirectory() as t:           # a stamp but rc 3 (stopped later on): run again
+        st, text, work = _round4_session(t, 3, False, True, False)
+        assert not st["finished"] and "RUN AGAIN" in text
+    assert K.round4_run({"extra": "--hours 3 --round4"}) and not K.round4_run({"extra": "--until 3b"})
+    assert not K.round4_run({}) and not K.round4_run(None)
+
+
 def test_a_stopped_save_carries_on():
     with tempfile.TemporaryDirectory() as t:
         kit, out, man = _upload(t)
