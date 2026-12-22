@@ -9,6 +9,8 @@ script copies them over the v7 folder; the laptop keeps its own model, data and 
     python training/local/launch/build_kit.py OUT_DIR --round round3 round3_kit.zip (RUN_ROUND3.ps1, READ_ME_ROUND3.txt;
                                                                  Kaggle: PACK_FOR_KAGGLE.ps1, READ_ME_KAGGLE.txt,
                                                                  round3_kaggle.ipynb)
+    python training/local/launch/build_kit.py OUT_DIR --round round4lap round4lap_kit.zip (RUN_LAPTOP4.ps1,
+                                                                 READ_ME_LAPTOP4.txt, SETUP_PC.ps1)
 
 Only code, the action graph and the composed test requests go in: no model, no training data, no catalog, no tests' fixtures, no caches."""
 import sys, zipfile
@@ -52,7 +54,9 @@ KITS = {"2d": ("round2d_kit", ("RUN_LAUNCH.ps1", "READ_ME_FIRST.txt")),
         "round3": ("round3_kit", ("RUN_ROUND3.ps1", "READ_ME_ROUND3.txt", "SETUP_PC.ps1", "PACK_FOR_KAGGLE.ps1",
                                   "READ_ME_KAGGLE.txt", "round3_kaggle.ipynb")),
         # CPU speed test: baseline / threads / int8 / lookup / all, same-answer share, optional 289 score
-        "speed": ("speed_kit", ("RUN_SPEED.ps1", "READ_ME_SPEED.txt"))}
+        "speed": ("speed_kit", ("RUN_SPEED.ps1", "READ_ME_SPEED.txt")),
+        # round 4 on the laptop: serving old vs new, weight merges, CPU speed (laptop_round4.py); nothing trained
+        "round4lap": ("round4lap_kit", ("RUN_LAPTOP4.ps1", "READ_ME_LAPTOP4.txt", "SETUP_PC.ps1"))}
 # modules a kit's data step runs: a kit without them would fail hours into the run
 NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.py", "training/rl_setup.py", "training/local/oracle_check.py",
                  "training/dataflow_families/glue_drills.py", "training/dataflow_families/nearmiss_drills.py",
@@ -97,6 +101,13 @@ NEEDS = {"all": ["training/local/model_check.py", "training/local/make_rft_data.
                    "serving/ooa_server.py", "serving/request_split.py", "serving/step_builder.py",
                    "assistant/model_backend.py", "assistant/constrained.py", "assistant/quantize.py",
                    "eval/beginner_score.py", "eval/compose_requests.jsonl"],
+         "round4lap": ["training/local/laptop_round4.py", "training/local/merge_weights.py",
+                       "training/local/round3_suite.py", "training/local/round3_gate.py", "training/local/eval_pc.py",
+                       "training/local/gpu_shards.py", "training/local/bench_speed.py",
+                       "training/local/kaggle_round3.py", "training/local/pack_for_kaggle.py", "training/repair.py",
+                       "training/flow_refine.py", "serving/ooa_server.py", "serving/request_split.py",
+                       "assistant/model_backend.py", "assistant/constrained.py", "assistant/quantize.py",
+                       "eval/beginner_score.py", "eval/compose_requests.jsonl"],
          "rft": ["training/local/make_rft_data.py", "training/rl_setup.py", "training/local/eval_pc.py",
                  "assistant/model_backend.py", "serving/ooa_server.py", "eval/beginner_score.py"]}
 
