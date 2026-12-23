@@ -162,6 +162,17 @@ _PLAN_NUM = re.compile(r"^\s*\d+[.)]\s*")
 _THINK_KEYS = ("clear request:", "understand:", "facts:", "missing:", "steps:", "check:")   # header lines, never a loop
 
 
+def _plan_size(plan):
+    """Number of actions a plan names; a plan-lite plan is one line holding all of them."""
+    if len(plan) != 1 or not re.match(r"\s*1\. ", plan[0]) or "(ooa." in plan[0]:
+        return len(plan)
+    n = 0
+    for part in re.split(r" > (?=\d+\. )", plan[0].strip()):
+        for x in re.split(r"; |, |: ", re.sub(r"^\d+\. ", "", part)):
+            n += x.strip("() ") not in ("", "else", "else if", "on error", "finally", "case", "default")
+    return n
+
+
 class AnswerWatch:
     """Loop detector over the decoded text of a plan-first answer ("Plan: ... Flow: {...}", ooa_format.py), for loops
     that are not exact token repeats (RepetitionGuard): the model keeps writing steps with small changes, past the end
@@ -216,7 +227,7 @@ class AnswerWatch:
             if i >= 0 and (i == 0 or t[i - 1] == "\n"):
                 self.flow_at = i + len("Flow:")
                 plan = self._plan(t[:i])
-                self.plan_lines = len(plan)
+                self.plan_lines = _plan_size(plan)
                 if self.on_plan is not None and plan and self.on_plan(plan):
                     self.reason, self.kind = f"the plan has {len(plan)} lines: build the flow in parts", "plan"
                     return True

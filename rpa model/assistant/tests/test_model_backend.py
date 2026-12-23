@@ -521,6 +521,21 @@ def test_window_check_trained_vs_served():
         assert base_window(d) == 1024
 
 
+def test_plan_lite_line_counts_its_actions():
+    """A plan-lite plan is one line: the step limit must come from the actions in it, not from the one line."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "training"))
+    from sft_setup import plan_lite_line
+    step = lambda i, a, **kw: dict({"id": f"s{i}", "action": a, "args": {}}, **kw)
+    steps = [step(i, "ooa.file/copy") for i in range(8)]
+    steps.append(step(8, "core/loop", steps=[step(9, "ooa.file/move"), step(10, "ooa.email/send")]))
+    steps.append(step(11, "core/if", then=[step(12, "ooa.file/copy")], **{"else": [step(13, "ooa.file/move")]}))
+    flow = json.dumps({"steps": steps}, separators=(",", ":"))
+    for plan in (plan_lite_line(steps), "1. file/copy"):
+        w = AnswerWatch(lambda piece: piece)
+        stopped = any(w.push(c) for c in "Plan:\n" + plan + "\nFlow:\n" + flow)
+        assert stopped == (plan == "1. file/copy"), (plan, w.reason)
+
+
 if __name__ == "__main__":
     fails = skipped = 0
     for name, fn in list(globals().items()):
