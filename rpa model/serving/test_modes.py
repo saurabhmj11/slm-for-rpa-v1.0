@@ -173,6 +173,31 @@ def test_fixer_rebuilds_only_failed_parts():
     assert not res["verified"] and any("Part 3 of 3" in p for p in res["problems"]), res["problems"]
 
 
+def test_plan_lite_line_is_counted_checked_and_built_in_parts():
+    """A plan-lite plan is one line: it counts as the steps it names (long: built in parts) and its actions are
+    checked against the flow, as the lines of a full plan are."""
+    import sft_setup as T
+    lite = T.plan_lite_line(LOOP_WHOLE["steps"])
+    assert F.plan_actions([lite]) == F.actions_of(LOOP_WHOLE) and len(F.plan_lines([lite])) == 8
+    parts = F.plan_parts(F.plan_lines([lite]))
+    p1, p2, p3 = _loop_parts()
+    reqs = {F.chunk_request(parts[0]["chunk"]): p1, F.chunk_request(parts[2]["chunk"]): p3}
+
+    def answer(req, prompt, attempt):
+        if req == LOOP_REQ:
+            return plan_answer(LOOP_WHOLE, [lite])
+        return plan_answer(p2 if req.startswith("With the current file: ") else reqs[req])
+    m = BatchAware(answer)
+    res = router(m, mode="smart", step_builder="off").run(LOOP_REQ)
+    assert res["verified"] and res.get("built_in_parts") and m.batches == [1, 2, 1], (res, m.batches)
+    assert F.outline(json.loads(res["flow"])) == F.outline(LOOP_WHOLE)
+    r = router(BatchAware(answer))
+    short = dict(CSV_TO_EXCEL, steps=CSV_TO_EXCEL["steps"][:1])
+    line = [T.plan_lite_line(CSV_TO_EXCEL["steps"])]
+    flow, problems = r.verify(F.compact(short), plan=line)
+    assert flow is None and any("but no step of the flow uses it" in p for p in problems), problems
+
+
 def test_assembler_links_shared_variables():
     p1 = {"kind": "TaskBot", "id": "a", "name": "a",
           "variables": [{"name": "csv_path", "type": "String", "direction": "input"},

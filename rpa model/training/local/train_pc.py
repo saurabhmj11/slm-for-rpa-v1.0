@@ -618,6 +618,8 @@ def main(argv=None):
                     help=f"GPUs that train each chunk together (one process each, torch.distributed.run; the same "
                          f"tokens per step): a number, all, or auto = ${GPUS_ENV}, else 1. A chunk that fails on "
                          "several GPUs before its first step is trained again on one, and the run stays on one")
+    ap.add_argument("--seed", type=int, default=None, help="a new run's data seed (default: from the clock; full: 1)")
+    ap.add_argument("--run-tag", default="", help="run folder <name>-TAG: two runs of one recipe kept apart")
     ap.add_argument("--restart", action="store_true")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args(argv)
@@ -669,7 +671,8 @@ def main(argv=None):
     accum = tps // (a.seq * dbs)
 
     run_dir = rpa / "local_run" / ("measure" if a.measure else
-                                   (run_name(a.mode, a.base) + a.recipe) if a.recipe else run_name(a.mode, a.base))
+                                   (run_name(a.mode, a.base) + (a.recipe or "")
+                                    + (f"-{a.run_tag}" if a.run_tag else "")))
     state_f = run_dir / "state.json"
     if (a.restart or a.measure) and run_dir.exists() and not a.check:
         shutil.rmtree(run_dir, ignore_errors=True)
@@ -919,7 +922,8 @@ def main(argv=None):
         state = {"mode": a.mode, "base": a.base if full else None, "steps": a.steps, "chunks": a.chunks, "seq": a.seq, "device_batch": dbs,
                  "start": str(src_root), "start_step": src_step, "lr": a.lr, "smoltalk": a.smoltalk, "data": str(data),
                  "data_sig": data_sig(data), "views": views, "done": 0, "started": time.strftime("%Y-%m-%d %H:%M"),
-                 "tokenizer": str(tok), "seed": 1 if full else int(time.time()) % 100000 * 100 + 1,
+                 "tokenizer": str(tok),
+                 "seed": a.seed if a.seed is not None else 1 if full else int(time.time()) % 100000 * 100 + 1,
                  "data_order": DATA_ORDER, "data_cursor": 0, "fixes": list(T.FIXES),
                  "install_step": a.steps if full else src_step + a.steps,
                  "drive_origin": drive_id(src_root) or (local_origin(rpa) if src_root == rpa / "nanochat_base" else None),

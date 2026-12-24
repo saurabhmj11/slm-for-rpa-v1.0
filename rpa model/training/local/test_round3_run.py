@@ -341,7 +341,7 @@ class Fake:
 
     def train(self, a, rpa, watch):
         recipe = self.opt(a, "--recipe")
-        run = rpa / "local_run" / f"refine{recipe}"
+        run = rpa / "local_run" / (f"refine{recipe}" + (f"-{self.opt(a, '--run-tag')}" if "--run-tag" in a else ""))
         st_f = run / "state.json"
         chunks = int(self.opt(a, "--chunks")) if "--chunks" in a else 4
         st = json.loads(st_f.read_text(encoding="utf-8")) if st_f.exists() else None
@@ -1848,6 +1848,166 @@ def test_rft_estimate_uses_measured_times():
         b.record("suite", 60, gpus=2)
         e1 = R.rft_estimate(b, 3000, 300)
         assert abs(e1["rft_train_1200_steps"] - 30 / 500 * 1200 / 60) < 0.01 and e1["rft_suite_2_seeds"] == 2.0
+
+
+# ------------------------------------------------------------------------------------------------- --planlite-test
+PL_FULL = json.dumps({"messages": [{"role": "user", "content": "do it"}, {"role": "assistant", "content":
+    "Plan:\n1. Open the workbook (ooa.excel/open)\n2. Copy it (ooa.file/copy)\nFlow:\n" + json.dumps(
+        {"steps": [{"action": "ooa.excel/open"}, {"action": "ooa.file/copy"}]})}]}) + "\n"
+PL_BASE = "".join(PL_FULL.replace("do it", f"do it {i}") for i in range(60))
+
+
+PL_VAL = ("val_wired_jobs.jsonl", "val_split_noseq.jsonl")    # held out: every 4jobs data step rewrites them
+
+
+class PlanliteFake(Fake):
+    """The data steps write real plan rows: the 4jobs and round-4 files in the asked format, the base file through
+    make_round3_data.base_plan_lite itself."""
+    stuck = False                      # True: plan-lite off leaves the round file in plan-lite
+
+    def tool(self, a, rpa, watch):
+        script, sft = Path(a[0]).name, rpa / "train_data" / "sft_render"
+        rc = super().tool(a, rpa, watch)
+        import make_round3_data as MR
+        lite = "--plan-lite" in a
+        row = R4_LITE_ROW(PL_FULL) if lite or (self.stuck and script == "make_round3_data.py") else PL_FULL
+        if script == "make_round3_data.py" and "--stage" in a:
+            (sft / "wired_jobs_train.jsonl").write_text(row * 3, encoding="utf-8")
+            for name in PL_VAL:
+                (sft / name).write_text(row * 3, encoding="utf-8")
+            MR.base_plan_lite(sft, lite)
+            (sft / "mix_4jobs.json").write_text(json.dumps({"plan_lite": lite}), encoding="utf-8")
+        if script == "make_round4_data.py":
+            (rpa / self.opt(a, "--out") / "splitjobs_train.jsonl").write_text(row * 2, encoding="utf-8")
+        return rc
+
+
+def R4_LITE_ROW(line):
+    import sft_setup as T
+    return T.plan_lite_row(line)
+
+
+def _answers(right, fast_right):
+    rows = {f"f{i}": {"mode": "fast", "right": i < fast_right} for i in range(60)}
+    rows.update({f"u{i}": {"mode": "ultra", "right": i < right - fast_right} for i in range(229)})
+    return rows
+
+
+def _planlite_pc(t, fake_type=PlanliteFake):
+    """A v7 folder after round 4 (run for real with the fake tools), its sft_render's base file in plan-lite with the
+    backup and its held-out 4jobs files in plan-lite without one, as round 4's plan-lite data step left them."""
+    import make_round3_data as MR
+    root, kit = _round4_pc(t)
+    rpa = root / "rpa model"
+    sft = rpa / "train_data" / "sft_render"
+    r4 = _r4_fake(answers=dict(R4_ANS_GOOD, **{"round4/ref/": _answers(175, 49)}))
+    assert run(root, kit, r4, "--round4")[0] == 0
+    (sft / "core_train.jsonl").write_text(PL_BASE, encoding="utf-8")
+    MR.base_plan_lite(sft, True)
+    for name in PL_VAL:
+        (sft / name).write_text(R4_LITE_ROW(PL_FULL) * 3, encoding="utf-8")
+    fake = fake_type()
+    fake.answers = {"planlite/4one": _answers(130, 34), "planlite/lite": _answers(140, 36),
+                    "planlite/full": _answers(160, 45)}
+    return root, kit, fake
+
+
+def _r4_files(rpa):
+    r4 = rpa / "local_run" / "round3" / "round4"
+    return {p.relative_to(r4).as_posix(): p.read_bytes() for p in sorted(r4.rglob("*")) if p.is_file()}
+
+
+def _trains(calls):
+    return [c for c in calls if c[0].endswith("train_pc.py") and "--check" not in c]
+
+
+def test_planlite_two_arms_report_and_round4_untouched_and_a_second_run_does_nothing():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit, fake = _planlite_pc(t)
+        rpa = root / "rpa model"
+        before = _r4_files(rpa)
+        rc, out = run(root, kit, fake, "--planlite-test")
+        assert rc == 0, out[-3000:]
+        assert [k for k in _r4_kinds(fake.calls) if k != "check"] == [
+            "score local_run/round3/planlite/4one/suite",
+            "make_round3_data 4jobs", "make_round4_data", "train 5one", "pack",
+            "score local_run/round3/planlite/lite/suite",
+            "make_round3_data 4jobs", "make_round4_data", "train 5one", "pack",
+            "score local_run/round3/planlite/full/suite"]
+        assert all(c[c.index("--only") + 1:][:1] == ["289"] and c[c.index("--selfcheck") + 1] == "off"
+                   for c in fake.calls if c[1:2] == ["score"])
+        d4 = [c for c in fake.calls if c[0].endswith("make_round3_data.py")]
+        assert "--plan-lite" in d4[0] and "--plan-lite" not in d4[1] and all("--round4" in c for c in d4)
+        assert [c[c.index("--out") + 1] for c in fake.calls if c[0].endswith("make_round4_data.py")] == \
+            ["train_data/planlite/lite", "train_data/planlite/full"]
+        a, b = _trains(fake.calls)
+        assert [a[a.index(f) + 1] for f in ("--steps", "--chunks", "--warmup-chunks", "--seed", "--start")] == \
+            ["500", "2", "1", str(R.PL_SEED), "local_run/round3/round4/pack_ref/nanochat_base"]
+        assert "--restart" in a and "--restart" in b
+        tag = a.index("--run-tag") + 1
+        assert (a[tag], b[tag]) == ("planlite-lite", "planlite-full") and a[:tag] + a[tag + 1:] == b[:tag] + b[tag + 1:]
+        sft = rpa / "train_data" / "sft_render"
+        assert (sft / "core_train.jsonl").read_text(encoding="utf-8") == PL_BASE      # as rendered again
+        assert _r4_files(rpa) == before and R.installed_step(rpa / "nanochat_base/chatsft_checkpoints/d8") == 20000
+        rep = json.loads((Path(t) / "round3_results/planlite/report.json").read_text(encoding="utf-8"))
+        assert [rep["scores"][k]["s289"] for k in ("installed", "4one", "lite-500", "full-500")] == [175, 130, 140, 160]
+        assert rep["scores"]["full-500"]["fast"] == [45, 60] and rep["full_minus_lite"] == 20
+        assert rep["verdict"] == "full format better" and rep["installed"] is False
+        assert "verdict: full format better" in out and "45/60" in out
+        assert not any(stamps(root).values())
+        again = PlanliteFake()
+        rc, out = run(root, kit, again, "--planlite-test")
+        assert rc == 0 and again.calls == [] and "plan-lite test already done" in out
+
+
+def test_planlite_budget_stop_resumes_each_arm_on_its_own_run():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit, fake = _planlite_pc(t)
+        rpa = root / "rpa model"
+        (rpa / "local_run" / "round3" / "timings.json").unlink()
+        rc, out = run(root, kit, fake, "--planlite-test", "--hours", "3.6")
+        assert rc == 3, out[-2000:]
+        first = [k for k in _r4_kinds(fake.calls) if k != "check"]
+        assert first.count("train 5one") >= 1
+        fake2 = PlanliteFake()
+        fake2.answers = fake.answers
+        rc, out = run(root, kit, fake2, "--planlite-test")
+        assert rc == 0, out[-3000:]
+        done = fake.chunks_run + getattr(fake2, "chunks_run", [])
+        assert done == [("5one", 0), ("5one", 1)] * 2, done              # no chunk trained twice or skipped
+        assert (rpa / "local_run" / "refine5one-planlite-lite").is_dir()
+        assert (rpa / "local_run" / "refine5one-planlite-full").is_dir()
+
+
+def test_planlite_refuses_data_that_does_not_match_the_arm():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit, fake = _planlite_pc(t)
+        fake.stuck = True
+        rc, out = run(root, kit, fake, "--planlite-test")
+        assert rc == 1 and "does not hold the full data" in out and "wired_jobs_train.jsonl" in out, out[-2000:]
+        assert len(_trains(fake.calls)) == 1                              # the lite arm only
+    with tempfile.TemporaryDirectory() as t:                             # plan-lite base file without its backup
+        root, kit, fake = _planlite_pc(t)
+        (root / "rpa model/train_data/sft_render/planfull_backup/core_train.jsonl").unlink()
+        rc, out = run(root, kit, fake, "--planlite-test")
+        assert rc == 1 and "core_train.jsonl" in out and fake.calls == [], out[-2000:]
+
+
+def test_planlite_needs_round4_and_runs_alone():
+    with tempfile.TemporaryDirectory() as t:
+        root, kit = _round4_pc(t)
+        fake = PlanliteFake()
+        rc, out = run(root, kit, fake, "--planlite-test")
+        assert rc == 1 and "Run --round4 first" in out and fake.calls == []
+        rc, out = run(root, kit, fake, "--planlite-test", "--round4")
+        assert rc == 1 and fake.calls == []
+
+
+def test_planlite_verdict_rule():
+    s = lambda n, fast: {"s289": n, "fast": [fast, 61]}
+    assert R.planlite_verdict(s(140, 36), s(155, 37)) == "full format better"
+    for lite, full in ((s(140, 36), s(154, 50)), (s(140, 36), s(170, 36))):
+        assert R.planlite_verdict(lite, full) == "plan format not shown to be the cause"
 
 
 if __name__ == "__main__":

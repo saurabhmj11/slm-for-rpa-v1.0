@@ -1261,8 +1261,78 @@ def plan_items(plan):
     return items
 
 
+# a plan-lite plan (sft_setup.plan_lite_line) is one line, "1. excel/open > 2. loop files: file/copy"
+_LITE_CORE = frozenset(("agent_succeeded", "break", "comment", "continue", "delay", "exit_subflow", "goto", "if",
+                        "interrupt_scope", "label", "log", "loop", "parallel", "pause", "run_bot", "run_subflow",
+                        "session_open", "set", "set_many", "state_machine", "step", "stop", "switch", "throw", "try",
+                        "wait_until"))
+_LITE_LABELS = (("else if", "elseIf"), ("else", "else"), ("on error", "catch"), ("finally", "finally"),
+                ("case", "cases"), ("default", "default"))
+_LITE_HEAD = re.compile(r"^(?P<id>[\w.\-]+(?:/[\w.\-]+)?)(?: (?P<var>\w+))?$")
+
+
+def _split_top(text, sep):
+    """text cut at sep (a regex) wherever it is outside parentheses."""
+    out, depth, start, i, rx = [], 0, 0, 0, re.compile(sep)
+    while i < len(text):
+        depth += {"(": 1, ")": -1}.get(text[i], 0)
+        m = rx.match(text, i) if depth == 0 else None
+        if m:
+            out.append(text[start:i])
+            start = i = m.end()
+        else:
+            i += 1
+    return out + [text[start:]]
+
+
+def _lite_lines(step, depth, word, out):
+    """One plan-lite step (and its bodies) as plan lines appended to out. ValueError: not plan-lite."""
+    head, *body = _split_top(step.strip(), ": ")
+    body = ": ".join(body)
+    if head.endswith(":"):                             # a container whose bodies are all empty: "if:"
+        head = head[:-1]
+    m = _LITE_HEAD.match(head)
+    if not m or ("/" not in m.group("id") and m.group("id") not in _LITE_CORE):
+        raise ValueError(head)
+    a, var = m.group("id"), m.group("var")
+    action = "core/" + a if "/" not in a else a if "." in a.split("/")[0] else "ooa." + a
+    text = " ".join(x for x in (a.replace("/", " ").replace("_", " "), var) if x)
+    out.append("  " * depth + f"{len(out) + 1}. {word}{text} ({action})")
+    for part in _split_top(body, "; ") if body else []:
+        branch = ""
+        for label, key in _LITE_LABELS:
+            if part.startswith(label + ": ") or part == label + ":":
+                branch, part = _BRANCH_WORDS[key], part[len(label) + 2:]
+                break
+        for inner in _split_top(part, ", "):
+            inner = inner.strip()
+            if inner.startswith("(") and inner.endswith(")"):
+                inner = inner[1:-1]
+            if inner:
+                _lite_lines(inner, depth + 1, branch, out)
+                branch = ""
+
+
+def plan_lines(plan):
+    """The plan's lines, a plan-lite line expanded into one line per step (numbered and indented as plan_from_flow
+    writes them: "  2. file copy (ooa.file/copy)"). Any other plan comes back as it is."""
+    plan = list(plan or [])
+    if len(plan) != 1:
+        return plan
+    line = plan[0].strip()
+    if not line.startswith("1. "):
+        return plan
+    out = []
+    try:
+        for part in _split_top(line, r" > (?=\d+\. )"):
+            _lite_lines(re.sub(r"^\d+\. ", "", part), 0, "", out)
+    except ValueError:
+        return plan
+    return out
+
+
 def plan_actions(plan):
-    return [i["action"] for i in plan_items(plan) if i["action"]]
+    return [i["action"] for i in plan_items(plan_lines(plan)) if i["action"]]
 
 
 def plan_coverage(plan, flow, catalog=None):

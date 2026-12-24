@@ -474,6 +474,115 @@ def round4_rows(src, sft):
     return done
 
 
+# --planlite-test (Run.planlite_test): did plan-lite answers cost round 4 its score? Two short 5one runs from the
+# installed model (round 4's pack_ref), the round-4 data once with plan-lite on and once off, each scored once on the
+# 289 set. Its own folder local_run/round3/planlite and stamp; report round3_results/planlite/report.json. Nothing is
+# installed and round 4's stamp, data.json, report, packs and suites are only read.
+PL = "planlite"
+PL_ARMS = (("lite", True), ("full", False))
+PL_STEPS, PL_CHUNKS = 500, 2
+PL_SEED = 4500001                  # one data seed for both arms (train_pc --seed)
+PL_MARGIN = 15                     # full-500 must beat lite-500 by at least this many of the 289 (and in fast mode)
+PL_SCORE_MIN = 45                  # one 289 scoring on two T4s before it was measured here
+# sft_render files the data step writes itself: plan-lite on writes every plan in them as ids; other
+# files are base files (some rows kept in the old format, the originals in planfull_backup/) or other formats
+PL_ROUND_FILES = ("wired_jobs_train.jsonl", "state_train.jsonl", "grammar_split_train.jsonl", "own_fix_train.jsonl",
+                  "pairdrill_train.jsonl", "splitjobs_train.jsonl", "bookkeep_train.jsonl",
+                  "val_wired_jobs.jsonl", "val_split_noseq.jsonl")     # held out: every 4jobs data step rewrites them
+PL_SAMPLED_FILES = ("rft_train.jsonl", "jobrft_train.jsonl")     # a model's own answers: no data step rewrites them
+PL_CHECK_ROWS = 400                # rows read per file by the format check
+_PL_PLAN = re.compile(r"(?:^|\n)Plan:\n(.*?)\nFlow:\n(.*)", re.S)
+_PL_LINE = re.compile(r"1\. [\w.\-]+(?:/[\w.\-]+)?(?: \w+)?(?:$|: .*| > 2\. .*)")
+
+
+def plan_counts(path, rows=PL_CHECK_ROWS):
+    """(assistant answers with a plan, of those plan-lite) in the first `rows` rows of a rendered file. Only answers
+    plan-lite would rewrite count (sft_setup.plan_lite_answer: a Flow with steps), so a stop row's does not."""
+    n = lite = 0
+    with open(path, encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i >= rows:
+                break
+            try:
+                msgs = json.loads(line)["messages"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            for m in msgs:
+                got = _PL_PLAN.search(str(m.get("content"))) if m.get("role") == "assistant" else None
+                try:
+                    steps = got and json.loads(got.group(2)).get("steps")
+                except (ValueError, AttributeError):
+                    continue
+                if steps:
+                    n += 1
+                    lite += bool(_PL_LINE.fullmatch(got.group(1).strip()))
+    return n, lite
+
+
+def planlite_data_problems(sft, lite):
+    """Why sft_render does not hold the data of the arm being trained (plan-lite on / off); [] when it does."""
+    sft = Path(sft)
+    out = []
+    if bool((read_json(sft / "mix_4jobs.json") or {}).get("plan_lite")) != lite:
+        out.append(f"mix_4jobs.json does not say plan_lite {lite}")
+    base = read_json(sft / "planfull_backup" / "stamp.json") or {}
+    seen = 0
+    for f in sorted(sft.glob("*.jsonl")):     # synth_pattern.jsonl is a base file too
+        if f.name in PL_SAMPLED_FILES:
+            continue
+        n, got = plan_counts(f)
+        if not n:
+            continue
+        if not lite and got > 0.02 * n:
+            out.append(f"{f.name}: {got} of {n} plans are still plan-lite")
+        elif lite and f.name in PL_ROUND_FILES:
+            seen += 1
+            if got < 0.95 * n:
+                out.append(f"{f.name}: only {got} of {n} plans are plan-lite")
+        elif lite and f.name in base and got < 0.4 * n:
+            out.append(f"{f.name}: only {got} of {n} plans are plan-lite (a base file)")
+    if lite and not seen:
+        out.append("no round file with a plan-lite plan")
+    return out
+
+
+def planlite_unrestorable(sft):
+    """Base files in plan-lite now that plan-lite off could not bring back (no matching backup)."""
+    sft = Path(sft)
+    stamps = read_json(sft / "planfull_backup" / "stamp.json") or {}
+    out = []
+    for f in sorted(sft.glob("*.jsonl")):     # synth_pattern.jsonl is a base file too
+        # jobs_train is written afresh from its shards by every 4jobs data step
+        if f.name in PL_ROUND_FILES + PL_SAMPLED_FILES + ("jobs_train.jsonl",):
+            continue
+        n, got = plan_counts(f)
+        if got <= 0.02 * n:
+            continue
+        h = hashlib.sha1(f.read_bytes()).hexdigest()[:16]
+        if (stamps.get(f.name) or {}).get("out") != h or not (sft / "planfull_backup" / f.name).exists():
+            out.append(f.name)
+    return out
+
+
+def mode_scores(answers):
+    """{"s289", "n", "fast", "smart", "ultra"} of one 289 scoring's answers file (s289.json), by the mode each request
+    ran in (each mode: [right, requests]); None without the file."""
+    d = read_json(answers)
+    if not isinstance(d, dict):
+        return None
+    rows = [v for v in d.values() if isinstance(v, dict)]
+    out = {"s289": sum(bool(r.get("right")) for r in rows), "n": len(rows)}
+    for m in ("fast", "smart", "ultra"):
+        got = [r for r in rows if r.get("mode") == m]
+        out[m] = [sum(bool(r.get("right")) for r in got), len(got)]
+    return out
+
+
+def planlite_verdict(lite, full):
+    ahead = bool(lite and full and full["s289"] - lite["s289"] >= PL_MARGIN and full["fast"][0] > lite["fast"][0])
+    return "full format better" if ahead else "plan format not shown to be the cause"
+
+
 # --round4-rft (notes/ROUND4_FIX_PLAN.md 4c, 4d; Run.round4_rft): the job RFT on top of the 4one model --round4
 # trained, then RPO only when the RFT model passed. Its folder local_run/round3/round4rft (its stamp names round 4's:
 # a new 4one starts it over), its report round3_results/round4/rft_report.json. Nothing is installed: a pass is
@@ -1242,12 +1351,17 @@ class Run:
         if rc != 0:
             raise Stop(f"could not make the pack {pack} (see above)")
 
-    def train(self, where, log_name, argv, run_dir, recipe, chunks=None):
+    def train(self, where, log_name, argv, run_dir, recipe, chunks=None, key=None, share=1.0):
         """One train_pc run (its check came before). Under a budget it starts only when a chunk fits, and stops
         in the pause after a saved chunk when the next one would not fit. -> exit code."""
-        key = f"train_chunk:{recipe}"
         world = train_gpus(self.budget.gpus, run_dir, argv)
-        est = self.budget.est(key, self.budget.est1("train_chunk"), gpus=world)
+        est = self.budget.est(f"train_chunk:{recipe}", self.budget.est1("train_chunk"), gpus=world)
+        if key is None:
+            key = f"train_chunk:{recipe}"
+        elif self.budget.measured(gpu_key(key, world)) is None:      # a shorter chunk than the recipe's own
+            est *= share
+        else:
+            est = self.budget.est(key, gpus=world)
         self.budget.need(where, est + EST["pack"])
         env = {}
         if self.budget.on and not float(self.env.get("OOA_CHUNK_PAUSE") or 0):
@@ -1257,7 +1371,7 @@ class Run:
             raise BudgetStop(where)
         return rc
 
-    def train_stage(self, s, name, recipe, start_root, extra=()):
+    def train_stage(self, s, name, recipe, start_root, extra=(), tag="", key=None, share=1.0):
         d = self.stage_dir(s) / name
         done = read_json(d / "trained.json")
         if done:
@@ -1265,7 +1379,8 @@ class Run:
                 done["pack"] = self.rel(self.at(done["pack"]))
             return done
         d.mkdir(parents=True, exist_ok=True)
-        run_dir = self.rpa / "local_run" / f"refine{recipe}"
+        run_dir = self.rpa / "local_run" / (f"refine{recipe}" + (f"-{tag}" if tag else ""))
+        extra = list(extra) + (["--run-tag", tag] if tag else [])
         a = argv_train_stage(recipe, start_root, extra, allow_cpu=not self.has_gpu, no_compile=self.no_compile)
         self.need(f"{s}/{name} check", "check")
         if self.py_run(None, a + ["--check"]) != 0:
@@ -1280,7 +1395,8 @@ class Run:
         if not run_st or began == ps(s0.get("old_run")):
             a = a + ["--restart"]
         self.cool(120)
-        rc = self.train(f"{s}/{name} (recipe {recipe})", f"train_{s}_{name}.txt", a, run_dir, recipe)
+        rc = self.train(f"{s}/{name} (recipe {recipe})", f"train_{s}_{name}.txt", a, run_dir, recipe, key=key,
+                        share=share)
         for f in ("state.json", "train.log"):
             if (run_dir / f).exists():
                 self.out.mkdir(parents=True, exist_ok=True)
@@ -2591,6 +2707,120 @@ class Run:
         log("\nDONE (--round4).")
         return 0
 
+    # ---- --planlite-test: is plan-lite why round 4 lost?
+    def planlite_data(self, arm, lite):
+        """The round-4 data with plan-lite on or off in sft_render, checked file by file (kept when it is there)."""
+        d = self.stage_dir(PL) / arm
+        d.mkdir(parents=True, exist_ok=True)
+        if (d / "data.json").exists() and not planlite_data_problems(self.sft, lite):
+            return
+        rft = self.rpa / R4_RFT
+        fails, ss = rft / "failures.jsonl", rft / "state_samples.jsonl"
+        self.cool(60)
+        self.budget.need(f"{PL}/{arm} 4jobs data", self.budget.est("planlite_data4", self.budget.est1("data4r4")))
+        argv = argv_data4(self.a.workers, lite=lite, samples=self.rel(fails) if fails.exists() else None,
+                          state_samples=self.rel(ss) if ss.exists() else None, round4=True)
+        if self.py_run("data_4jobs.txt", argv, key="planlite_data4") != 0:
+            raise Stop("the 4jobs data step stopped (see above). Run this script again to continue it.")
+        out = f"train_data/{PL}/{arm}"                 # never train_data/round4: round 4's own data stays
+        r4 = argv_data_round4(lite)
+        r4[r4.index("--out") + 1] = out
+        made = []
+        if (self.rpa / r4[0]).exists():
+            self.need(f"{PL}/{arm} round-4 data", "data_r4")
+            if self.py_run("data_round4.txt", r4, key="data_r4") != 0:
+                raise Stop("the round-4 data step stopped (see above). Run this script again to continue it.")
+            made = round4_rows(self.rpa / out, self.sft)
+            shutil.rmtree(self.rpa / out, ignore_errors=True)
+        problems = planlite_data_problems(self.sft, lite)
+        if problems:
+            raise Stop(f"sft_render does not hold the {arm} data (plan-lite {'on' if lite else 'off'}), nothing is "
+                       "trained on it:\n  " + "\n  ".join(problems))
+        write_json(d / "data.json", {"plan_lite": lite, "copied": made, "time": now_s()})
+
+    def planlite_score(self, name, pack, d):
+        """One 289 scoring (the self-check off, as round 4 scores). -> its mode_scores."""
+        d = self.stage_dir(PL) / d
+        fresh = not (d / "s289.json").exists()
+        if not (d / "numbers.json").exists():
+            self.budget.need(f"{PL}/{name} score", self.budget.est("planlite_289", PL_SCORE_MIN))
+        t0 = self.budget.clock()
+        self.suite(f"{PL}_{name}", pack, d, PAIRED_REF_SETS, selfcheck=R4_SELFCHECK)
+        if fresh:
+            self.budget.record("planlite_289", (self.budget.clock() - t0) / 60)
+        got = mode_scores(d / "s289.json")
+        if not got:
+            raise Stop(f"the {name} scoring left no answers ({self.rel(d)}/s289.json)")
+        return got
+
+    def planlite_test(self):
+        """(0) the 4one model (when its pack is there) on the 289 set with the app code as it is now; (1, 2) for
+        plan-lite on, then off: the round-4 data in that format, 500 steps of recipe 5one from the installed model
+        (round 4's pack_ref; the same seed and settings, a run folder of its own), a pack, the 289 set once; (3) the
+        report and verdict. Every step is kept, so a run stopped for the budget continues. Nothing is installed."""
+        R, res, R4d = self.stage_dir(PL), self.out / PL, self.stage_dir(R4)
+        done = read_json(R / "stage_done.json")
+        if done:
+            log(f"\nplan-lite test already done ({done.get('time')}): {done.get('verdict')}; report: "
+                f"{res / 'report.json'}")
+            self.pack_results()
+            return 0
+        ref = R4d / "pack_ref"
+        if not (ref / "pack.json").exists():
+            raise Stop(f"--planlite-test starts from round 4's copy of the installed model ({self.rel(ref)}): it is "
+                       "not there. Run --round4 first (on the saved state of that run).")
+        if not all((R / arm / "trained.json").exists() for arm, _lite in PL_ARMS):
+            bad = planlite_unrestorable(self.sft)
+            if bad:
+                raise Stop("plan-lite off could not bring these base files back as rendered (no matching backup in "
+                           f"sft_render/planfull_backup): {', '.join(bad)}. Nothing was changed.")
+        R.mkdir(parents=True, exist_ok=True)
+        rows = {}
+        inst = mode_scores(R4d / "ref" / "suite" / "s289.json")
+        if inst:
+            rows["installed"] = inst
+        four = R4d / "train" / "pack"
+        if (four / "pack.json").exists():
+            self.step("plan-lite test 0/3 the 4one model on the 289 set, with the app code as it is now")
+            rows["4one"] = self.planlite_score("4one", four, "4one/suite")
+        else:
+            log(f"no {self.rel(four)}: the 4one model is not scored again")
+        for n, (arm, lite) in enumerate(PL_ARMS, 1):
+            self.step(f"plan-lite test {n}/3 plan-lite {'on' if lite else 'off'}: data, {PL_STEPS} steps, the 289 set")
+            d = R / arm
+            if not (d / "trained.json").exists():
+                self.planlite_data(arm, lite)
+            t = self.train_stage(PL, arm, R4_RECIPE, f"{self.rel(ref)}/nanochat_base",
+                                 extra=["--steps", str(PL_STEPS), "--chunks", str(PL_CHUNKS), "--warmup-chunks", "1",
+                                        "--seed", str(PL_SEED)],
+                                 tag=f"{PL}-{arm}", key=f"train_chunk:{PL}",
+                                 share=PL_STEPS / PL_CHUNKS / R4_CHUNK_STEPS)
+            if t.get("no_result"):
+                raise Stop(f"the {arm} training has no result (see its log)")
+            rows[f"{arm}-{PL_STEPS}"] = self.planlite_score(arm, self.at(t["pack"]), f"{arm}/suite")
+        lite, full = rows[f"lite-{PL_STEPS}"], rows[f"full-{PL_STEPS}"]
+        verdict = planlite_verdict(lite, full)
+        r4rep = read_json(R4d / "report.json") or {}
+        rep = {"time": now_s(), "recipe": R4_RECIPE, "steps": PL_STEPS, "chunks": PL_CHUNKS, "seed": PL_SEED,
+               "scores": rows, "installed_round4_runs": r4rep.get("ref_s289_runs"),
+               "4one_round4_runs": r4rep.get("s289_runs"), "full_minus_lite": full["s289"] - lite["s289"],
+               "full_minus_lite_fast": full["fast"][0] - lite["fast"][0], "least_margin": PL_MARGIN,
+               "verdict": verdict, "installed": False}
+        write_json(res / "report.json", rep)
+        write_json(R / "report.json", rep)
+        log(f"\n{'model':<12}{'289':>5}{'fast':>9}{'smart':>9}{'ultra':>9}")
+        for name, r in rows.items():
+            log(f"{name:<12}{r['s289']:>5}" + "".join(f"{r[m][0]}/{r[m][1]}".rjust(9) for m in
+                                                      ("fast", "smart", "ultra")))
+        if "installed" not in rows:
+            log("(no round-4 scores of the installed model here)")
+        log(f"verdict: {verdict} (full - lite: {rep['full_minus_lite']:+d} of 289, fast "
+            f"{rep['full_minus_lite_fast']:+d}); report: {res / 'report.json'}")
+        write_json(R / "stage_done.json", {"id": str(uuid.uuid4()), "stage": PL, "time": now_s(), "verdict": verdict})
+        self.pack_results()
+        log("\nDONE (--planlite-test).")
+        return 0
+
     # ---- --round4-rft: the job RFT and RPO on the 4one model (notes/ROUND4_FIX_PLAN.md 4c, 4d)
     def paired_decision(self, new, ref, where):
         """round4_decision on two suite runs each (numbers.json paths) with the paired composed in-order recall delta
@@ -2830,6 +3060,11 @@ class Run:
         self.setup()
         self.backup_and_kit()
         self.old_kit_stamps()
+        if self.a.planlite_test:
+            if self.a.round4 or self.a.round4_rft or self.a.code_check or self.a.redo:
+                raise Stop("--planlite-test is a run of its own: give it without --round4, --round4-rft, --code-check "
+                           "or --redo")
+            return self.planlite_test()
         self.redo()
         if self.a.code_check and (self.a.round4 or self.a.round4_rft):
             raise Stop("--code-check and --round4 are two separate runs: give one of them")
@@ -2895,6 +3130,9 @@ def build_parser():
     ap.add_argument("--round4-rft", action="store_true", help="after a finished --round4 (or with it): the job RFT on "
                     "the 4one model (notes/ROUND4_FIX_PLAN.md 4c; recipe 5rft) and, only when it passes the rule "
                     "against 4one, RPO (4d); report in round3_results/round4/rft_report.json; nothing is installed")
+    ap.add_argument("--planlite-test", action="store_true", help="after round 4, instead of the stages: recipe 5one "
+                    "for 500 steps with plan-lite on and off, each scored once on the 289 set (and the 4one model once "
+                    "more); nothing is installed; report in round3_results/planlite/report.json")
     ap.add_argument("--round4-rft-processes", type=int, default=R4RFT_PROCESSES, help="--round4-rft: composed "
                     "requests the 4one model answers job by job")
     ap.add_argument("--round4-rft-minutes", type=int, default=R4RFT_MINUTES, help="--round4-rft: sampling minutes in "

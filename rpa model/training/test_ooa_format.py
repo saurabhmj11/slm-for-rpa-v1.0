@@ -924,6 +924,18 @@ def test_render_chat_and_render_dataset_context_version():
         shutil.rmtree(d)
 
 
+def test_plan_lines_expands_only_a_plan_lite_line():
+    line = "1. excel/open > 2. loop files: (if: email/send; else: file/move) > 3. try: (loop rows: log); on error: log"
+    assert F.plan_lines([line]) == [
+        "1. excel open (ooa.excel/open)", "2. loop files (core/loop)", "  3. if (core/if)",
+        "    4. email send (ooa.email/send)", "    5. Otherwise: file move (ooa.file/move)", "6. try (core/try)",
+        "  7. loop rows (core/loop)", "    8. log (core/log)", "  9. On error: log (core/log)"]
+    assert F.plan_actions([line])[:2] == ["ooa.excel/open", "core/loop"]
+    for plan in (["1. Open the file (ooa.excel/open)"], ["1. Done"], ["1. Read it"], [], ["1. a (x/y)", "2. b (x/z)"],
+                 ["1. excel/open", "2. file/copy"], ["1. open -> ooa.excel/open"]):
+        assert F.plan_lines(plan) == plan, plan
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

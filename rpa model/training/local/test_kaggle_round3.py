@@ -414,6 +414,33 @@ def test_a_round4_session_is_finished_on_its_own_stamp_not_round3s_final():
     assert not K.round4_run({}) and not K.round4_run(None)
 
 
+def test_a_planlite_session_is_finished_on_its_own_stamp_only():
+    for rc, stamp, done in ((0, True, True), (3, True, False), (0, False, False), (1, False, False)):
+        with tempfile.TemporaryDirectory() as t:       # round 3 finished and round 4 done before, on every one
+            _st, _text, work = _round4_session(t, 0, True, True, False)
+            kit_dir = work / "v7" / "rpa model"
+            assert not kit_dir.exists()                # saved: restore it as the next session does
+            inp = Path(t) / "next"
+            shutil.copytree(work / K.WORK, inp / K.WORK)
+            nxt = Path(t) / "work2"
+            assert K.restore(K.find_kit(), inp / K.WORK, nxt) is True
+            rpa = nxt / "v7" / "rpa model"
+            if stamp:
+                K.write_json(rpa / K.PLANLITE_STAMP, {"id": "p", "stage": "planlite", "time": "2026-12-24T10:00:00",
+                                                      "verdict": "full format better"})
+            K.write_json(nxt / K.RUN_RC, {"rc": rc, "extra": "--planlite-test"})
+            st = K.save(nxt)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                K.verdict(st, rc)
+            text = buf.getvalue()
+            assert st["finished"] == done and "ROUND" not in text, (rc, stamp, text)
+            assert ("THE PLAN-LITE TEST IS FINISHED" in text) == done and ("RUN AGAIN" in text) == (not done)
+            assert ("done (full format better)" in text) == stamp
+            assert (nxt / K.RESULTS_ZIP).exists() == done and not (nxt / K.MODEL_ZIP).exists()
+    assert K.planlite_run({"extra": "--planlite-test"}) and not K.planlite_run({"extra": "--round4"})
+
+
 def _rft_session(t, rc, extra, r4_stamp, rft_stamp, r4_id="r4"):
     """A restored session whose run was round3_run with EXTRA extra (--round4-rft, maybe after --round4), round 4's and
     the RFT's stamps there or not. -> (save state, the verdict text, the working folder)."""

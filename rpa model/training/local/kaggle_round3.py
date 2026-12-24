@@ -74,6 +74,10 @@ ROUND4_STAMP = "local_run/round3/round4/stage_done.json"
 # --round4 in the same line) is finished on that stamp
 ROUND4RFT_FLAG = "--round4-rft"
 ROUND4RFT_STAMP = "local_run/round3/round4rft/stage_done.json"
+# round3_run --planlite-test (Run.planlite_test): an A/B test with its own stamp; a session that ran it is finished on
+# that stamp, never on round 3's or round 4's (both left behind)
+PLANLITE_FLAG = "--planlite-test"
+PLANLITE_STAMP = "local_run/round3/planlite/stage_done.json"
 SKIP_NAMES = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
 SKIP_SUFFIXES = (".pyc",)
 SESSION_HOURS = 12.0                 # Kaggle stops a session after 12 hours
@@ -340,6 +344,20 @@ def round4rft_status(rpa):
     """The round-4 RFT stamp (Run.round4_rft writes it when the RFT and RPO steps ended), or None."""
     st = read_json(Path(rpa) / ROUND4RFT_STAMP)
     return st if isinstance(st, dict) and st.get("stage") == "round4rft" else None
+
+
+def planlite_run(rc_info):
+    """True when this session's run was round3_run --planlite-test (EXTRA kept in RUN_RC)."""
+    try:
+        return PLANLITE_FLAG in shlex.split(str((rc_info or {}).get("extra") or ""))
+    except ValueError:
+        return False
+
+
+def planlite_status(rpa):
+    """The plan-lite test's stamp (Run.planlite_test writes it with its verdict), or None."""
+    st = read_json(Path(rpa) / PLANLITE_STAMP)
+    return st if isinstance(st, dict) and st.get("stage") == "planlite" else None
 
 
 def describe(stages):
@@ -945,6 +963,8 @@ def save(working=None, budget_gb=BUDGET_GB):
     r4_done = round4_status(rpa) if r4 else None
     rft = round4rft_run(rc)
     rft_done = round4rft_status(rpa) if rft else None
+    pl = planlite_run(rc)
+    pl_done = planlite_status(rpa) if pl else None
     if rft_done:                                     # the RFT stamp of the round 4 there now, never an older one's
         r4_now = round4_status(rpa)
         if not r4_now or str(rft_done.get("after")) != str(r4_now.get("id")):
@@ -953,7 +973,9 @@ def save(working=None, budget_gb=BUDGET_GB):
     # round 3's "final" (left by a finished round 3) says nothing about it. A --round4-rft session (with or without
     # --round4 before it) is finished on the RFT stamp only (one that names the current round 4's stamp: a redone
     # round 4 leaves the old RFT stamp behind until the RFT runs again) and a clean exit (an error is run again too)
-    if rft:
+    if pl:
+        finished = bool(pl_done and rc.get("rc") == 0)
+    elif rft:
         finished = bool(rft_done and rc.get("rc") == 0)
     else:
         finished = bool(r4_done and rc.get("rc") != 3) if r4 else bool(stages.get("final"))
@@ -978,7 +1000,7 @@ def save(working=None, budget_gb=BUDGET_GB):
         # installed nothing, the selfcheck gate passed on it): its setting (sft/render_report.json settings.selfcheck)
         # and frozen pair table (sft/self_check_pairs.json) must reach the PC, where the server reads them
         sc_on = not (r4 or rft) and str((stages.get("final") or {}).get("selfcheck")) == "on"
-        if installed_step(rpa) is not None and (sc_on or any(
+        if not pl and installed_step(rpa) is not None and (sc_on or any(
                 r.startswith(f"{KIT}/{RPA}/nanochat_base/chatsft_checkpoints/d8/") for r in changed)):
             model_zip(working, working / MODEL_ZIP)
     for z in (RESULTS_ZIP, MODEL_ZIP):
@@ -1007,6 +1029,8 @@ def save(working=None, budget_gb=BUDGET_GB):
     if rft:
         state["round4rft"] = ({"decision": rft_done.get("decision"), "why": rft_done.get("why"),
                                "pick": rft_done.get("pick"), "time": rft_done.get("time")} if rft_done else None)
+    if pl:
+        state["planlite"] = {"verdict": pl_done.get("verdict"), "time": pl_done.get("time")} if pl_done else None
     log_f = working / RESULTS / RUN_LOG              # the end of the run log, readable in the Output as it is
     if log_f.exists():
         w.mkdir(parents=True, exist_ok=True)
@@ -1047,7 +1071,11 @@ def verdict(state, rc=None):
     stages = state.get("stages") or {}
     r4 = "round4" in state or "round4rft" in state
     rft = "round4rft" in state
-    if r4:                                           # a --round4 / --round4-rft run: its own steps, not round 3's
+    pl = "planlite" in state
+    if pl:                                           # a --planlite-test run: its own stamp only
+        d = state.get("planlite")
+        lines = ["", "=" * 100, "plan-lite test: " + (f"done ({d.get('verdict')})" if d else "not done")]
+    elif r4:                                         # a --round4 / --round4-rft run: its own steps, not round 3's
         lines = ["", "=" * 100]
         if "round4" in state:
             d = state.get("round4")
@@ -1059,7 +1087,8 @@ def verdict(state, rc=None):
         lines = ["", "=" * 100, "stages: " + ", ".join(
             f"{s} {('done (' + str(v.get('lever') or 'ok') + ')') if v else 'not done'}" for s, v in stages.items())]
     if state.get("finished"):
-        lines += [("ROUND 4 RFT IS FINISHED." if rft else f"ROUND {4 if r4 else 3} IS FINISHED."),
+        lines += [("THE PLAN-LITE TEST IS FINISHED." if pl else "ROUND 4 RFT IS FINISHED." if rft else
+                   f"ROUND {4 if r4 else 3} IS FINISHED."),
                   f"Output tab of this notebook version: download {RESULTS_ZIP} and send it back."
                   + (f" {MODEL_ZIP} holds the installed model for the PC (see READ_ME_KAGGLE.txt)."
                      if (working_dir() / MODEL_ZIP).exists() else "")]

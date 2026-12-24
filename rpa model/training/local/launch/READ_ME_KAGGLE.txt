@@ -109,6 +109,19 @@ If the notebook says a module is missing (the PC could not download the wheels)
    (dataset page > New Version). Or verify your phone on Kaggle, turn Internet on in the notebook's right panel,
    and run again: the notebook then installs it from the internet.
 
+PLAN-LITE TEST (after round 4): did the short plan format cost round 4 its score?
+   In cell 3 of the notebook set EXTRA = "--planlite-test". Inputs: the round3-kit dataset, the newest code zip
+   dataset, and the round-4 run's newest Output (its saved state), as for any next session.
+   What it does: scores the round-4 model once more on the 289 set with the app code of the code zip; then trains
+   500 steps from the installed model twice, once with plan-lite data and once with full plans (same settings), and
+   scores each once on the 289 set. Nothing is installed and round 4's files are not changed.
+   Time: about 5 to 6 GPU hours on T4 x2 (an estimate, not measured); one session should be enough. "NOT FINISHED: RUN
+   AGAIN" works as above, with the same EXTRA.
+   Result: the last lines of the log, and planlite/report.json in round3_results.zip. "full format better" means
+   the full-plan model got at least 15 more of the 289 and more in fast mode; else "plan format not shown to be the
+   cause" (500 steps is a small test).
+   Afterwards the saved training data (sft_render) is the full-plan one.
+
 Good to know
    - Every cell can be run again; a session that already restored keeps its progress.
    - The Output of each version holds only round3_work (the state for the next session: work_state.json, a few

@@ -927,9 +927,10 @@ class Router:
         limit = p.long_plan_lines if len(F.request_clauses(request)) >= p.long_clauses else p.decompose_lines
 
         def rule(plan):
-            if can_escalate and len(plan) > p.escalate_plan_lines:
+            size = len(F.plan_lines(plan))             # a plan-lite line counts as the steps it names
+            if can_escalate and size > p.escalate_plan_lines:
                 return True
-            return len(plan) > limit and len(self.parts_of(plan)) >= 2
+            return size > limit and len(self.parts_of(plan)) >= 2
         return rule
 
     def _local(self, request, existing, tried, late, can_escalate):
@@ -957,9 +958,9 @@ class Router:
                 return {"question": ans["question"], "plan": []}
             if stop and stop.startswith("plan") and ans["plan"]:
                 plan = ans["plan"]
-                tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(plan), "plan_only": True}, g))
-                if can_escalate and len(plan) > p.escalate_plan_lines:
-                    return {"errors": ["a long process: the plan has %d lines" % len(plan)], "plan": plan}
+                tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(F.plan_lines(plan)), "plan_only": True}, g))
+                if can_escalate and len(F.plan_lines(plan)) > p.escalate_plan_lines:
+                    return {"errors": ["a long process: the plan has %d lines" % len(F.plan_lines(plan))], "plan": plan}
                 decomposed = True
                 flow, info = self._decompose(request, plan, existing, tried, late)
                 if flow is not None:
@@ -978,7 +979,7 @@ class Router:
                 tried[-1]["stop"] = stop
             if ans["plan"] and not (looped and ans["flow_text"] is None):     # a plan that loops is not a plan
                 plan = ans["plan"]
-                tried[-1]["plan_lines"] = len(plan)
+                tried[-1]["plan_lines"] = len(F.plan_lines(plan))
             if flow is not None:
                 return {"flow": flow, "notes": info, "plan": ans["plan"], "clear": clear}
             tried[-1]["preview"] = (raw or "")[:300]      # what the model wrote, so a failure can be read
@@ -995,9 +996,9 @@ class Router:
                 # answer has no flow to show: the next attempt starts afresh at a higher temperature)
                 prev = None if looped else self._previous(ans["flow_text"], request, ans["plan"], existing)
                 probs = None if looped else info
-            if plan and can_escalate and len(plan) > p.escalate_plan_lines:
+            if plan and can_escalate and len(F.plan_lines(plan)) > p.escalate_plan_lines:
                 return {"errors": errors, "plan": plan}      # a long process: the bigger model takes it
-            if not decomposed and len(plan) > p.decompose_lines and len(self.parts_of(plan)) >= 2:
+            if not decomposed and len(F.plan_lines(plan)) > p.decompose_lines and len(self.parts_of(plan)) >= 2:
                 break                                        # a long plan: build it in parts instead of retrying
         if plan and not decomposed and len(self.parts_of(plan)) >= 2 and not late():
             flow, info = self._decompose(request, plan, existing, tried, late)
@@ -1010,7 +1011,7 @@ class Router:
 
     def parts_of(self, plan):
         """How a plan is built in parts (ooa_format.plan_parts with part_lines): [{"chunk", "inside"}]."""
-        return F.plan_parts(plan, max_lines=self.policy.part_lines)
+        return F.plan_parts(F.plan_lines(plan), max_lines=self.policy.part_lines)
 
     def _decompose(self, request, plan, existing, tried, late):
         """Build a flow from its plan in parts (ooa_format.plan_parts: up to 4 plan items / part_lines lines each; a long
@@ -1215,7 +1216,7 @@ class Router:
                         asked = ans
                     continue
                 if stop and stop.startswith("plan") and ans["plan"]:
-                    tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(ans["plan"]),
+                    tried.append(gen_stats({"source": "local", "ok": True, "plan_lines": len(F.plan_lines(ans["plan"])),
                                             "plan_only": True}, g))
                     if plan_stop is None:
                         plan_stop, plan_clear = ans["plan"], ans.get("clear")
@@ -1246,8 +1247,8 @@ class Router:
                 return {"question": asked["question"], "plan": [], "clear": asked.get("clear")}
             if plan_stop is not None:
                 plan = plan_stop
-                if can_escalate and len(plan) > p.escalate_plan_lines:
-                    return {"errors": ["a long process: the plan has %d lines" % len(plan)], "plan": plan}
+                if can_escalate and len(F.plan_lines(plan)) > p.escalate_plan_lines:
+                    return {"errors": ["a long process: the plan has %d lines" % len(F.plan_lines(plan))], "plan": plan}
                 if self._plan_only:
                     return {"errors": [PLAN_ONLY], "plan": plan}
                 decomposed = True
@@ -1267,9 +1268,9 @@ class Router:
                 return {"errors": [NOT_A_TASK], "plan": plan}
             prev = None if looped else self._previous(ans["flow_text"], request, ans["plan"], existing)
             probs = None if looped else info
-            if plan and can_escalate and len(plan) > p.escalate_plan_lines:
+            if plan and can_escalate and len(F.plan_lines(plan)) > p.escalate_plan_lines:
                 return {"errors": errors, "plan": plan}
-            if p.use_parts and not decomposed and len(plan) > p.decompose_lines and len(self.parts_of(plan)) >= 2:
+            if p.use_parts and not decomposed and len(F.plan_lines(plan)) > p.decompose_lines and len(self.parts_of(plan)) >= 2:
                 break
         if p.use_parts and plan and not decomposed and len(self.parts_of(plan)) >= 2 and not late() \
                 and not self._plan_only:

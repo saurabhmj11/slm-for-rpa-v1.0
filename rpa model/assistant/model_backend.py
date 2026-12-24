@@ -229,7 +229,7 @@ class AnswerWatch:
                 plan = self._plan(t[:i])
                 self.plan_lines = _plan_size(plan)
                 if self.on_plan is not None and plan and self.on_plan(plan):
-                    self.reason, self.kind = f"the plan has {len(plan)} lines: build the flow in parts", "plan"
+                    self.reason, self.kind = f"the plan has {self.plan_lines} lines: build the flow in parts", "plan"
                     return True
                 return False
             lines = t.split("\n")
