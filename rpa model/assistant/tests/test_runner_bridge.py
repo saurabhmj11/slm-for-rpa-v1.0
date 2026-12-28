@@ -189,6 +189,46 @@ def test_events_capped():
     assert res["ok"], res
     assert len(res["events"]) == 200 and res["events"][-1]["type"] == "run.finished"
 
+def test_effects_lists_what_a_flow_deletes_sends_and_changes():
+    from runner_bridge import effects, flow_id
+    steps = [{"id": "s1", "action": "ooa.excel/read_range", "args": {"path": "a.xlsx"}},
+             {"id": "s2", "action": "ooa.datatable/remove_columns", "args": {}},        # in memory
+             {"id": "s3", "action": "core/loop", "args": {}, "children": [
+                 {"id": "s4", "action": "ooa.email/send", "args": {"to": "a@example.com"}},
+                 {"id": "s5", "action": "ooa.file/delete", "args": {"path": "old.txt"}}]},
+             {"id": "s6", "action": "ooa.csv/write", "args": {"path": "out.csv"}},
+             {"id": "s7", "action": "ooa.rest/request", "args": {"url": "https://example.com"}},
+             {"id": "s8", "action": "core/run_bot", "args": {}}]
+    flow = {"steps": steps}
+    assert [(e["step"], e["kind"]) for e in effects(flow)] == [
+        ("s4", "sends"), ("s5", "deletes"), ("s6", "changes"), ("s7", "may change something"),
+        ("s8", "runs another bot")]
+    assert effects(flow)[0]["target"] == "a@example.com"
+    assert flow_id(flow) != flow_id({"steps": steps[:-1]})
+
+
+def test_effects_and_steps_see_every_block():
+    """A step inside any block (switch, state machine, sub-flow, error handler) is found."""
+    from runner_bridge import effects, flow_id, walk_flow, is_risky
+    d = {"id": "d", "action": "ooa.file/delete", "args": {"path": "keep.txt"}}
+    for flow in ({"steps": [{"action": "core/switch", "cases": [{"values": ["a"], "children": [d]}]}]},
+                 {"steps": [{"action": "core/switch", "default": [d]}]},
+                 {"steps": [], "subflows": [{"name": "x", "steps": [d]}]},
+                 {"steps": [], "onError": {"steps": [d]}},
+                 {"steps": [{"action": "core/state_machine", "states": [{"transitions": [{"steps": [d]}]}]}]},
+                 {"steps": [{"action": "core/interrupt_scope", "handlers": [{"children": [d]}]}]},
+                 {"steps": [{"action": "core/if", "else": [d]}]}):
+        assert [e["kind"] for e in effects(flow)] == ["deletes"], flow
+        assert any(s["action"] == "ooa.file/delete" and where for _n, where, s in walk_flow(flow)), flow
+    kinds = lambda action, **args: [e["kind"] for e in effects({"steps": [{"action": action, "args": args}]})]
+    assert kinds("ooa.file/zip", delete_originals=True) == ["deletes"]
+    assert kinds("ooa.excel/close", save=True) == ["changes"] and kinds("ooa.excel/close") == []
+    assert kinds("ooa.json/end_session", save_to="o.json") == ["changes"]
+    assert kinds("ooa.excel/protect_workbook") == ["may change something"]
+    assert kinds("ooa.github/close_issue") == ["may change something"]
+    assert is_risky("ooa.excel/close", {"save": True}) and not is_risky("ooa.excel/close", {"save": False})
+    assert flow_id({"a": 2.0}) == flow_id({"a": 2})
+
 
 if __name__ == "__main__":
     failed = 0

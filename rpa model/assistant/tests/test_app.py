@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 ASSISTANT = HERE.parent
 sys.path.insert(0, str(ASSISTANT))
 import app as A  # noqa: E402
+from runner_bridge import flow_id  # noqa: E402
 
 REPO = ASSISTANT.parent.parent
 PLATFORM = os.environ.get("OOA_PLATFORM") or str(
@@ -192,11 +193,11 @@ def test_can_run_and_run():
     sandbox = Path(STATE["tmp"]) / "sandbox"
     (sandbox / "docs").mkdir(parents=True, exist_ok=True)
     (sandbox / "docs" / "a.txt").write_text("hi")
-    st, r = call("POST", "/api/run", {"flow": STATE["flow"], "inputs": {"folder": "docs"}})
+    st, r = call("POST", "/api/run", {"flow": STATE["flow"], "inputs": {"folder": "docs"}, "confirm_id": flow_id(STATE["flow"])})
     assert st == 200 and "ok" in r
     if cr["ok"] and STATE["app"].runner.available:
         assert r["ok"] is True, r
-    st, r = call("POST", "/api/run", {"flow": STATE["flow"], "inputs": {"folder": "../.."}})
+    st, r = call("POST", "/api/run", {"flow": STATE["flow"], "inputs": {"folder": "../.."}, "confirm_id": flow_id(STATE["flow"])})
     assert st == 200 and r["ok"] is False      # path guard refuses escapes
     assert call("POST", "/api/run", {"flow": STATE["flow"], "inputs": [1]})[0] == 400
     assert call("POST", "/api/can_run", {})[0] == 400
@@ -281,10 +282,23 @@ DELETE_FLOW = {"kind": "TaskBot", "id": "t", "name": "t", "variables": [],
                "steps": [{"id": "s1", "action": "ooa.file/delete", "args": {"path": "keep.txt"}}]}
 
 
+def test_run_needs_the_confirmed_flow():
+    """A flow runs only with the fingerprint of exactly the flow the confirm screen showed."""
+    keep = _sandbox_file("keep.txt", "x")
+    for confirm in (None, "", flow_id({"kind": "TaskBot"})):
+        st, r = call("POST", "/api/run", {"flow": DELETE_FLOW, "inputs": {}, "confirm_id": confirm,
+                                          "allow_risky": True})
+        assert st == 200 and r["ok"] is False and "confirmed" in r["refused"], (confirm, r)
+        assert keep.exists()
+    st, cr = call("POST", "/api/can_run", {"flow": DELETE_FLOW})
+    assert st == 200 and cr["confirm_id"] == flow_id(DELETE_FLOW) and cr["steps"]
+    assert [e["kind"] for e in cr["effects"]] == ["deletes"], cr["effects"]
+
+
 def test_other_sites_cannot_post():
     """Fix: a web page on another site sent a no-preflight text/plain POST to /api/run and the flow ran."""
     keep = _sandbox_file("keep.txt", "x")
-    body = {"flow": DELETE_FLOW, "inputs": {}, "allow_risky": True}
+    body = {"flow": DELETE_FLOW, "inputs": {}, "confirm_id": flow_id(DELETE_FLOW), "allow_risky": True}
     for hdr in ({"Content-Type": "text/plain"},                           # CORS "simple" request
                 {A.CSRF_HEADER: None},                                   # no custom header
                 {"Origin": "https://evil.example"},                      # another site
@@ -305,11 +319,11 @@ def test_allow_risky_must_be_true():
     """Fix: allow_risky was parsed with bool(), so the string "false" allowed a delete."""
     keep = _sandbox_file("keep.txt", "x")
     for v in ("false", "0", "no", 1, None):
-        st, r = call("POST", "/api/run", {"flow": DELETE_FLOW, "inputs": {}, "allow_risky": v})
+        st, r = call("POST", "/api/run", {"flow": DELETE_FLOW, "inputs": {}, "confirm_id": flow_id(DELETE_FLOW), "allow_risky": v})
         assert st == 200 and r["ok"] is False, (v, r)
         assert keep.exists(), v
     if STATE["app"].runner.available:
-        st, r = call("POST", "/api/run", {"flow": DELETE_FLOW, "inputs": {}, "allow_risky": True})
+        st, r = call("POST", "/api/run", {"flow": DELETE_FLOW, "inputs": {}, "confirm_id": flow_id(DELETE_FLOW), "allow_risky": True})
         assert st == 200 and r["ok"] is True and not keep.exists(), r
 
 

@@ -38,7 +38,12 @@ EXPLANATION = {
         {"id": "s3", "depth": 1, "action": "ooa.file/delete", "title": "File -> Delete a very long action title that wraps",
          "what": "Step 3 (inside the loop): Delete a file.", "args": [{"name": "path", "value": "old.txt", "meaning": ""}],
          "outs": [], "known": False, "block": "loop"}]}
-CAN_RUN = {"ok": True, "unsupported": [], "risky": ["ooa.file/delete"], "problems": [],
+CAN_RUN = {"ok": True, "confirm_id": "abc123",
+           "steps": [{"depth": 0, "where": "", "action": "core/loop", "title": "Core -> Loop", "off": False, "args": []},
+                     {"depth": 1, "where": "only if an error happens", "action": "ooa.file/delete",
+                      "title": "File -> Delete", "off": False, "args": [["path", "old.txt"]]}],
+           "starts_with": [["rows", "5"]],
+           "effects": [{"step": "s3", "action": "ooa.file/delete", "kind": "deletes", "target": "old.txt"}], "unsupported": [], "risky": ["ooa.file/delete"], "problems": [],
            "inputs": [{"name": "csv_path", "type": "String", "required": True, "default": None, "description": "CSV file"},
                       {"name": "rows", "type": "Number", "required": False, "default": 5, "description": ""}]}
 CARD = {"id": "ooa.csv/read", "name": "Read to table", "toolkit": "CSV/TXT", "toolkit_id": "ooa.csv", "kind": "action",
@@ -201,7 +206,7 @@ def drive(browser, base, width):
     page.click("#build-chips button:has-text('CSV')")   # the stub verifies requests that mention CSV
     page.click("#build-btn")
     page.wait_for_selector("#build-result ol.steps", timeout=10000)
-    assert "Verified" in page.inner_text("#build-result .box.ok")
+    assert "Passed the format check" in page.inner_text("#build-result .box.ok")
     assert "Attempt 1: passed the checker; stopped at the natural end, 280 tokens" in page.text_content("#build-result")
     lis = page.query_selector_all("#build-result ol.steps > li")
     assert len(lis) == 3
@@ -230,13 +235,20 @@ def drive(browser, base, width):
     assert page.is_disabled("#run-btn"), "risky flow: Run disabled until confirmed"
     assert page.input_value("#run-in-1") == "5"
     page.fill("#run-in-0", "data.csv")
+    assert "deletes" in page.inner_text("#review-effects") and "old.txt" in page.inner_text("#review-effects")
+    assert page.inner_text("#review-request").strip()
     page.check("#run-allow-risky")
+    assert page.is_disabled("#run-btn"), "the steps must be confirmed too"
+    page.check("#run-confirm")
     assert page.is_enabled("#run-btn")
+    check_layout(page, f"confirm@{w}", f"confirm_{w}")
     page.click("#run-btn")
     page.wait_for_selector("#run-result .box.ok")
     run = last_post("/api/run")
     assert run["inputs"] == {"csv_path": "data.csv", "rows": 5} and run["allow_risky"] is True and run["flow"] == FLOW, run
     assert "out/report.xlsx" in page.inner_text("#run-result")
+    assert run["confirm_id"] == "abc123"
+    assert not page.is_checked("#run-confirm") and page.is_disabled("#run-btn"), "one confirmation is one run"
     page.click("#run-explain")
     page.wait_for_selector("#run-explanation ol.steps")
     assert "has not been checked" in page.inner_text("#explain-unchecked")

@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "serving"))
 sys.path.insert(0, str(ROOT / "training"))
 
 from knowledge import Knowledge              # noqa: E402
-from runner_bridge import RunnerBridge       # noqa: E402
+from runner_bridge import RunnerBridge, effects, flow_id, walk_flow       # noqa: E402
 from ooa_server import (Router, Policy, chat_completion, cached_reply, forget_feedback, quick_reply, openai_error, feedback_row, make_cloud,  # noqa: E402
                         MODEL_ID, call_generate, models_list, MODE_NAMES, MODE_HEADER)
 import ooa_reward                            # noqa: E402
@@ -333,7 +333,7 @@ class Assistant:
                "agents": res.get("agents", [])}
         if flow is not None:
             out["explanation"] = self.knowledge.explain_flow(flow)
-            out["can_run"] = self.runner.can_run(flow)
+            out["can_run"] = self.can_run(flow)
         return out
 
     def ask(self, body):
@@ -344,11 +344,35 @@ class Assistant:
                 "note": "The catalog matches are the source of truth; the model's answer can be wrong."}
 
     # ------------------------------------------------------------------ run
+    def can_run(self, flow):
+        """What the confirm-before-running screen shows: the runner's check, the steps in plain words, what the flow
+        deletes, sends or changes, and the fingerprint a run of it must send back."""
+        steps = []
+        for depth, where, step in walk_flow(flow):
+            action = step["action"]
+            entry = self.knowledge.by_id.get(action)
+            args = step.get("args") if isinstance(step.get("args"), dict) else {}
+            steps.append({"depth": depth, "where": where, "action": action, "off": step.get("disabled") is True,
+                          "title": self.knowledge._label(entry) if entry else action,
+                          # every value in full: a hidden CC or the end of a long path is what must be seen
+                          "args": [[str(k), v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)]
+                                   for k, v in args.items()]})
+        starts = [[str(v.get("name")), v["default"] if isinstance(v["default"], str)
+                   else json.dumps(v["default"], ensure_ascii=False)]
+                  for v in (flow.get("variables") if isinstance(flow.get("variables"), list) else [])
+                  if isinstance(v, dict) and v.get("default") not in (None, "")]
+        return dict(self.runner.can_run(flow), effects=effects(flow), steps=steps, starts_with=starts,
+                    confirm_id=flow_id(flow))
+
     def run(self, body):
         flow = _flow(body, "flow")
         inputs = body.get("inputs") or {}
         if not isinstance(inputs, dict):
             raise ApiError(400, "inputs must be an object")
+        if body.get("confirm_id") != flow_id(flow):
+            why = "you have not confirmed this flow: check it, read the steps and confirm them first"
+            return {"ok": False, "outputs": {}, "events": [], "error": why, "refused": why, "seconds": 0.0,
+                    "files": []}
         return self.runner.run(flow, inputs, allow_risky=body.get("allow_risky") is True)
 
     # ------------------------------------------------------------------ feedback / progress / export
@@ -637,7 +661,7 @@ def make_handler(app: Assistant, token: str | None = None, allowed_hosts=()):
                 "/api/explain": lambda b: app.knowledge.explain_flow(_flow(b, "flow")),
                 "/api/ask": app.ask,
                 "/api/quiz/check": self._check_quiz,
-                "/api/can_run": lambda b: app.runner.can_run(_flow(b, "flow")),
+                "/api/can_run": lambda b: app.can_run(_flow(b, "flow")),
                 "/api/run": app.run,
                 "/api/feedback": app.feedback,
                 "/api/export": lambda b: app.export(),

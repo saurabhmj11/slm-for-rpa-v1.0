@@ -297,9 +297,10 @@
       <div id="run-check-result" aria-live="polite"></div>
     </div>
     <div class="card" id="run-form-card" hidden>
-      <h2>Inputs</h2>
+      <h2>Check before running</h2>
       <form id="run-form" novalidate>
         <div id="run-inputs"></div>
+        <div id="run-review"></div>
         <div id="run-risky"></div>
         <div class="row"><button type="submit" id="run-btn" disabled>Run</button>
           <span id="run-progress" class="muted" hidden><span class="spinner" aria-hidden="true"></span>Running...</span></div>
@@ -582,7 +583,8 @@
     const secs = typeof d.seconds === "number" ? " in " + d.seconds.toFixed(1) + " s" : "";
     if (d.verified && d.flow) {
       const ok = el("div", { class: "box ok" },
-        el("strong", { text: "Verified." }), " The flow passed the checker" + secs + ".");
+        el("strong", { text: "Passed the format check" + secs + "." }),
+        " This does not mean it does what you asked: read the steps below before you run it.");
       const repairs = Array.isArray(d.repairs) ? d.repairs : [];
       if (repairs.length) {
         ok.append(el("details", null,
@@ -645,7 +647,7 @@
         runBox.append(el("p", { class: "small", text: "The local runner supports every step of this flow." +
           (cr.risky && cr.risky.length ? " Some actions are risky and need your confirmation." : "") }));
         runBox.append(el("div", { class: "row" }, el("button", {
-          type: "button", id: "try-run", text: "Try running it", onclick: () => openRun(d.flow, cr)
+          type: "button", id: "try-run", text: "Review and run", onclick: () => openRun(d.flow, cr)
         })));
       } else if (cr) {
         const why = [];
@@ -871,7 +873,9 @@
   const runFlow = $("#run-flow"), runBtn = $("#run-btn");
   let runState = null;   // { flow, check }
 
+  let checkSeq = 0;
   function invalidateRun() {
+    checkSeq++;
     if (runState) {
       runState = null;
       runBtn.disabled = true;
@@ -880,12 +884,19 @@
     }
   }
   runFlow.addEventListener("input", invalidateRun);
+  // a changed input (another file, folder or address) needs a new confirmation
+  $("#run-inputs").addEventListener("input", () => {
+    const ok = $("#run-confirm");
+    if (ok) ok.checked = false;
+    updateRunButton();
+  });
 
   $("#run-use-built").addEventListener("click", () => {
     if (lastBuild && lastBuild.data.verified && lastBuild.data.flow) openRun(lastBuild.data.flow, lastBuild.data.can_run);
   });
 
   function openRun(flow, check) {
+    checkSeq++;
     selectTab("run");
     runFlow.value = pretty(flow);
     clear($("#run-result"));
@@ -898,9 +909,14 @@
     const box = $("#run-check-result");
     let flow;
     try { flow = parseFlow(runFlow.value); } catch (err) { show(box, errorBox(err.message)); return; }
+    const mine = ++checkSeq;
     await busy([$("#run-check"), runBtn], box, async () => {
-      try { renderCheck(flow, await api("POST", "/api/can_run", { flow })); } catch (err) { show(box, errorBox(err.message)); }
+      try {
+        const res = await api("POST", "/api/can_run", { flow });
+        if (mine === checkSeq) renderCheck(flow, res);      // not when the flow changed while it was checked
+      } catch (err) { show(box, errorBox(err.message)); }
     });
+    updateRunButton();                                      // busy() put the button back as it was before
   });
 
   $("#run-explain").addEventListener("click", async () => {
@@ -921,6 +937,47 @@
   const isNumberType = t => /^(number|integer|int|float|double|decimal|long)$/i.test(t || "");
   const isBoolType = t => /^bool(ean)?$/i.test(t || "");
   const isJsonType = t => /(list|table|dict|object|json|array|map|record)/i.test(t || "");
+
+  // the flow runs only after the user has seen its steps and effects and ticked the box
+  function updateRunButton() {
+    const ok = $("#run-confirm"), risky = $("#run-allow-risky");
+    runBtn.disabled = !(runState && runState.check.ok && ok && ok.checked && (!risky || risky.checked));
+  }
+
+  function renderReview(flow, c) {
+    const built = lastBuild && lastBuild.data.flow && JSON.stringify(lastBuild.data.flow) === JSON.stringify(flow)
+      ? lastBuild : null;
+    const out = [];
+    if (built) {
+      out.push(el("h3", { text: "You asked" }), el("p", { id: "review-request", text: built.request }));
+      const warns = Array.isArray(built.data.warnings) ? built.data.warnings : [];
+      if (warns.length) out.push(el("div", { class: "box warn", role: "alert" }, el("strong", { text: "Look at these:" }),
+        el("ul", null, warns.map(w => el("li", { text: asText(w) })))));
+    }
+    const steps = Array.isArray(c.steps) ? c.steps : [];
+    out.push(el("h3", { text: "What will happen" }), el("ol", { id: "review-steps", class: "steps" }, steps.map(st => {
+      const li = el("li", null, el("strong", { text: st.title || st.action }),
+        st.where ? el("span", { class: "badge warn", text: st.where }) : null,
+        st.off ? el("span", { class: "badge", text: "switched off" }) : null,
+        el("ul", { class: "kv" }, (st.args || []).map(a => el("li", null, el("code", { text: a[0] }), " = ",
+          el("code", { text: a[1] })))));
+      li.style.marginLeft = (Math.max(0, Math.min(8, Number(st.depth) || 0)) * 1.1) + "rem";
+      return li;
+    })));
+    const starts = Array.isArray(c.starts_with) ? c.starts_with : [];
+    if (starts.length) out.push(el("h3", { text: "Values the flow starts with" }), el("ul", { class: "kv" },
+      starts.map(v => el("li", null, el("code", { text: v[0] }), " = ", el("code", { text: v[1] })))));
+    const eff = Array.isArray(c.effects) ? c.effects : [];
+    out.push(el("div", { id: "review-effects", class: eff.length ? "box warn" : "box" },
+      el("strong", { text: eff.length ? "This flow changes things:" : "No step that deletes, sends or changes files was found." }),
+      eff.length ? el("ul", null, eff.map(e => el("li", null, e.kind + ": ", el("code", { text: e.action }),
+        e.target ? " \u2192 " : "", e.target ? el("code", { text: e.target }) : null))) : null));
+    const cb = el("input", { type: "checkbox", id: "run-confirm" });
+    cb.addEventListener("change", updateRunButton);
+    out.push(el("label", { class: "inline", for: "run-confirm" }, cb,
+      built ? "I read the steps and they match what I asked." : "I read the steps and want them to run."));
+    show($("#run-review"), out);
+  }
 
   function renderCheck(flow, c) {
     const box = $("#run-check-result");
@@ -954,21 +1011,21 @@
         v.description ? el("p", { class: "small muted", id: id + "-d", text: v.description }) : null);
     }) : el("p", { class: "small muted", text: "This flow has no inputs." }));
 
+    renderReview(flow, c);
     const risky = Array.isArray(c.risky) ? c.risky : [];
     const riskyBox = $("#run-risky");
     if (risky.length) {
       const cb = el("input", { type: "checkbox", id: "run-allow-risky" });
-      cb.addEventListener("change", () => { runBtn.disabled = !cb.checked; });
+      cb.addEventListener("change", updateRunButton);
       show(riskyBox, el("div", { class: "box warn" },
         el("strong", { text: "Risky actions: " }), "this flow uses actions that can delete or overwrite files, " +
           "call the network or start other bots.",
         el("ul", null, risky.map(a => el("li", null, el("code", { text: a })))),
         el("label", { class: "inline", for: "run-allow-risky" }, cb, "I understand and allow these actions for this run.")));
-      runBtn.disabled = true;
     } else {
       clear(riskyBox);
-      runBtn.disabled = false;
     }
+    updateRunButton();
   }
 
   function collectInputs() {
@@ -998,6 +1055,8 @@
     e.preventDefault();
     const box = $("#run-result");
     if (!runState || !runState.check.ok) { show(box, errorBox("check the flow first")); return; }
+    const seen = $("#run-confirm");
+    if (!seen || !seen.checked) { show(box, errorBox("read the steps and tick the box first")); return; }
     let inputs;
     try { inputs = collectInputs(); } catch (err) { show(box, errorBox(err.message)); return; }
     const cb = $("#run-allow-risky");
@@ -1008,11 +1067,18 @@
     try {
       await busy([runBtn, $("#run-check")], box, async () => {
         try {
-          const r = await api("POST", "/api/run", { flow: runState.flow, inputs, allow_risky: allow });
+          const r = await api("POST", "/api/run", { flow: runState.flow, inputs, allow_risky: allow,
+            confirm_id: runState.check.confirm_id });
           renderRunResult(r);
         } catch (err) { show(box, errorBox(err.message)); }
       });
-    } finally { prog.hidden = true; }
+    } finally {
+      prog.hidden = true;
+      // one confirmation is one run: running again would repeat the writes and sends
+      const ok = $("#run-confirm");
+      if (ok) ok.checked = false;
+      updateRunButton();
+    }
   });
 
   function renderRunResult(r) {

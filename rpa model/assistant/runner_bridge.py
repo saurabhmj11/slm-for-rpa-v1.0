@@ -31,6 +31,7 @@ risky actions (network, AI, other bots) are only gated by the user's confirmatio
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -53,7 +54,9 @@ RISKY = {
     "ooa.agents/run_agent",
 }
 # action id -> arg name: risky only when that arg is given and not literally false (overwrite-type behaviour)
-RISKY_WHEN_ARG = {"ooa.file/copy": "overwrite", "ooa.excel/add_sheet": "replace"}
+RISKY_WHEN_ARG = {"ooa.file/copy": "overwrite", "ooa.excel/add_sheet": "replace", "ooa.excel/close": "save",
+                  "ooa.file/zip": "delete_originals", "ooa.file/from_base64": "overwrite",
+                  "ooa.file/get_from_command_center": "overwrite"}
 
 MAX_EVENTS = 200
 _HEAD_EVENTS = 190          # events kept from the start of a run; the rest of MAX_EVENTS come from its end
@@ -77,19 +80,86 @@ def _list(x):
     return x if isinstance(x, list) else []
 
 
-def _walk(steps):
-    for s in _list(steps):
-        if not isinstance(s, dict):
+# What a step does outside the flow, for the confirm-before-running screen. Judged from the action's name, so it can
+# miss an effect: the screen says "no such step was found", never "nothing changes".
+_IN_MEMORY = {"ooa.datatable", "ooa.string", "ooa.json"}
+_VERBS = (("deletes", {"delete", "remove", "clear", "drop", "empty", "truncate", "terminate", "stop", "kill", "shut"}),
+          ("sends", {"send", "reply", "forward", "post", "publish"}),
+          ("changes", {"write", "save", "append", "create", "move", "rename", "copy", "add", "update", "insert", "set",
+                       "export", "zip", "unzip", "download", "upload", "replace", "execute", "format", "merge",
+                       "split"}))
+# anything else counts as "may change something" unless its name says it only reads
+_READS = {"read", "get", "list", "find", "search", "count", "exists", "is", "has"}
+_SESSION = {"open", "close", "connect", "disconnect", "end_session"}
+# inputs that make an otherwise harmless action write or delete
+_WRITE_ARGS = ("save", "save_to", "overwrite", "create", "apply_in_file", "hide_rows", "delete_originals")
+_TARGET_KEYS = ("to", "path", "target", "destination", "folder", "file", "url", "recipient", "table", "query")
+# how a step list under this key is reached ("children": as its parent)
+_WHERE = {"else": "only if the condition is false", "elseIf": "in an 'else if' branch",
+          "catch": "only if an error happens", "finally": "always, at the end", "cases": "in one case of a switch",
+          "default": "when no case matches", "onError": "only if the flow fails", "subflows": "in a sub-flow",
+          "states": "in a state", "transitions": "on a change of state", "handlers": "when a handler triggers"}
+
+
+def walk_flow(node, depth=0, where=""):
+    """(depth, how it is reached, step) for every step anywhere in a flow: any object with an action, under whatever
+    key, so a new kind of block can never hide a step from the confirm screen or the risky check."""
+    if isinstance(node, list):
+        for x in node:
+            yield from walk_flow(x, depth, where)
+        return
+    if not isinstance(node, dict):
+        return
+    if isinstance(node.get("action"), str):
+        yield depth, where, node
+        depth += 1
+    for key, val in node.items():
+        if key not in ("args", "out", "variables") and isinstance(val, (dict, list)):
+            yield from walk_flow(val, depth, _WHERE.get(key, where))
+
+
+def _given(v):
+    return v not in (None, "", False) and str(v).lower() not in ("false", "no", "0")
+
+
+def effects(flow: dict) -> list[dict]:
+    """[{step, action, kind, target}] for the steps that delete, send, change or use something outside the flow."""
+    out = []
+    for _depth, _where, s in walk_flow(flow):
+        action = s["action"]
+        pid, _, name = action.partition("/")
+        args = s.get("args") if isinstance(s.get("args"), dict) else {}
+        words = set(name.lower().split("_"))
+        flags = {k for k in _WRITE_ARGS if _given(args.get(k))}
+        if pid == "core":
+            kind = "runs another bot" if name == "run_bot" else None
+        else:
+            kind = next((k for k, verbs in _VERBS if words & verbs), None)
+            if "delete_originals" in flags:
+                kind = "deletes"
+            if pid in _IN_MEMORY and not words & {"write", "save", "export"}:
+                kind = None
+            if kind is None and flags:
+                kind = "changes"
+            elif kind is None and pid not in _IN_MEMORY and name not in _SESSION \
+                    and name.split("_")[0] not in _READS:
+                kind = "may change something"
+        if not kind:
             continue
-        yield s
-        for key in ("children", "else", "finally"):
-            yield from _walk(s.get(key))
-        for b in _list(s.get("elseIf")):
-            if isinstance(b, dict):
-                yield from _walk(b.get("children"))
-        for c in _list(s.get("catch")):
-            if isinstance(c, dict):
-                yield from _walk(c.get("children"))
+        target = next((str(args[k]) for k in _TARGET_KEYS if args.get(k) not in (None, "")), "")
+        out.append({"step": s.get("id"), "action": action, "kind": kind, "target": target})
+    return out
+
+
+def flow_id(flow: dict) -> str:
+    """A fingerprint of exactly this flow: the run must name the one the user was shown."""
+    def plain(x):                       # a browser sends 2.0 back as 2
+        if isinstance(x, dict):
+            return {k: plain(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [plain(v) for v in x]
+        return int(x) if isinstance(x, float) and x.is_integer() else x
+    return hashlib.sha256(json.dumps(plain(flow), sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
 def _strings(value):
@@ -179,7 +249,7 @@ class RunnerBridge:
                     msg = path_problem(s, self.sandbox, str(v.get("name", "")))
                     if msg:
                         out.append(f"variable {v.get('name')}: {msg}")
-        for step in _walk(flow.get("steps")):
+        for _depth, _where, step in walk_flow(flow):
             args = step.get("args") if isinstance(step.get("args"), dict) else {}
             for k, val in args.items():
                 for s in _strings(val):
@@ -206,12 +276,12 @@ class RunnerBridge:
             res["problems"].append(f"The local reference runner is not available ({self.unavailable_reason}).")
             return res
         unsupported_steps = set()
-        for step in _walk(flow.get("steps")):
+        for _depth, _where, step in walk_flow(flow):
             act = step.get("action")
             if not isinstance(act, str):
                 continue
             if act not in self._supported:
-                unsupported_steps.add(step.get("id"))
+                unsupported_steps.add(str(step.get("id")))
                 if act not in res["unsupported"]:
                     res["unsupported"].append(act)
             elif is_risky(act, step.get("args")) and act not in res["risky"]:
@@ -221,7 +291,7 @@ class RunnerBridge:
         except Exception as e:
             problems = [{"stepId": None, "message": f"Validation crashed: {e}"}]
         for p in problems:
-            if p.get("stepId") in unsupported_steps and p.get("path") == "action":
+            if str(p.get("stepId")) in unsupported_steps and p.get("path") == "action":
                 continue        # already reported as unsupported
             where = f"step {p['stepId']}: " if p.get("stepId") else (f"{p['path']}: " if p.get("path") else "")
             fix = f" (fix: {p['suggestedFix']})" if p.get("suggestedFix") else ""
