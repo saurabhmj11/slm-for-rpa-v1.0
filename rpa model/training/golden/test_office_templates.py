@@ -13,7 +13,8 @@ import verify_gold as V
 import extract_requests as X
 import ooa_reward as R
 
-ROWS = C.read_jsonl(I.FOLDER / "flows.jsonl")
+FOLDERS = [I.FOLDER, I.FOLDER.with_name("human_check2")]
+ROWS = [r for folder in FOLDERS for r in C.read_jsonl(folder / "flows.jsonl")]
 MATCHED = [r for r in ROWS if T.matches(r["request"])]
 DRAFTED = [r for r in ROWS if r.get("candidate_source") == B.TEMPLATE_SOURCE]
 
@@ -71,11 +72,13 @@ def test_every_reviewed_family_has_a_note(family):
 
 
 def test_yes_on_a_copy_of_the_sheet_is_imported(tmp_path):
+    folder = I.FOLDER          # the second sheet has no draft to say yes to
     assert DRAFTED
-    (tmp_path / "flows.jsonl").write_bytes((I.FOLDER / "flows.jsonl").read_bytes())
-    with open(I.FOLDER / "sheet.csv", encoding="utf-8-sig", newline="") as f:
+    drafted = [r for r in C.read_jsonl(folder / "flows.jsonl") if r.get("candidate_source") == B.TEMPLATE_SOURCE]
+    (tmp_path / "flows.jsonl").write_bytes((folder / "flows.jsonl").read_bytes())
+    with open(folder / "sheet.csv", encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
-    ids = {r["id"] for r in DRAFTED}
+    ids = {r["id"] for r in drafted}
     with open(tmp_path / "sheet.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=B.COLUMNS)
         w.writeheader()
@@ -84,7 +87,19 @@ def test_yes_on_a_copy_of_the_sheet_is_imported(tmp_path):
     out, _ = I.run(tmp_path, CAT, SCHEMA, log=lambda *a: None)
     got = {r["id"]: r for v in out.values() for r in v}
     assert set(got) == ids
-    assert all(got[r["id"]].get("allowed_steps") == r.get("allowed_steps") for r in DRAFTED)
+    assert all(got[r["id"]].get("allowed_steps") == r.get("allowed_steps") for r in drafted)
+
+
+def test_second_sheet_is_separate_and_drafts_come_first():
+    first, second = (C.read_jsonl(f / "flows.jsonl") for f in FOLDERS)
+    assert not {r["id"] for r in first} & {r["id"] for r in second}
+    has = [bool(r["flow"]) for r in second]
+    assert has == sorted(has, reverse=True)
+
+
+# "read data ... write to excel file" cannot be drafted exactly: a safe flow needs steps the checker says were not asked
+def test_pdf_data_to_excel_declines():
+    assert T.draft("Uipath(RPA) : read data from the PDF file and write to Excel file") is None
 
 
 # ---- necessary steps: allowed only for a template draft a person reviews, never for auto gold

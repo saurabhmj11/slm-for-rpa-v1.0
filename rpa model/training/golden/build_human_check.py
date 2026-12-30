@@ -1,6 +1,6 @@
 """human_check_picks.txt + requests.jsonl -> data/golden/human_check/{sheet.csv, flows.jsonl} for a person to check.
 
-    python training/golden/build_human_check.py --requests R.jsonl --pool-dir W
+    python training/golden/build_human_check.py --requests R.jsonl --pool-dir W [--batch 2]
 
 Request text is copied from requests.jsonl unchanged. A draft flow is kept only when map_to_flows finds one AND it
 passes every automatic check of verify_gold; otherwise the row has no draft and says so. Nothing here writes text
@@ -20,7 +20,6 @@ import gold_lib as L  # noqa: E402
 
 OUT = C.REPO / "data" / "golden" / "human_check"
 TEMPLATE_SOURCE = "office_template"   # the same as verify_gold.TEMPLATE_SOURCE
-PICKS = HERE / "human_check_picks.txt"
 COLUMNS = ["id", "request", "steps", "check this", "verdict", "fix"]
 NO_DRAFT = "NO DRAFT - the computer could not make one it trusts. Do not mark this row yes."
 KEEP = ("id", "src", "src_id", "url", "license", "license_sa", "eval_only")
@@ -111,12 +110,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--requests", default=str(C.work_dir() / "requests.jsonl"))
     ap.add_argument("--pool-dir", default=str(C.work_dir()))
-    ap.add_argument("--picks", default=str(PICKS))
-    ap.add_argument("--out", default=str(OUT))
+    ap.add_argument("--batch", type=int, default=1,
+                    help="2 and up: human_check<N>_picks.txt -> data/golden/human_check<N>, drafted rows first")
+    ap.add_argument("--picks")
+    ap.add_argument("--out")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--templates-only", action="store_true",
                     help="rows from the existing flows.jsonl (no requests file or pool needed); only templates draft")
     a = ap.parse_args(argv)
+    name = "" if a.batch == 1 else str(a.batch)
+    a.picks = a.picks or str(HERE / f"human_check{name}_picks.txt")
+    a.out = a.out or str(OUT.with_name(OUT.name + name))
     if marked(Path(a.out) / "sheet.csv") and not a.force:
         raise SystemExit("sheet.csv already has a person's marks; not overwritten (--force to overwrite)")
     import map_to_flows as M
@@ -151,6 +155,8 @@ def main(argv=None):
                 source, flow, twhy = draft_from_template(req, index, cat)
                 why = [] if flow else why + twhy
             rows.append(dict(req, flow=flow, why=why, candidate_source=source))
+    if a.batch > 1:
+        rows.sort(key=lambda r: not r["flow"])          # drafted rows first, otherwise the picks' order
     write(a.out, rows, cat)
     print(f"[human_check] {len(rows)} requests, {sum(bool(r['flow']) for r in rows)} with a draft -> {a.out}")
     return 0

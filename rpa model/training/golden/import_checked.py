@@ -1,6 +1,6 @@
 """data/golden/human_check/sheet.csv (marked by a person) -> checked files.
 
-    python training/golden/import_checked.py
+    python training/golden/import_checked.py [--folder data/golden/human_check2]
 
 Rows marked yes are checked again by verify_gold (the checker is the hard check, as for any person's row) and written to
     checked/checked.jsonl       may be used for training
@@ -82,7 +82,7 @@ def run(folder, catalog, schema, log=print):
                 why = "failed the check: " + "; ".join(reasons)
             else:
                 seen.add(rid)
-                got.update(checked_by="person", batch="human_check")
+                got.update(checked_by="person", batch=folder.name)
                 name = "checked_eval.jsonl" if got.get("eval_only") or got.get("src") in banned else \
                     "checked_sa.jsonl" if got.get("license_sa") else "checked.jsonl"
                 out[name].append(got)
