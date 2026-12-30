@@ -1,0 +1,31 @@
+# Soup (soup-cli 0.78) full fine-tuning of the converted model. run_soup.py copies this file into its work folder and
+# fills in batch size, gradient accumulation, window and seed from its arguments.
+base: hf                        # the local folder convert.py wrote (needs --trust-remote-code)
+task: sft
+backend: transformers
+data:
+  train: rows.jsonl             # the same rows as data/; Soup requires the key, the trainer reads tokenized_path
+  format: pre_tokenized         # tokenised and packed by our trainer's own code (build_data.py)
+  tokenized_path: data
+  val_split: 0.0
+  max_length: 4097              # window + 1
+training:
+  # Our SFT runs MuonAdamW with a rate per parameter group (matrices 0.02, tied table 0.023, times 0.04-0.05 in the
+  # last refines). Soup's transformers backend has no Muon and one rate, so this is AdamW at a low rate; it is NOT the
+  # same optimizer and the value is a starting point, not a measured one.
+  lr: 3.0e-5
+  optimizer: adamw_torch
+  scheduler: cosine             # ours: flat, then linear to 0 over the second half
+  warmup_ratio: 0.0
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  epochs: 1                     # the dataset holds exactly the planned steps
+  batch_size: 1
+  gradient_accumulation_steps: 8
+  quantization: none
+  lora:
+    r: 0                        # full fine-tuning, no adapter
+  logging_steps: 10
+  save_strategy: "no"
+  seed: 1
+output: out

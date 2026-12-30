@@ -47,6 +47,7 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -151,6 +152,10 @@ def score_main(a):
     rpa = Path(a.rpa)
     for p in (rpa / "training", rpa / "serving", rpa / "assistant", rpa / "eval"):
         sys.path.insert(0, str(p))
+    try:
+        import rustbpe  # noqa: F401  (nanochat imports it at the top; only tokenizer training uses it)
+    except ImportError:                                  # a venv without the Rust build (training/soup)
+        sys.modules["rustbpe"] = types.ModuleType("rustbpe")
     import torch
     import ooa_server as S
     import ooa_reward as RW
@@ -158,7 +163,8 @@ def score_main(a):
     from model_backend import NanochatLocal
     torch.set_num_threads(a.threads or os.cpu_count() or 4)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    local = NanochatLocal(a.model_root, str(rpa / "nanochat"), source="sft", device=dev, catalog=a.catalog)
+    nano = os.environ.get("OOA_EVAL_NANOCHAT") or str(rpa / "nanochat")       # --nanochat
+    local = NanochatLocal(a.model_root, nano, source="sft", device=dev, catalog=a.catalog)
     router = S.Router(a.catalog, a.platform, S.Policy(allow_escalation=False, local_retries=a.retries), local, None,
                       a.examples or None, a.format)
     rows = json.loads(Path(a.rows).read_text(encoding="utf-8"))
@@ -608,6 +614,10 @@ def compare_main(a):
           f"full assistant, at most {a.minutes:g} min per model")
 
     croot, ccat, cex, cfmt = current_pack(rpa)
+    if a.current:                                 # another model folder than the installed one is the reference
+        croot = Path(a.current).resolve()
+        if newest(croot / "chatsft_checkpoints" / "d8") is None:
+            raise SystemExit(f"--current: no model_<N>.pt + meta_<N>.json in {croot / 'chatsft_checkpoints' / 'd8'}")
     cstep = newest(croot / "chatsft_checkpoints" / "d8")
     packs = {}                                    # label -> (root, catalog, examples, format, step)
     if cstep is not None:
@@ -751,6 +761,9 @@ def main(argv=None):
     ap.add_argument("--data", default="", help="the rendered data the new model trained on (sft_render; default: "
                                                "the one in --run-state)")
     ap.add_argument("--tokenizer", default="")
+    ap.add_argument("--current", default="", help="model folder to compare with (default: the installed one, "
+                                                  "<rpa>/nanochat_base); not with --install")
+    ap.add_argument("--nanochat", default="", help="nanochat folder (default: <rpa>/nanochat)")
     ap.add_argument("--per-set", type=int, default=10, help="requests per test set (0 = all 139)")
     ap.add_argument("--install", action="store_true", help="install the new model when it is better")
     ap.add_argument("--steady", action="store_true",
@@ -764,6 +777,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.gpus is not None:            # run_scoring reads OOA_GPUS (every scorer of this process)
         os.environ["OOA_GPUS"] = str(a.gpus)
+    if a.current and a.install:
+        ap.error("--install replaces <rpa>/nanochat_base: it cannot be combined with --current")
+    if a.nanochat:                    # read by the scoring processes
+        os.environ["OOA_EVAL_NANOCHAT"] = str(Path(a.nanochat).resolve())
     return compare_main(a)
 
 
