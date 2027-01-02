@@ -1,0 +1,1573 @@
+[
+ {
+  "area": "IT admin",
+  "title": "Unlock AD user and reset password",
+  "activity": "Unlock and reset an Active Directory password",
+  "level": "short",
+  "language": "English",
+  "request": "Unlock the AD account of rahul.verma (he got locked out after too many tries) and reset his password from vault entry AD/temp-pass, make him change it at next login",
+  "key_actions": [
+   "ooa.active_directory/connect",
+   "ooa.active_directory/unlock_user",
+   "ooa.active_directory/reset_password"
+  ],
+  "check": "Connects to AD, unlocks rahul.verma, resets the password using the vault credential (not a plain-text password) with must_change = true."
+ },
+ {
+  "area": "IT admin",
+  "title": "Okta lost laptop lockdown",
+  "activity": "Expire an Okta password and clear sessions",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "Okta pe priya.nair@company.com ka password expire kar do aur uske saare active sessions clear kar do, laptop chori ho gaya hai uska",
+  "key_actions": [
+   "ooa.okta/expire_password",
+   "ooa.okta/clear_sessions"
+  ],
+  "check": "Uses the Okta app (not AD or M365): expires the password for priya.nair@company.com, then clears all her sessions."
+ },
+ {
+  "area": "IT admin",
+  "title": "Restart Print Spooler on file server",
+  "activity": "Restart a Windows service on a remote server",
+  "level": "short",
+  "language": "English",
+  "request": "restart the Print Spooler servce on FILESRV02 and then check its actualy runing",
+  "key_actions": [
+   "ooa.services/restart",
+   "ooa.services/is_running"
+  ],
+  "check": "Restarts the Spooler service with computer FILESRV02, then confirms it is running (is_running or get_status) on the same computer."
+ },
+ {
+  "area": "IT admin",
+  "title": "Azure VM snapshot before patching",
+  "activity": "Snapshot an Azure VM OS disk",
+  "level": "short",
+  "language": "English",
+  "request": "Before tonight's patching take a snapshot of the OS disk of Azure VM tally-prod-vm in resource group rg-finance, name it tally-prod-prepatch",
+  "key_actions": [
+   "ooa.azure_vm/connect",
+   "ooa.azure_vm/create_disk_snapshot"
+  ],
+  "check": "Connects to Azure, then creates a disk snapshot with vm_name tally-prod-vm, resource_group rg-finance and snapshot_name tally-prod-prepatch. It must not restart or stop the VM."
+ },
+ {
+  "area": "IT admin",
+  "title": "Disable leavers from Excel list",
+  "activity": "Bulk-disable leavers in Active Directory",
+  "level": "medium",
+  "language": "English",
+  "request": "Open D:\\HR\\Leavers_Dec.xlsx, and for every row disable the Active Directory account given in the SamAccountName column and move it to the OU=Disabled Users,DC=company,DC=com container",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.active_directory/connect",
+   "core/loop",
+   "ooa.active_directory/disable_user",
+   "ooa.active_directory/move_user",
+   "ooa.excel/close"
+  ],
+  "check": "Reads the leavers sheet and loops over its rows. Inside the loop it disables each SamAccountName and moves it to the Disabled Users OU. It disables and moves accounts but does not delete them."
+ },
+ {
+  "area": "IT admin",
+  "title": "Low disk space incidents",
+  "activity": "Check C: drive space on servers and raise tickets",
+  "level": "medium",
+  "language": "English",
+  "request": "Read the server names from D:\\IT\\fileservers.txt, run a PowerShell command on each one to get the free space on C: drive, and if it is below 10 GB raise a ServiceNow incident with the server name and free GB",
+  "key_actions": [
+   "ooa.file/read_text",
+   "core/loop",
+   "ooa.script/run_powershell",
+   "core/if",
+   "ooa.servicenow/create_record"
+  ],
+  "check": "Loops over the server lines and runs PowerShell for free space on C:. An if checks for free space < 10 GB, and only then it creates a ServiceNow record in the incident table with the server and GB."
+ },
+ {
+  "area": "IT admin",
+  "title": "Bulk comment on VPN tickets",
+  "activity": "Update matching Zendesk tickets",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "zendesk me jitne open tickets hai jisme 'vpn not connecting' likha hai, sab pe ek comment daal do ki naya FortiClient config D:\\IT\\VPN folder me hai, aur unka status pending kar do",
+  "key_actions": [
+   "ooa.zendesk/search_tickets",
+   "core/loop",
+   "ooa.zendesk/add_comment",
+   "ooa.zendesk/update_ticket"
+  ],
+  "check": "Searches Zendesk for open tickets matching 'vpn not connecting' and loops over them. For each ticket it adds the comment about the config in D:\\IT\\VPN and sets the status to pending."
+ },
+ {
+  "area": "IT admin",
+  "title": "Entra group access cleanup",
+  "activity": "Remove wrong-department users from an M365 group",
+  "level": "medium",
+  "language": "English",
+  "request": "Get the members of the Entra group Tally-Finance-Access, check each user's department, and anyone whose department is not Finance remove them from the group. at the end post the count of removed users on Teams in the IT-Admin channel",
+  "key_actions": [
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/entra_group_members",
+   "core/loop",
+   "ooa.microsoft365/entra_get_user",
+   "core/if",
+   "ooa.microsoft365/entra_remove_group_member",
+   "ooa.microsoft365/teams_message"
+  ],
+  "check": "Lists the group members and loops over them, getting each user. An if checks department != Finance before removing that member. It keeps a count and posts it in a Teams message after the loop."
+ },
+ {
+  "area": "IT admin",
+  "title": "Start EC2 server if down",
+  "activity": "Check and start an AWS EC2 instance",
+  "level": "medium",
+  "language": "English",
+  "request": "Check the status of EC2 instance gst-recon-server; if it is not running, start it, wait till it's running and then email it-ops@company.com that it was started",
+  "key_actions": [
+   "ooa.aws_ec2/connect",
+   "ooa.aws_ec2/get_instance_status",
+   "core/if",
+   "ooa.aws_ec2/start_instances",
+   "ooa.aws_ec2/wait_for_state",
+   "ooa.email/send"
+  ],
+  "check": "Gets the instance status. An if checks that the state is not running, and only then it starts the instance, waits for state running and emails it-ops@company.com. It must not reboot or terminate the instance."
+ },
+ {
+  "area": "IT admin",
+  "title": "New joiner onboarding",
+  "activity": "Onboard joiners across AD, Okta and ServiceNow",
+  "level": "long",
+  "language": "English",
+  "request": "New joiners list for January is in D:\\HR\\Joiners_Jan.xlsx (Name, EmpCode, Department, Manager Email). For each joiner create the AD user in OU=Staff, add them to the group for their department, create their Okta account and add it to the Okta group All-Employees, raise a ServiceNow request for a laptop, email their manager the login id, and write Done in the Status column. Save the workbook when finished.",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.active_directory/connect",
+   "core/loop",
+   "ooa.active_directory/create_user",
+   "ooa.active_directory/add_to_group",
+   "ooa.okta/create_user",
+   "ooa.okta/add_user_to_group",
+   "ooa.servicenow/create_record",
+   "ooa.email/send",
+   "ooa.excel/set_cell",
+   "ooa.excel/save",
+   "ooa.excel/close"
+  ],
+  "check": "One loop over the joiner rows. Inside it: create the AD user in OU=Staff, add them to the department group, create the Okta user and add them to All-Employees, create a ServiceNow laptop request, email the manager the login id (no password) and set Status to Done. The workbook is saved after the loop."
+ },
+ {
+  "area": "IT admin",
+  "title": "Full leaver offboarding from ServiceNow",
+  "activity": "Offboard leavers across AD, Okta, M365 and close tickets",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "ServiceNow me 'Employee Exit' wale jitne open tasks hai, har ek ke liye: AD account disable karo aur saare groups se nikaal do, Okta user deactivate karo, M365 me sign out everywhere karke account disable karo, phir task pe work note likho 'access revoked' aur task close kar do. Last me #it-ops Slack channel pe batana kitne log offboard hue",
+  "key_actions": [
+   "ooa.servicenow/query",
+   "ooa.active_directory/connect",
+   "ooa.microsoft365/connect",
+   "core/loop",
+   "ooa.active_directory/disable_user",
+   "ooa.active_directory/get_user",
+   "ooa.active_directory/remove_from_group",
+   "ooa.okta/deactivate_user",
+   "ooa.microsoft365/entra_sign_out_everywhere",
+   "ooa.microsoft365/entra_update_user",
+   "ooa.servicenow/add_comment",
+   "ooa.servicenow/update_record",
+   "ooa.slack/post_message"
+  ],
+  "check": "Queries the open Employee Exit tasks and loops over them. For each task: disable the AD account, remove the user's AD groups (memberOf), deactivate the Okta user, sign out everywhere in M365 and disable the account (account=disable), add the 'access revoked' work note and close the task. The count is posted to Slack #it-ops after the loop."
+ },
+ {
+  "area": "IT admin",
+  "title": "Daily server health check report",
+  "activity": "Ping servers, fix services, check disks and report",
+  "level": "long",
+  "language": "English",
+  "request": "Morning health check: open D:\\IT\\Servers.xlsx (Server, ServiceName). For each server first check if it's reachable - if not, create a Jira issue in project INFRA saying it's down. If it is up, check whether its service is running and restart it if stopped, and run a PowerShell disk check. Collect Server / Reachable / Service / Free GB in a table, write the table to D:\\IT\\Reports\\health_today.xlsx and mail the file to itteam@company.com",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.excel/close",
+   "ooa.datatable/create_table",
+   "core/loop",
+   "ooa.network/host_reachable",
+   "core/if",
+   "ooa.jira/create_issue",
+   "ooa.services/is_running",
+   "ooa.services/restart",
+   "ooa.script/run_powershell",
+   "ooa.datatable/add_row",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/save",
+   "ooa.email/send"
+  ],
+  "check": "Loops over the server rows. An if on host_reachable creates a Jira INFRA issue when the server is down. Otherwise a nested if restarts the service when is_running is false, and PowerShell returns the free disk space. A row is added to the results table for every server. After the loop the table is written to health_today.xlsx and emailed to itteam@company.com as an attachment."
+ },
+ {
+  "area": "HR admin",
+  "title": "Offer letter Word to PDF",
+  "activity": "Convert an offer letter to PDF",
+  "level": "short",
+  "language": "English",
+  "request": "Convert the offer letter D:\\HR\\Offers\\Offer_Rohan_Mehta.docx into PDF, same folder same name",
+  "key_actions": [
+   "ooa.word/open",
+   "ooa.word/save_as",
+   "ooa.word/close"
+  ],
+  "check": "Opens the .docx in Word, uses save_as with PDF format to D:\\HR\\Offers\\Offer_Rohan_Mehta.pdf, closes the document."
+ },
+ {
+  "area": "HR admin",
+  "title": "Merge experience letters",
+  "activity": "Combine exit experience letters into one PDF",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "D:\\HR\\Exit\\ExpLetters folder ke saare experience letter PDFs ko ek file me jod do, naam rakho All_Exp_Letters_Nov2026.pdf",
+  "key_actions": [
+   "ooa.pdf/merge"
+  ],
+  "check": "Single pdf/merge with folder D:\\HR\\Exit\\ExpLetters (pattern *.pdf) and target All_Exp_Letters_Nov2026.pdf; no loop needed."
+ },
+ {
+  "area": "HR admin",
+  "title": "Disable leaver AD account",
+  "activity": "Offboarding: disable and move AD user",
+  "level": "short",
+  "language": "English",
+  "request": "pls disable AD account of emp code EMP1043, last working day today, and move it to the Ex-Employees OU",
+  "key_actions": [
+   "ooa.active_directory/connect",
+   "ooa.active_directory/disable_user",
+   "ooa.active_directory/move_user"
+  ],
+  "check": "Connects to Active Directory, disables user EMP1043, moves it to the Ex-Employees OU (Active Directory actions, not Okta/Entra)."
+ },
+ {
+  "area": "HR admin",
+  "title": "Workday headcount to CSV",
+  "activity": "Export Workday headcount report",
+  "level": "short",
+  "language": "English",
+  "request": "Pull the Workday custom report Active_Headcount_India and save it as D:\\HR\\Reports\\headcount_dec.csv",
+  "key_actions": [
+   "ooa.workday/get_report",
+   "ooa.csv/write"
+  ],
+  "check": "Runs Workday get_report (RaaS) for Active_Headcount_India and writes the returned table to D:\\HR\\Reports\\headcount_dec.csv."
+ },
+ {
+  "area": "HR admin",
+  "title": "Welcome mails to joiners",
+  "activity": "Onboarding welcome emails from Excel list",
+  "level": "medium",
+  "language": "English",
+  "request": "For each new joiner in D:\\HR\\Joiners\\Dec_2026_joiners.xlsx send a welcome mail from Outlook to their personal email with joining date, reporting manager and the office address (Baner, Pune)",
+  "key_actions": [
+   "ooa.excel/open",
+   "core/loop",
+   "ooa.excel/rows",
+   "ooa.string/fill_template",
+   "ooa.outlook_desktop/send",
+   "ooa.excel/close"
+  ],
+  "check": "Opens the joiners workbook, loops each row, fills a mail body with name/joining date/manager/address, sends via Outlook desktop to the personal email column inside the loop, closes Excel."
+ },
+ {
+  "area": "HR admin",
+  "title": "LOP list to payroll",
+  "activity": "Attendance sheet LOP filter and mail",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "Nov ki attendance sheet D:\\HR\\Attendance\\Nov_2026.xlsx kholo, jinke LOP_Days 0 se zyada hai unko alag CSV me nikaalo aur payroll@company.com ko attach karke bhejo. agar kisi ka LOP nahi hai to bas ek line ka mail bhejo \"No LOP for Nov\"",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/filter",
+   "ooa.excel/close",
+   "core/if",
+   "ooa.datatable/is_empty",
+   "ooa.outlook_desktop/send",
+   "ooa.csv/write",
+   "ooa.outlook_desktop/send"
+  ],
+  "check": "Filters LOP_Days > 0, then an If on empty table: empty -> mail 'No LOP for Nov'; else write CSV and mail payroll@company.com with the CSV attached."
+ },
+ {
+  "area": "HR admin",
+  "title": "Download signed offers",
+  "activity": "Collect completed DocuSign offer letters",
+  "level": "medium",
+  "language": "English",
+  "request": "Check DocuSign for offer letter envelopes completed in the last 7 days and download each signed copy as one PDF into D:\\HR\\Offers\\Signed with the candidate name as file name",
+  "key_actions": [
+   "ooa.datetime/now",
+   "ooa.datetime/subtract",
+   "ooa.docusign/connect",
+   "ooa.docusign/list_envelopes",
+   "core/loop",
+   "ooa.docusign/download_combined_pdf",
+   "ooa.docusign/disconnect"
+  ],
+  "check": "Computes date 7 days back, list_envelopes with status completed and 'offer' search since that date, loops envelopes and download_combined_pdf into D:\\HR\\Offers\\Signed named per candidate."
+ },
+ {
+  "area": "HR admin",
+  "title": "Leave days in register",
+  "activity": "Calculate leave working days in Excel",
+  "level": "medium",
+  "language": "English",
+  "request": "in the leave register D:\\HR\\Leave\\leave_requests.xlsx, for every row calculate working days between From Date and To Date skipping Sundays and the company holiday list, and fill it in the No_of_Days column then save",
+  "key_actions": [
+   "ooa.excel/open",
+   "core/loop",
+   "ooa.excel/rows",
+   "ooa.datetime/working_days_between",
+   "ooa.excel/set_cell",
+   "ooa.excel/save",
+   "ooa.excel/close"
+  ],
+  "check": "Loops each row, uses working_days_between with Sunday-only weekend, include_start and holidays list, writes result into No_of_Days via set_cell, saves and closes."
+ },
+ {
+  "area": "HR admin",
+  "title": "Joiners into Okta",
+  "activity": "Create joiner accounts in Okta with group rule",
+  "level": "medium",
+  "language": "English",
+  "request": "Read new joiners from D:\\HR\\Onboarding\\joiners_week50.csv, create each one in Okta with firstname, lastname, emp id and company.com login, and if Department is Sales add them to the Sales-India group else to All-Staff",
+  "key_actions": [
+   "ooa.csv/read",
+   "ooa.okta/connect",
+   "core/loop",
+   "ooa.okta/create_user",
+   "core/if",
+   "ooa.okta/add_user_to_group",
+   "ooa.okta/add_user_to_group",
+   "ooa.okta/disconnect"
+  ],
+  "check": "Reads CSV, loops rows, Okta create_user with @company.com login, If Department = Sales -> add to Sales-India else All-Staff (Okta, not AD)."
+ },
+ {
+  "area": "HR admin",
+  "title": "Full leaver offboarding",
+  "activity": "Offboarding: accounts, experience letter, tracker",
+  "level": "long",
+  "language": "English",
+  "request": "Offboarding run for D:\\HR\\Exit\\leavers_Dec.xlsx - for every leaver: disable the AD account, sign them out of Microsoft 365 everywhere, deactivate in Okta, make the experience letter from D:\\HR\\Templates\\Experience_Letter.docx (fill {{Name}}, {{Designation}}, {{DOJ}}, {{LWD}}), save it as PDF, mail it to the personal email, and mark Status = Closed in the sheet. At the end mail it-helpdesk@company.com a list of everyone processed",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.active_directory/connect",
+   "ooa.microsoft365/connect",
+   "ooa.okta/connect",
+   "core/loop",
+   "ooa.excel/rows",
+   "ooa.active_directory/disable_user",
+   "ooa.microsoft365/entra_sign_out_everywhere",
+   "ooa.okta/deactivate_user",
+   "ooa.word/open",
+   "ooa.word/replace_text",
+   "ooa.word/save_as",
+   "ooa.word/close",
+   "ooa.outlook_desktop/send",
+   "ooa.excel/set_cell",
+   "ooa.excel/save",
+   "ooa.excel/close",
+   "ooa.outlook_desktop/send"
+  ],
+  "check": "Loop over leavers doing AD disable, Entra sign-out-everywhere, Okta deactivate, Word template placeholders replaced and saved as PDF, mail with PDF attached, Status=Closed in sheet; summary mail to it-helpdesk after the loop."
+ },
+ {
+  "area": "HR admin",
+  "title": "Monthly payroll input file",
+  "activity": "Build payroll input from Workday and attendance",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "Dec ka payroll input file banana hai: Workday se Active_Employees report nikaalo, D:\\HR\\Attendance\\Dec_2026.xlsx se LOP days lo, dono ko Emp_ID pe join karo, har employee ka LOP deduction = Monthly_Gross/30 x LOP_Days calculate karo, D:\\HR\\Payroll\\Payroll_Input_Dec2026.xlsx me likho, total deduction Rs me words me bhi likho, file ko password wali zip bana ke finance@company.com ko mail karo",
+  "key_actions": [
+   "ooa.workday/get_report",
+   "ooa.excel/open",
+   "ooa.excel/get_range",
+   "ooa.excel/close",
+   "ooa.datatable/join",
+   "core/loop",
+   "ooa.number/calculate",
+   "ooa.datatable/set_value",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.datatable/sum_column",
+   "ooa.number/to_words",
+   "ooa.excel/set_cell",
+   "ooa.excel/save_as",
+   "ooa.excel/close",
+   "ooa.file/zip",
+   "ooa.outlook_desktop/send"
+  ],
+  "check": "Workday report + attendance table joined on Emp_ID, loop computing Gross/30*LOP per row, written to new workbook, total via sum_column and to_words (Indian lakh system), password zip, mail to finance@company.com."
+ },
+ {
+  "area": "HR admin",
+  "title": "Batch offer letters via DocuSign",
+  "activity": "Generate offer letters and send for e-sign",
+  "level": "long",
+  "language": "English",
+  "request": "Generate offer letters for D:\\HR\\Offers\\selected_candidates.xlsx - only rows where Approval is Approved: fill the Word template with name, designation, joining date and CTC (as Rs 7,20,000 and in words in lakh), save as PDF, send it for e-sign on DocuSign to the candidate email, write the envelope id back in the sheet; skip the rest. Then post on the HR Teams channel how many offers went out",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.docusign/connect",
+   "core/loop",
+   "ooa.excel/rows",
+   "core/if",
+   "ooa.number/format_as",
+   "ooa.number/to_words",
+   "ooa.word/open",
+   "ooa.word/replace_text",
+   "ooa.word/save_as",
+   "ooa.word/close",
+   "ooa.docusign/create_envelope",
+   "ooa.excel/set_cell",
+   "ooa.number/increment",
+   "ooa.excel/save",
+   "ooa.excel/close",
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/teams_message"
+  ],
+  "check": "Loop rows with If Approval = Approved; CTC formatted in Indian Rs and to_words in lakh; Word template filled and saved as PDF; DocuSign create_envelope (send_now) to candidate; envelope id written to sheet; counter incremented; Teams message with count after loop."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Invoice line items PDF to CSV",
+  "activity": "Extract invoice table from PDF",
+  "level": "short",
+  "language": "English",
+  "request": "Pull the line-item table out of D:\\Accounts\\Invoices\\INV-2025-0412.pdf and save it as D:\\Accounts\\Invoices\\INV-0412_items.csv",
+  "key_actions": [
+   "ooa.pdf/extract_tables",
+   "ooa.datatable/write_to_file"
+  ],
+  "check": "Uses PDF Extract tables (not plain text extract) on the invoice, then writes that table to the .csv path; no loop needed."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "OCR a scanned bill to text",
+  "activity": "OCR scanned bill image",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "scan kiya hua bill D:\\Accounts\\Scans\\bill_0917.jpg hai, uska text OCR se padh ke D:\\Accounts\\Scans\\bill_0917.txt me daal do",
+  "key_actions": [
+   "ooa.ocr/read_image",
+   "ooa.file/write_text"
+  ],
+  "check": "OCR Read text from image on the .jpg (not PDF extract), then File Write text to bill_0917.txt with the OCR output."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Convert USD invoice to INR",
+  "activity": "Foreign currency invoice conversion",
+  "level": "short",
+  "language": "English",
+  "request": "our US vendor raised an invoce for USD 4,250 - convert it to INR at todays rate and log the rupee amount",
+  "key_actions": [
+   "ooa.currency/convert",
+   "ooa.log/write"
+  ],
+  "check": "Currency Convert amount with amount 4250, from USD to INR, then logs the converted amount; tolerates the typos."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Refresh and export MIS pack",
+  "activity": "Month-end MIS refresh and PDF",
+  "level": "short",
+  "language": "English",
+  "request": "refresh all data in D:\\Finance\\MonthEnd\\Nov_MIS.xlsx, run the macro FormatPack and export the workbook to PDF",
+  "key_actions": [
+   "ooa.excel_desktop/refresh_all",
+   "ooa.excel_desktop/run_macro",
+   "ooa.excel_desktop/export_pdf"
+  ],
+  "check": "Excel desktop Refresh all, then Run macro FormatPack, then Export to PDF, in that order on Nov_MIS.xlsx."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Overdue payment reminders",
+  "activity": "Customer payment reminder emails",
+  "level": "medium",
+  "language": "English",
+  "request": "Open D:\\Accounts\\Receivables\\outstanding_dec.xlsx. For each customer row, if the Due Date has passed and Status is not Paid, email the Customer Email a polite payment reminder with the invoice no and balance in Rs, from accounts@company.com. Close the file after.",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.datetime/now",
+   "core/loop",
+   "ooa.datetime/is_before",
+   "core/if",
+   "ooa.email/send",
+   "ooa.excel/close"
+  ],
+  "check": "Reads the sheet as a table, loops over rows, an If combining Due Date before today AND Status not Paid, sends the email inside the If with invoice no and Rs balance, closes Excel after the loop."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Save expense claim attachments",
+  "activity": "Expense claim mail intake",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "Outlook me Expense Claim subject wale saare unread mails dhundo, har mail ka attachment D:\\Accounts\\Expenses\\Dec2025 me save karo aur mail ko read mark kar do. Agar subject me Urgent likha ho to woh mail finance.head@company.com ko forward kar dena",
+  "key_actions": [
+   "ooa.outlook_desktop/connect",
+   "ooa.outlook_desktop/list",
+   "core/loop",
+   "ooa.outlook_desktop/save_attachments",
+   "ooa.outlook_desktop/mark",
+   "ooa.string/contains",
+   "core/if",
+   "ooa.outlook_desktop/forward",
+   "ooa.outlook_desktop/disconnect"
+  ],
+  "check": "Uses Outlook desktop (not SMTP/IMAP email): list unread with subject Expense Claim, loop, save attachments to the Dec2025 folder, mark read, If subject contains Urgent then forward to finance.head@company.com."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Build purchase invoice register",
+  "activity": "Extract invoice fields from PDFs",
+  "level": "medium",
+  "language": "English",
+  "request": "go through every vendor invoice pdf in D:\\Accounts\\Purchase\\Nov, pick out Invoice No, Invoice Date, Supplier GSTIN, Taxable Value and Total, and collect them all in one register saved as D:\\Accounts\\Purchase\\Nov\\invoice_register.csv",
+  "key_actions": [
+   "ooa.datatable/create_table",
+   "ooa.file/list",
+   "core/loop",
+   "ooa.pdf/extract_text",
+   "ooa.idp/extract_with_examples",
+   "ooa.datatable/add_row",
+   "ooa.datatable/write_to_file"
+  ],
+  "check": "Creates an empty table with the five columns, lists *.pdf files, loops: extract text then AI field extraction then add row; writes the CSV once after the loop."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Validate PAN in vendor master",
+  "activity": "Vendor master PAN check in Excel",
+  "level": "medium",
+  "language": "English",
+  "request": "In the vendor master D:\\Purchase\\vendor_master.xlsx check the PAN column for every vendor - if PAN is blank or not in the ABCDE1234F format, highlight that cell red. save and close when done",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "core/loop",
+   "ooa.string/matches_pattern",
+   "core/if",
+   "ooa.excel/set_cell_color",
+   "ooa.excel/save",
+   "ooa.excel/close"
+  ],
+  "check": "Loops over vendor rows, tests PAN with a pattern like [A-Z]{5}[0-9]{4}[A-Z] (blank fails too), If invalid sets that PAN cell fill red; save and close after the loop."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "SAP vendor open items export",
+  "activity": "SAP FBL1N export and email",
+  "level": "medium",
+  "language": "English",
+  "request": "Log into SAP, run FBL1N for company code 1000 open items, export the grid to D:\\SAP\\Exports\\vendor_open_items.csv. If any rows came out, mail the file to ap.team@company.com, otherwise just log no open items. Close SAP at the end.",
+  "key_actions": [
+   "ooa.sap/log_on",
+   "ooa.sap/run_transaction",
+   "ooa.sap/set_field",
+   "ooa.sap/press",
+   "ooa.sap/export_table",
+   "core/if",
+   "ooa.email/send",
+   "ooa.log/write",
+   "ooa.sap/close"
+  ],
+  "check": "SAP GUI log on, run transaction FBL1N, set company code 1000 and execute, Export table with csv_path; If count > 0 email the CSV as attachment else log; SAP close last."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Bank statement reconciliation",
+  "activity": "Bank vs books reconciliation",
+  "level": "long",
+  "language": "English",
+  "request": "Do the Nov bank recon: take the transactions table from the HDFC statement D:\\Accounts\\Bank\\HDFC_Nov2025.pdf and the book entries from D:\\Accounts\\Bank\\books_nov.xlsx (sheet Ledger). Match them on UTR No, keep the statement lines with no match in books, total their Amount, and save the unmatched list as D:\\Accounts\\Bank\\Recon\\unreconciled_nov.xlsx. If anything is unmatched, email that file with the total in Rs to ca.desk@company.com; if all matched, just log Recon clean.",
+  "key_actions": [
+   "ooa.pdf/extract_tables",
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.excel/close",
+   "ooa.datatable/join",
+   "ooa.datatable/filter",
+   "ooa.datatable/row_count",
+   "ooa.datatable/sum_column",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/save_as",
+   "core/if",
+   "ooa.email/send",
+   "ooa.log/write"
+  ],
+  "check": "PDF extract tables + Excel read Ledger sheet, LEFT join statement to books on UTR No, filter rows with empty books column, sum Amount, write unmatched to new xlsx, If unmatched count > 0 email with attachment and Rs total else log Recon clean."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Month-end pack from SAP",
+  "activity": "Month-end pack SAP to PDF",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "month end pack banana hai: SAP me logon karke S_ALR_87012277 se trial balance nikalo aur grid ko table me export karo, phir SAP band karo. Woh data D:\\Finance\\MonthEnd\\Pack_Template.xlsx ke TB sheet me paste karo, save karke band karo. Fir us workbook ka refresh all karke PDF banao, D:\\Finance\\MonthEnd\\GST_Summary_Nov.pdf ke saath merge karke Nov_Pack.pdf banao aur cfo@company.com ko mail kar do",
+  "key_actions": [
+   "ooa.sap/log_on",
+   "ooa.sap/run_transaction",
+   "ooa.sap/export_table",
+   "ooa.sap/close",
+   "ooa.excel/open",
+   "ooa.excel/switch_sheet",
+   "ooa.excel/write_table",
+   "ooa.excel/save",
+   "ooa.excel/close",
+   "ooa.excel_desktop/refresh_all",
+   "ooa.excel_desktop/export_pdf",
+   "ooa.pdf/merge",
+   "ooa.email/send"
+  ],
+  "check": "SAP log on, run S_ALR_87012277, export grid to table, close SAP; Excel open template, switch to TB sheet, write table, save/close; Excel desktop refresh all and export PDF; PDF merge with GST_Summary_Nov.pdf into Nov_Pack.pdf; email it to cfo@company.com."
+ },
+ {
+  "area": "Finance and accounts admin",
+  "title": "Purchase GST register from mail",
+  "activity": "GST inward register from emailed invoices",
+  "level": "long",
+  "language": "English",
+  "request": "Build me a purchase GST register for last month. Check the purchase@company.com inbox for mails with Tax Invoice in the subject since 1 Nov, save their attachments to D:\\GST\\Inward\\Nov. For each saved PDF read the text, and if it comes back empty (scanned copy) read it with OCR instead. Pull GSTIN, Invoice No, Taxable Value, CGST, SGST and IGST into a table. Then make a supplier-wise summary grouped by GSTIN, put the detail on sheet Register and the summary on sheet Summary of D:\\GST\\Reports\\GST_Purchase_Nov.xlsx, and mail it to tax.team@company.com.",
+  "key_actions": [
+   "ooa.email/connect",
+   "ooa.email/list",
+   "core/loop",
+   "ooa.email/save_attachments",
+   "ooa.datatable/create_table",
+   "ooa.file/list",
+   "core/loop",
+   "ooa.pdf/extract_text",
+   "ooa.string/is_empty",
+   "core/if",
+   "ooa.pdf/read_text_ocr",
+   "ooa.idp/extract_with_examples",
+   "ooa.datatable/add_row",
+   "ooa.datatable/aggregate",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/add_sheet",
+   "ooa.excel/save_as",
+   "ooa.email/send",
+   "ooa.email/disconnect"
+  ],
+  "check": "Two loops: emails (subject Tax Invoice, since 1 Nov, save attachments) then PDFs (extract text, If empty use PDF Read text with OCR, AI-extract GST fields, add row); then group by GSTIN summing tax columns, write Register and Summary sheets to one workbook, email it."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Password zip of payslips",
+  "activity": "zip a folder with password and upload to OneDrive",
+  "level": "short",
+  "language": "English",
+  "request": "pls zip D:\\HR\\Payslips\\Nov_2026 into D:\\HR\\Archive\\Payslips_Nov_2026.zip with a password and upload the zip to OneDrive folder /HR/Payslip Archive",
+  "key_actions": [
+   "ooa.file/zip",
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/upload_file"
+  ],
+  "check": "Zip step with a password set and target D:\\HR\\Archive\\Payslips_Nov_2026.zip, then Microsoft 365 (OneDrive) upload of that zip to /HR/Payslip Archive; no loop needed."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Print GSTR-3B copies",
+  "activity": "print a PDF on a named printer",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "D:\\Accounts\\GST\\GSTR3B_Oct2026.pdf ka 2 copy print kar do, printer 'HP LaserJet Accounts 2F' pe hi nikalna",
+  "key_actions": [
+   "ooa.printer/print_file"
+  ],
+  "check": "Single print step with path D:\\Accounts\\GST\\GSTR3B_Oct2026.pdf, printer 'HP LaserJet Accounts 2F' and copies = 2."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Split combined agreement",
+  "activity": "split a PDF one page per file",
+  "level": "short",
+  "language": "English",
+  "request": "the scaned file D:\\Legal\\Vendor_Agreements\\Sharma_Traders_all.pdf has every annexure in one pdf, break it into seperate files one page each in D:\\Legal\\Vendor_Agreements\\Sharma_split",
+  "key_actions": [
+   "ooa.pdf/split"
+  ],
+  "check": "One PDF split step in one-page-per-file mode with target folder D:\\Legal\\Vendor_Agreements\\Sharma_split."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Deck to PDF for circulation",
+  "activity": "export a PowerPoint deck as PDF",
+  "level": "short",
+  "language": "English",
+  "request": "Open D:\\Admin\\Presentations\\Q3_Facilities_Review.pptx and export it as a PDF next to it so I can circulate it, then close the deck",
+  "key_actions": [
+   "ooa.powerpoint/open",
+   "ooa.powerpoint/save_as",
+   "ooa.powerpoint/close"
+  ],
+  "check": "PowerPoint open, save_as with PDF format (Q3_Facilities_Review.pdf), close; must use PowerPoint actions, not Word or Excel."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Scanner inbox into year/month folders",
+  "activity": "organise files into folders by date",
+  "level": "medium",
+  "language": "English",
+  "request": "the office scanner dumps everything in D:\\Scanner\\Inbox. move each file into D:\\Scans\\<year>\\<month name> based on its last modified date (like D:\\Scans\\2026\\November), make the folder first if it doesnt exist",
+  "key_actions": [
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "ooa.datetime/format",
+   "core/if",
+   "ooa.folder/exists",
+   "ooa.folder/create",
+   "ooa.file/move"
+  ],
+  "check": "Loop over files in D:\\Scanner\\Inbox with details, format each file's modified date as yyyy and MMMM to build the target path, if the folder does not exist create it, then move the file there."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Rename KYC scans by PAN",
+  "activity": "OCR scanned PDFs and rename by extracted PAN",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "D:\\HR\\KYC_Scans me naye joinees ke scanned PAN card PDFs pade hain, sabka naam scan001 jaisa hai. Har PDF ko OCR karke PAN number nikalo (ABCDE1234F type) aur file ka naam wahi PAN rakh do. Agar PAN na mile to file D:\\HR\\KYC_Scans\\Manual_Check me daal dena",
+  "key_actions": [
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "ooa.pdf/read_text_ocr",
+   "ooa.string/extract_pattern",
+   "core/if",
+   "ooa.string/is_empty",
+   "ooa.file/rename",
+   "ooa.file/move"
+  ],
+  "check": "Loop over PDFs in D:\\HR\\KYC_Scans, OCR each (scanned, so read_text_ocr or OCR read), regex for PAN [A-Z]{5}[0-9]{4}[A-Z], if found rename file to <PAN>.pdf else move to Manual_Check."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Archive stale admin files",
+  "activity": "move files older than N days and zip them",
+  "level": "medium",
+  "language": "English",
+  "request": "On the shared drive \\\\fileserver\\Admin\\Common, anything not modified in the last 180 days should go to D:\\Archive\\Admin_Old, then zip D:\\Archive\\Admin_Old into D:\\Archive\\Admin_Old_2026.zip and write in the log how many files got archived",
+  "key_actions": [
+   "ooa.folder/create",
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "core/if",
+   "ooa.file/date_is",
+   "ooa.file/move",
+   "ooa.file/zip",
+   "core/log"
+  ],
+  "check": "Loop over files in \\\\fileserver\\Admin\\Common, condition last-modified older than 180 days, move to D:\\Archive\\Admin_Old and increment a counter, after the loop zip the folder and log the count."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Experience letters from Excel",
+  "activity": "fill a Word template per Excel row and save as PDF",
+  "level": "medium",
+  "language": "English",
+  "request": "we have D:\\HR\\Exits\\Nov_exits.xlsx with Name, Emp Code, Designation, Joining Date, Last Day. For each person make an experience letter from the template D:\\HR\\Templates\\Experience_Letter.docx (placeholders like <<Name>>) and save it as PDF in D:\\HR\\Exits\\Letters named by emp code",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.excel/close",
+   "core/loop",
+   "ooa.word/open",
+   "ooa.word/replace_text",
+   "ooa.word/save_as",
+   "ooa.word/close"
+  ],
+  "check": "Read the Excel rows, loop each employee, open the Word template, replace each <<placeholder>>, save_as PDF as D:\\HR\\Exits\\Letters\\<EmpCode>.pdf, close without saving the template."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Upload invoices to Drive with size check",
+  "activity": "upload a folder's PDFs to Google Drive skipping big files",
+  "level": "medium",
+  "language": "English",
+  "request": "upload all the pdf invoices from D:\\Finance\\Sales_Invoices\\Nov26 to our google drive folder 'Sales Invoices FY26-27' but if any file is above 15 MB dont upload it, just log its name",
+  "key_actions": [
+   "ooa.google/connect",
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "core/if",
+   "ooa.file/size_is",
+   "core/log",
+   "ooa.google/drive_upload"
+  ],
+  "check": "Google Drive (not OneDrive/Box): loop over *.pdf in the folder, if size > 15 MB log the file name and skip, else drive_upload to the 'Sales Invoices FY26-27' folder."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Month-end purchase invoice register",
+  "activity": "read invoice PDFs (OCR fallback), build Excel register, merge, upload and mail",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "Month end ka kaam: D:\\Accounts\\Purchase\\Nov2026 me saare vendor invoice PDFs hain. Har PDF ka text nikalo, agar text khali aaye (scan hai) to OCR se padho. Usme se Vendor Name, GSTIN, Invoice No, Invoice Date aur Total Amount (Rs) nikal ke ek Excel D:\\Accounts\\Purchase\\Nov2026_Register.xlsx banao. Phir saare PDFs ek file Nov2026_Purchase_Invoices.pdf me merge karo, use SharePoint ke /Accounts/Month End folder me upload karo aur link ke saath accounts.head@company.com ko mail bhej do",
+  "key_actions": [
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "ooa.pdf/extract_text",
+   "core/if",
+   "ooa.string/is_empty",
+   "ooa.pdf/read_text_ocr",
+   "ooa.genai/extract",
+   "ooa.datatable/add_row",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/close",
+   "ooa.pdf/merge",
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/upload_file",
+   "ooa.microsoft365/create_sharing_link",
+   "ooa.microsoft365/send_mail"
+  ],
+  "check": "Loop PDFs with extract_text and an if-empty OCR fallback, extract the 5 fields (GSTIN, amount) into a table, write the Excel register, merge all PDFs, upload to SharePoint /Accounts/Month End, create a link and email accounts.head@company.com with it."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Weekly HR drive backup",
+  "activity": "clean temp files, dated zip backup, copy to NAS, Box upload with size check, Teams notice",
+  "level": "long",
+  "language": "English",
+  "request": "Every Friday evening: 1) delete temp junk (*.tmp and ~$* lock files) from D:\\HR and its subfolders 2) zip D:\\HR into E:\\Backups\\HR_Backup_<today as yyyy-MM-dd>.zip 3) copy the zip to the NAS share \\\\nas01\\Backups\\HR 4) if the zip is under 2 GB upload it to Box folder 'HR Backups', if bigger skip Box 5) post in Teams channel 'Admin Alerts' with the file name and whether it went to Box or not",
+  "key_actions": [
+   "ooa.file/delete",
+   "ooa.datetime/now",
+   "ooa.datetime/format",
+   "ooa.file/zip",
+   "ooa.file/copy",
+   "core/if",
+   "ooa.file/size_is",
+   "ooa.box/connect",
+   "ooa.box/upload_file",
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/teams_message"
+  ],
+  "check": "Pattern delete of *.tmp and ~$* including subfolders, date-stamped zip name via now+format yyyy-MM-dd, copy to \\\\nas01\\Backups\\HR, if size < 2 GB Box upload to 'HR Backups' else skip, then Teams message to 'Admin Alerts' saying which path was taken."
+ },
+ {
+  "area": "Office and document admin",
+  "title": "Board meeting pack",
+  "activity": "fill Word and PowerPoint, convert to PDF, merge, check, print, upload and share",
+  "level": "long",
+  "language": "English",
+  "request": "Board meet is on 18 Dec. Open D:\\Secretarial\\Board\\Notice_Template.docx, replace {MEETING_DATE} with 18-12-2026 and {VENUE} with Conference Room 3, Pune office, save as PDF. Open the Board_Update.pptx in the same folder, change 'Revenue: TBD' to 'Revenue: Rs 42.6 Cr', export it to PDF. Merge notice pdf + deck pdf + every pdf in D:\\Secretarial\\Board\\Annexures into Board_Pack_Dec2026.pdf. If it has more than 60 pages, just mail me at cs.office@company.com saying it is too long; otherwise print 6 copies on 'Canon iR Board Room', upload it to OneDrive /Secretarial/Board Packs and share it read-only with directors@company.com",
+  "key_actions": [
+   "ooa.word/open",
+   "ooa.word/replace_text",
+   "ooa.word/save_as",
+   "ooa.word/close",
+   "ooa.powerpoint/open",
+   "ooa.powerpoint/find_replace_text",
+   "ooa.powerpoint/save_as",
+   "ooa.powerpoint/close",
+   "ooa.pdf/merge",
+   "ooa.pdf/page_count",
+   "core/if",
+   "ooa.microsoft365/connect",
+   "ooa.microsoft365/send_mail",
+   "ooa.printer/print_file",
+   "ooa.microsoft365/upload_file",
+   "ooa.microsoft365/share_item"
+  ],
+  "check": "Word replace both placeholders and save_as PDF, PowerPoint find_replace and save_as PDF, merge the two PDFs with the Annexures, page_count then if >60 send mail to cs.office@company.com else print 6 copies, upload to OneDrive /Secretarial/Board Packs and share read-only with directors@company.com."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Forward GSTR-2B mail to CA",
+  "activity": "Gmail find and forward",
+  "level": "short",
+  "language": "English",
+  "request": "pls find the gmail from gst.alerts@example.com with subject GSTR-2B and fwd it to ca.office@example.com with note 'Nov return data, pls check'",
+  "key_actions": [
+   "ooa.google/gmail_list_messages",
+   "ooa.google/gmail_forward_message"
+  ],
+  "check": "Uses Gmail (not Outlook): find emails filtered by from gst.alerts@example.com and subject GSTR-2B, then forward that message to ca.office@example.com with the note."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Teams TDS reminder",
+  "activity": "Post Teams channel notification",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "Teams ke Finance team ke General channel me ek message daal do ki aaj shaam 5 baje tak sab log apne TDS challans upload kar dein",
+  "key_actions": [
+   "ooa.microsoft365/teams_message"
+  ],
+  "check": "Single Post Teams message step with team_name Finance, channel General and the TDS reminder text; no Slack or email."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Exchange portal alerts cleanup",
+  "activity": "Bulk move mails to folder",
+  "level": "short",
+  "language": "English",
+  "request": "Connect to our Exchange mailbox and move every mail from noreply@portal.example.com sitting in Inbox into the folder 'Portal Alerts', then disconnect",
+  "key_actions": [
+   "ooa.exchange/connect",
+   "ooa.exchange/move_all",
+   "ooa.exchange/disconnect"
+  ],
+  "check": "Exchange (EWS) connect, move all emails with from_contains noreply@portal.example.com from Inbox to 'Portal Alerts', then disconnect."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Book GST recon meeting",
+  "activity": "Find slot and create meeting",
+  "level": "short",
+  "language": "English",
+  "request": "find a free 30 min slot tomorow for priya.nair@company.com and rahul.verma@company.com and book a teams meeting called 'Q3 GST reconciliation' in that slot",
+  "key_actions": [
+   "ooa.microsoft365/find_meeting_times",
+   "ooa.microsoft365/create_event"
+  ],
+  "check": "Microsoft 365 find free meeting times (30 min, both attendees, tomorrow) then create calendar event 'Q3 GST reconciliation' using the returned slot and both attendees."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Vendor PAN copies from Gmail",
+  "activity": "Save attachments, reply, mark read",
+  "level": "medium",
+  "language": "English",
+  "request": "Go through every unread Gmail message whose subject has 'PAN copy' in it, save the attachments to D:\\Vendors\\KYC, reply to the sender 'Received your PAN copy, thank you - Accounts Team' and mark the mail as read",
+  "key_actions": [
+   "core/loop",
+   "ooa.google/gmail_messages",
+   "ooa.google/gmail_save_attachments",
+   "ooa.google/gmail_reply_message",
+   "ooa.google/gmail_mark_message"
+  ],
+  "check": "Loop over unread Gmail messages with subject containing 'PAN copy'; inside: save attachments to D:\\Vendors\\KYC, reply with the given text, mark read."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Reimbursement mail routing",
+  "activity": "Read amount and route mail",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "Outlook inbox me jitne unread mails hai jinke subject me 'Reimbursement' likha hai, har mail ka body padho aur Rs amount nikalo. Agar amount 10000 se zyada hai to finance.manager@company.com ko forward karo, warna mail ko Inbox/Reimbursements folder me move kar do",
+  "key_actions": [
+   "core/loop",
+   "ooa.outlook_desktop/emails",
+   "ooa.outlook_desktop/get",
+   "ooa.string/extract_pattern",
+   "ooa.string/to_number",
+   "core/if",
+   "ooa.outlook_desktop/forward",
+   "ooa.outlook_desktop/move"
+  ],
+  "check": "Outlook loop over unread Inbox mails with subject 'Reimbursement', read body, extract Rs amount and convert to number, If amount > 10000 forward to finance.manager@company.com else move to Inbox/Reimbursements."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Client meetings to Slack",
+  "activity": "Calendar events to Slack reminders",
+  "level": "medium",
+  "language": "English",
+  "request": "Every evening check my Microsoft 365 calendar for tomorrow, and for each meeting with 'Client' in the subject post a reminder in the #sales-team slack channel with the meeting title and start time",
+  "key_actions": [
+   "ooa.datetime/now",
+   "ooa.datetime/add",
+   "ooa.microsoft365/list_events",
+   "core/loop",
+   "ooa.slack/post_message"
+  ],
+  "check": "Compute tomorrow's date range, get M365 calendar events with subject containing 'Client', loop and post a Slack message to #sales-team with title and start time per event."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Leave request form approval",
+  "activity": "Form input with approval email",
+  "level": "medium",
+  "language": "English",
+  "request": "Show the leave request form (Forms/Leave request.form.json) to the employee, read the number of days they entered; if its more than 3 days email hr.manager@company.com from Outlook asking for approval with the employee name and dates, otherwise just log 'auto approved'. close the form at the end",
+  "key_actions": [
+   "ooa.forms/display",
+   "ooa.forms/get",
+   "core/if",
+   "ooa.outlook_desktop/send",
+   "core/log",
+   "ooa.forms/close"
+  ],
+  "check": "Display the form, get the days/name/dates field values, If days > 3 send Outlook approval email to hr.manager@company.com else log 'auto approved', then close form."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Escalation mails summary to Teams chat",
+  "activity": "Summarise mails and notify via Teams",
+  "level": "medium",
+  "language": "English",
+  "request": "In the Exchange folder Inbox/Escalations take each unread mail, make a 3 line summary of it with AI and send that summary as a Teams chat to ops.lead@company.com, then mark the mail read. Disconnect from Exchange when done",
+  "key_actions": [
+   "ooa.exchange/connect",
+   "core/loop",
+   "ooa.exchange/emails",
+   "ooa.genai/summarize",
+   "ooa.microsoft365/send_chat_message",
+   "ooa.exchange/mark",
+   "ooa.exchange/disconnect"
+  ],
+  "check": "Exchange connect, loop over unread mails in Inbox/Escalations, AI summarise (3 sentences), send Teams chat message to ops.lead@company.com, mark read, disconnect after loop."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Morning shared mailbox triage",
+  "activity": "Classify and route inbox mails",
+  "level": "long",
+  "language": "English",
+  "request": "Morning triage for accounts@company.com (Microsoft 365): for each unread mail in the inbox, classify it as Invoice, Complaint or Other using AI. Invoice: save its attachments to D:\\AP\\Invoices\\Incoming and move the mail to the 'AP' folder. Complaint: forward it to support@company.com and post a heads-up in the Support channel of the Customer Care team on Teams. Other: leave it but mark it read. Keep a count of invoices and complaints and at the end send a summary email to cfo@company.com",
+  "key_actions": [
+   "core/loop",
+   "ooa.microsoft365/emails",
+   "ooa.genai/classify",
+   "core/switch",
+   "ooa.microsoft365/save_mail_attachments",
+   "ooa.microsoft365/move_mail",
+   "core/set",
+   "ooa.microsoft365/forward_mail",
+   "ooa.microsoft365/teams_message",
+   "ooa.microsoft365/mark_mail",
+   "ooa.microsoft365/send_mail"
+  ],
+  "check": "M365 loop over unread inbox mails, AI classify into 3 labels, switch/if branches: Invoice save attachments + move to AP + count; Complaint forward to support@company.com + Teams post + count; Other mark read; after loop send summary mail with both counts to cfo@company.com."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "New joinee onboarding comms",
+  "activity": "Excel-driven invites, mails, Slack",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "D:\\HR\\Onboarding\\joinees_dec.xlsx me naye joinees ki list hai (Name, Email, Department, Joining Date). Har ek ke liye joining date pe subah 10 baje ka 'Induction' meeting Outlook calendar (M365) me bana do unko invite karke, phir unko welcome mail bhejo with D:\\HR\\Policies\\Employee_Handbook.pdf attach karke. Agar Department IT hai to Slack ke #it-helpdesk channel pe laptop setup ka request post kar do. Last me HR team ko Teams pe batao kitne joinees process hue",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/get_all_cells",
+   "ooa.excel/close",
+   "core/loop",
+   "ooa.microsoft365/create_event",
+   "ooa.microsoft365/send_mail",
+   "core/if",
+   "ooa.slack/post_message",
+   "ooa.list/add_item",
+   "ooa.list/size",
+   "ooa.microsoft365/teams_message"
+  ],
+  "check": "Open Excel and read rows, close; loop per row: create M365 event 'Induction' at 10:00 on Joining Date with the joinee as attendee, send welcome mail with handbook PDF attached, If Department = IT post Slack #it-helpdesk request; track processed count and post it to HR team on Teams at the end."
+ },
+ {
+  "area": "Email and communication admin",
+  "title": "Vendor contract e-sign approval",
+  "activity": "Contract mails to DocuSign and tracking",
+  "level": "long",
+  "language": "English",
+  "request": "Contracts approval job: in Gmail, for each unread mail with label 'Contracts', save the PDF attachment to D:\\Legal\\Contracts\\Pending, send it for signature on DocuSign to director@company.com, add a row to the Google Sheet 'Contract Tracker' with vendor email, envelope id and today's date, reply to the vendor that it went for signing and move the mail to label 'Sent for Sign'. Second part: list DocuSign envelopes completed in the last 7 days, download each signed PDF to D:\\Legal\\Contracts\\Signed and post the file name in the #legal Slack channel",
+  "key_actions": [
+   "core/loop",
+   "ooa.google/gmail_messages",
+   "ooa.google/gmail_save_attachments",
+   "ooa.file/list",
+   "ooa.docusign/create_envelope",
+   "ooa.datetime/now",
+   "ooa.google/sheets_append",
+   "ooa.google/gmail_reply_message",
+   "ooa.google/gmail_move_message",
+   "ooa.datetime/subtract",
+   "ooa.docusign/list_envelopes",
+   "core/loop",
+   "ooa.docusign/download_combined_pdf",
+   "ooa.slack/post_message"
+  ],
+  "check": "Two jobs: (1) loop unread Gmail label Contracts: save PDF attachment, DocuSign create envelope with signer director@company.com, append row to Google Sheet with envelope id and date, reply to vendor, move to label 'Sent for Sign'; (2) list DocuSign envelopes with status completed since 7 days ago, loop: download combined PDF to Signed folder and post file name to Slack #legal."
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Collections ledger cleanup",
+  "activity": "Clean a CSV of blank and duplicate rows",
+  "level": "short",
+  "language": "English",
+  "request": "clean up D:\\Accounts\\collections_nov.csv - drop the fully blank rows and the duplicate receipts, save it back as collections_nov_clean.csv",
+  "key_actions": [
+   "ooa.csv/read",
+   "ooa.datatable/remove_empty_rows",
+   "ooa.datatable/remove_duplicates",
+   "ooa.csv/write"
+  ],
+  "check": "Reads the CSV into a table, removes empty rows AND duplicates (both), writes to collections_nov_clean.csv, not overwriting the original"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "PostgreSQL GST dump to CSV",
+  "activity": "Export a database query to CSV",
+  "level": "short",
+  "language": "English",
+  "request": "From our postgres billing DB export all invoices of last month with GSTIN and tax amount straight into D:\\Finance\\GST\\gstr1_input.csv",
+  "key_actions": [
+   "ooa.database/connect",
+   "ooa.database/export_to_file",
+   "ooa.database/disconnect"
+  ],
+  "check": "Connects with database_type PostgreSQL, uses a SELECT for last month's invoices (GSTIN, tax amount) in database/export_to_file to the given path, then disconnects"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Vendor payments pivot",
+  "activity": "Add a pivot table to an Excel file",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "vendor_payments.xlsx me ek naya sheet bana ke vendor wise total payment ka pivot daal do, Rs amount sum karna hai",
+  "key_actions": [
+   "ooa.excel/open",
+   "ooa.excel/create_pivot_table",
+   "ooa.excel/save"
+  ],
+  "check": "Opens vendor_payments.xlsx, creates a pivot with Vendor as rows and Sum of Amount as values on a new/destination sheet, saves the workbook"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Exchange rates API to Excel",
+  "activity": "REST API JSON into an Excel table",
+  "level": "short",
+  "language": "English",
+  "request": "hit the currency rates API https://api.example.com/v1/rates?base=INR and dump the rates list into a fresh excel D:\\Treasury\\fx_today.xlsx",
+  "key_actions": [
+   "ooa.rest/request",
+   "ooa.json/to_table",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/save"
+  ],
+  "check": "GET via rest/request (not browser), converts the rates list in the response body to a table with json/to_table, writes it to a new workbook saved at D:\\Treasury\\fx_today.xlsx"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Branch-wise MySQL sales mail",
+  "activity": "Daily DB report grouped and emailed",
+  "level": "medium",
+  "language": "English",
+  "request": "Every morning pull yesterday's billing from the MySQL POS database, group it branch wise with total Rs amount, and mail the summary table in the email body to ops-head@company.com. If there were no bills at all, mail them a 'no sales recorded' note instead",
+  "key_actions": [
+   "ooa.database/connect",
+   "ooa.database/query",
+   "ooa.database/disconnect",
+   "core/if",
+   "ooa.datatable/is_empty",
+   "ooa.datatable/aggregate",
+   "ooa.datatable/to_html",
+   "ooa.email/send"
+  ],
+  "check": "MySQL connect + query for yesterday, core/if on empty table sends 'no sales' mail, else aggregate by branch with sum of amount, to_html in body, sent to ops-head@company.com"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Overdue advances from SQL Server",
+  "activity": "Loop DB rows and send conditional reminders",
+  "level": "medium",
+  "language": "English",
+  "request": "Go through the staff advances table in SQL Server row by row, and for anyone whose advance is above Rs 50,000 and older than 60 days send a reminder mail to their emp email (company.com) with the amount. Log each one you mail",
+  "key_actions": [
+   "ooa.database/connect",
+   "ooa.database/query_rows",
+   "core/loop",
+   "core/if",
+   "ooa.email/send",
+   "core/log",
+   "ooa.database/disconnect"
+  ],
+  "check": "SQL Server connection, loop over query rows, core/if with BOTH conditions (amount > 50000 and age > 60 days, or done in the SQL WHERE), email per matching employee with amount, a log step inside the loop"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Daily attendance CSVs merged",
+  "activity": "Merge folder of CSVs, dedupe, write Excel",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "D:\\HR\\Attendance folder me har branch ki alag csv aati hai, sab files ko ek table me jodo, duplicate emp code wali entries hatao aur final Attendance_Master.xlsx bana do. Agar folder khali ho to HR ko mail kar do ki files nahi aayi",
+  "key_actions": [
+   "ooa.folder/is_empty",
+   "core/if",
+   "ooa.email/send",
+   "ooa.file/files_in_folder",
+   "core/loop",
+   "ooa.csv/read",
+   "ooa.datatable/merge",
+   "ooa.datatable/remove_duplicates",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/save"
+  ],
+  "check": "If folder empty -> email HR (example/company.com) and stop; else loop each CSV in D:\\HR\\Attendance, read and merge into one table, remove duplicates on emp code, write to Attendance_Master.xlsx"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Web price table check",
+  "activity": "Scrape a web table, filter, alert on threshold",
+  "level": "medium",
+  "language": "English",
+  "request": "open the dealer rate page https://rates.example.com/steel, grab the rates table, keep only the TMT bar rows, and if any rate is above Rs 65000/tonne post an alert in #purchase on slack, otherwise just save the table to D:\\Purchase\\steel_rates.csv",
+  "key_actions": [
+   "ooa.browser/open",
+   "ooa.browser/extract_table",
+   "ooa.browser/close",
+   "ooa.datatable/filter",
+   "ooa.datatable/filter",
+   "core/if",
+   "ooa.datatable/is_empty",
+   "ooa.slack/post_message",
+   "ooa.csv/write"
+  ],
+  "check": "Browser open + extract_table, filter to TMT rows, condition on rate > 65000 (filter/loop or check), Slack post to #purchase in the true branch and csv/write to the path in the else branch",
+  "note": "Checker: The check is 'any rate above Rs 65000', but ooa.datatable/contains_value only tests whether a column holds one exact value. It cannot do a greater-than comparison, so these key_actions cannot decide the threshold. Fix: filter a second time on rate > 65000, then check whether that result is empty (or use row_count)."
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Snowflake weekly revenue file",
+  "activity": "Warehouse query to file, share on SharePoint/Teams",
+  "level": "medium",
+  "language": "English",
+  "request": "weekly job: run the region revenue query on snowflake, export the result to D:\\Reports\\weekly_revenue.csv, then put it on our sharepoint Reports library and tell the sales team on teams with the link. if the query fails, email bi-support@company.com",
+  "key_actions": [
+   "core/try",
+   "ooa.snowflake/connect",
+   "ooa.snowflake/execute_statement",
+   "ooa.snowflake/export_results",
+   "ooa.snowflake/disconnect",
+   "ooa.microsoft365/upload_file",
+   "ooa.microsoft365/create_sharing_link",
+   "ooa.microsoft365/teams_message",
+   "ooa.email/send"
+  ],
+  "check": "Uses Snowflake actions (not generic database), exports to CSV, uploads to SharePoint, creates a sharing link and posts it in Teams, with a try/catch that emails bi-support@company.com on failure"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Month-end expense MIS",
+  "activity": "Consolidate Excel claims into MIS with pivot, chart, PDF, email",
+  "level": "long",
+  "language": "English",
+  "request": "month end MIS pls: read all the expense claim excels in D:\\Accounts\\Claims\\Nov, combine them, remove blank and duplicate claim rows, drop anything without a PAN, total the amount department wise, write the detail + summary into Expense_MIS_Nov.xlsx with a pivot on a seperate sheet and a chart, export it as PDF, and email the PDF to cfo@company.com and finance-team@company.com. If total crosses Rs 25 lakh mention it in subject",
+  "key_actions": [
+   "ooa.file/files_in_folder",
+   "core/loop",
+   "ooa.excel/open",
+   "ooa.excel/get_range",
+   "ooa.excel/close",
+   "ooa.datatable/merge",
+   "ooa.datatable/remove_empty_rows",
+   "ooa.datatable/remove_duplicates",
+   "ooa.datatable/filter",
+   "ooa.datatable/aggregate",
+   "ooa.datatable/sum_column",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/add_sheet",
+   "ooa.excel/create_pivot_table",
+   "ooa.excel/create_chart",
+   "ooa.excel/save",
+   "ooa.excel_desktop/export_pdf",
+   "core/if",
+   "ooa.email/send"
+  ],
+  "check": "Loop over Excel files and merge, remove blanks + duplicates, filter out rows with empty PAN, department-wise aggregate and grand total, workbook with detail/summary, pivot on separate sheet, chart, PDF export, email to both addresses with a core/if on total > 25,00,000 changing the subject"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "API orders reconcile with MySQL",
+  "activity": "REST API vs database reconciliation with transactional insert",
+  "level": "long",
+  "language": "English",
+  "request": "Reconcile online orders: pull today's orders from the marketplace REST API (https://api.example.com/orders, paged), turn them into a table, read our order table from MySQL, join on order no, find the ones missing in our DB and insert them, then write a recon sheet D:\\Ecom\\recon_today.xlsx with matched/missing counts and mail it to ecom-ops@company.com. Wrap DB inserts in a transaction and roll back on error",
+  "key_actions": [
+   "ooa.rest/request",
+   "ooa.json/to_table",
+   "core/loop",
+   "ooa.datatable/merge",
+   "ooa.database/connect",
+   "ooa.database/query",
+   "ooa.datatable/join",
+   "ooa.datatable/filter",
+   "ooa.datatable/row_count",
+   "core/try",
+   "ooa.database/begin_transaction",
+   "ooa.database/bulk_insert",
+   "ooa.database/commit",
+   "ooa.database/rollback",
+   "ooa.database/disconnect",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/save",
+   "ooa.email/send"
+  ],
+  "check": "Loop over API pages (rest/request + json/to_table, merged), MySQL query, join on order no and filter missing ones, try with begin_transaction/bulk_insert/commit and rollback in the catch, recon Excel with counts, email with attachment to ecom-ops@company.com"
+ },
+ {
+  "area": "Data and reporting admin",
+  "title": "Weekly dealer sales pack",
+  "activity": "Weekly DB report split and mailed per manager",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "har Monday subah ka kaam: SQL Server se pichle hafte ki dealer sales nikalo, Excel me Dealer_Sales_Week.xlsx banao, state wise total aur GST alag column me, top 10 dealers ek alag sheet me sort karke. Fir har regional manager ko (list D:\\Sales\\managers.xlsx me hai) sirf uske region ka data filter karke attachment me bhejo, aur jinka data zero ho unko skip karo. last me sab kuch log file me likh do",
+  "key_actions": [
+   "ooa.database/connect",
+   "ooa.database/query",
+   "ooa.database/disconnect",
+   "ooa.datatable/aggregate",
+   "ooa.datatable/sort",
+   "ooa.excel/create_workbook",
+   "ooa.excel/write_table",
+   "ooa.excel/add_sheet",
+   "ooa.excel/save",
+   "ooa.excel/close",
+   "ooa.excel/open",
+   "ooa.excel/rows",
+   "core/loop",
+   "ooa.datatable/filter",
+   "core/if",
+   "ooa.datatable/is_empty",
+   "ooa.datatable/write_to_file",
+   "ooa.email/send",
+   "ooa.log/write"
+  ],
+  "check": "SQL Server query for last week, state-wise aggregate with amount and GST sums, top-10 sorted sheet, workbook saved; loop over managers.xlsx rows, filter data by region, core/if skips empty results, per-manager file attached in email, and log/write at the end"
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Check vault credential expiry",
+  "activity": "credential expiry check and alert",
+  "level": "short",
+  "language": "English",
+  "request": "check how many days r left on the vault credential GSTPortal/filing-bot, if its expiring in less than 10 days raise an alert to the admins",
+  "key_actions": [
+   "ooa.vault/credential_expiry",
+   "core/if",
+   "ooa.jobs/raise_alert"
+  ],
+  "check": "Uses ooa.vault/credential_expiry on GSTPortal/filing-bot, a core/if on days_left < 10, and ooa.jobs/raise_alert inside the if; no password is read or shown."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "SFTP upload of GST outbox",
+  "activity": "SFTP upload with vault login",
+  "level": "short",
+  "language": "Hinglish",
+  "request": "D:\\Accounts\\GST\\Outbox ki saari json files sftp.company.com pe /gst/inbound folder me daal do, login vault ke SFTP/gst-upload credential se karna",
+  "key_actions": [
+   "ooa.file_transfer/connect",
+   "ooa.file_transfer/upload_files",
+   "ooa.file_transfer/disconnect"
+  ],
+  "check": "Connects to sftp.company.com with protocol SFTP using the SFTP/gst-upload credential (not a typed password), puts *.json from D:\\Accounts\\GST\\Outbox into /gst/inbound, then disconnects."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "PGP encrypt salary file",
+  "activity": "PGP encryption of a payroll file",
+  "level": "short",
+  "language": "English",
+  "request": "Import the bank's public key from D:\\Keys\\hdfc_pub.asc and PGP encrypt D:\\HR\\Payroll\\salary_dec_2026.xlsx with it, keep the .pgp file in the same folder",
+  "key_actions": [
+   "ooa.pgp/import_key",
+   "ooa.pgp/encrypt"
+  ],
+  "check": "Runs ooa.pgp/import_key on hdfc_pub.asc and then ooa.pgp/encrypt on the salary file with the target .pgp in D:\\HR\\Payroll (PGP, not ooa.crypto or PDF encrypt)."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Run script on a timer",
+  "activity": "scheduled script run",
+  "level": "short",
+  "language": "English",
+  "request": "Every 20 minutes for the next 6 hours run the python script D:\\Scripts\\sync_attendance.py",
+  "key_actions": [
+   "ooa.triggerloop/timer_tick",
+   "ooa.script/run_python"
+  ],
+  "check": "Uses ooa.triggerloop/timer_tick with interval 1200 seconds and max 21600 seconds, with ooa.script/run_python on the file nested inside it."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Process vendor invoice queue",
+  "activity": "workload queue processing",
+  "level": "medium",
+  "language": "English",
+  "request": "Work through every item in the VendorInvoices work queue: run D:\\Scripts\\validate_gstin.py with the item's GSTIN, if the script says valid mark the item completed, otherwise mark it failed as a business exception with reason Invalid GSTIN",
+  "key_actions": [
+   "core/loop",
+   "ooa.workload/each_item",
+   "ooa.script/run_python",
+   "core/if",
+   "ooa.workload/complete",
+   "ooa.workload/fail"
+  ],
+  "check": "Loops over the VendorInvoices queue with ooa.workload/each_item, runs the Python script per item, and in a core/if marks it complete or fails it (kind business, error Invalid GSTIN)."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Lock Tally before sync",
+  "activity": "lock around a shared system",
+  "level": "medium",
+  "language": "English",
+  "request": "only one bot should touch tally at a time.. take the lock tally-erp and wait max 10 min for it. if we dont get it raise a warning alert and stop the bot, else run D:\\Scripts\\tally_sync.ps1 and release the lock after",
+  "key_actions": [
+   "ooa.locks/acquire",
+   "core/if",
+   "ooa.jobs/raise_alert",
+   "core/stop",
+   "ooa.script/run_powershell",
+   "ooa.locks/release"
+  ],
+  "check": "ooa.locks/acquire on tally-erp with wait 600 s; core/if on not acquired leads to raise_alert (warning) and core/stop; else run_powershell on tally_sync.ps1 followed by ooa.locks/release."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Failed job report",
+  "activity": "job monitoring and alert",
+  "level": "medium",
+  "language": "Hinglish",
+  "request": "GST Reconciliation agent ke finished jobs nikalo (last 50), jo bhi failed hai uska job id aur error D:\\RPA\\Logs\\failed_jobs.log me likho, aur agar ek bhi failed mila to high severity alert raise karo",
+  "key_actions": [
+   "ooa.jobs/list_jobs",
+   "core/loop",
+   "core/if",
+   "ooa.log/write",
+   "core/if",
+   "ooa.jobs/raise_alert"
+  ],
+  "check": "ooa.jobs/list_jobs (status finished, agent GST Reconciliation, limit 50), a loop over the jobs with a core/if on status failed that writes the job id and error with ooa.log/write, and after the loop a core/if on the failed count > 0 that raises a high-severity alert."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Bank statement SFTP retry",
+  "activity": "SFTP download with retry and wait",
+  "level": "medium",
+  "language": "English",
+  "request": "Pull ICICI_stmt_today.csv from the bank SFTP /outgoing folder into D:\\Accounts\\Bank. the bank drops it late sometimes so if its not there yet try again every 15 minutes, max 4 tries",
+  "key_actions": [
+   "ooa.file_transfer/connect",
+   "core/loop",
+   "core/try",
+   "ooa.file_transfer/download",
+   "core/break",
+   "core/delay",
+   "ooa.file_transfer/disconnect"
+  ],
+  "check": "Connects once to SFTP, then a core/loop of 4 tries that downloads the file, does a core/break when it succeeds/exists, and otherwise does core/delay 15 minutes; disconnects at the end.",
+  "note": "Checker: Retry-until-the-file-arrives needs a way to notice the file is missing. ooa.file_transfer/download simply downloads a remote path and fails when the file is not there. Nothing in the key_actions catches that error or checks that the file exists, so the first missing attempt ends the run instead of waiting 15 minutes and trying again. Fix: put the download inside core/try (break on success, delay in the catch), or list the remote folder first and check for the file."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Scan bot log for errors",
+  "activity": "log check and alert",
+  "level": "medium",
+  "language": "English",
+  "request": "Read D:\\RPA\\Logs\\payroll_bot.log and count how many times ERROR appears; when it's more than 5 email it-support@company.com with the count and also raise an alert",
+  "key_actions": [
+   "ooa.file/read_text",
+   "ooa.string/count_occurrences",
+   "core/if",
+   "ooa.email/send",
+   "ooa.jobs/raise_alert"
+  ],
+  "check": "Reads the log with ooa.file/read_text, counts ERROR with ooa.string/count_occurrences, and in a core/if (count > 5) sends the email to it-support@company.com and calls ooa.jobs/raise_alert."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Nightly encrypted payment upload",
+  "activity": "lock, global value, PGP and SFTP upload",
+  "level": "long",
+  "language": "English",
+  "request": "Nightly vendor payment push: take the lock bank-sftp, read the shared value HDFC_Upload_Folder, then for each .csv payment file in D:\\Accounts\\Payments\\Outbox PGP encrypt it with the bank key, upload the .pgp to that folder on the HDFC SFTP (login from vault HDFC/sftp-bot), move the original csv to D:\\Accounts\\Payments\\Sent and write a log line per file. If anything fails raise a critical alert. Disconnect and release the lock at the end no matter what",
+  "key_actions": [
+   "ooa.locks/acquire",
+   "ooa.global_values/get",
+   "core/try",
+   "ooa.file_transfer/connect",
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "ooa.pgp/encrypt",
+   "ooa.file_transfer/upload",
+   "ooa.file/move",
+   "ooa.log/write",
+   "ooa.jobs/raise_alert",
+   "ooa.file_transfer/disconnect",
+   "ooa.locks/release"
+  ],
+  "check": "Acquires lock, reads global value, and in core/try connects to SFTP with the vault credential, then loops over *.csv to pgp/encrypt, upload into the shared-value folder, move the original to Sent and log each file. Catch raises a critical alert. Finally disconnects and releases the lock.",
+  "note": "Checker: The request says to log in with the vault credential HDFC/sftp-bot. ooa.credential_manager/read_credential reads Windows Credential Manager, a different store. In this catalog a vault credential goes straight into the Credential (vault) input of ooa.file_transfer/connect. Keeping read_credential would reward reading the wrong secret store."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Vendor PGP files into queue",
+  "activity": "SFTP download, PGP decrypt, workload queue, global value",
+  "level": "long",
+  "language": "Hinglish",
+  "request": "Vendor SFTP se /payout folder ki saari .pgp files D:\\Finance\\Inbound me download karo, har file ko hamari private key D:\\Keys\\company_priv.asc se decrypt karo (passphrase vault se), decrypted csv padh ke rows ko VendorPayments queue me daalo PAN ko reference rakh ke, duplicate skip. End me queue counts command center log me likho aur shared value LastVendorImport ko aaj ki date set karo",
+  "key_actions": [
+   "ooa.file_transfer/connect",
+   "ooa.file_transfer/download_files",
+   "ooa.file_transfer/disconnect",
+   "core/loop",
+   "ooa.file/files_in_folder",
+   "ooa.pgp/decrypt",
+   "ooa.csv/read",
+   "ooa.workload/add_items",
+   "ooa.workload/counts",
+   "ooa.log/log_to_command_center",
+   "ooa.datetime/now",
+   "ooa.datetime/format",
+   "ooa.global_values/set"
+  ],
+  "check": "Downloads *.pgp over SFTP and loops over each file to pgp/decrypt with the passphrase from the vault, then csv/read and workload/add_items into VendorPayments (reference column PAN, if_exists skip). After the loop: workload/counts logged to CommandCenter, and global_values/set LastVendorImport to today's date.",
+  "note": "Checker: The request says the PGP passphrase comes from the vault ('passphrase vault se'). ooa.credential_manager/read_credential reads Windows Credential Manager, not the vault. The vault credential should go directly into the passphrase input of ooa.pgp/decrypt (and the SFTP login into file_transfer/connect)."
+ },
+ {
+  "area": "Automation and platform admin",
+  "title": "Weekly platform health check",
+  "activity": "password rotation, queue backlog and stuck jobs",
+  "level": "long",
+  "language": "English",
+  "request": "Monday morning admin check pls: 1) for each service account in the shared value BotAccounts (comma separated) check the vault credential svc/<name> expiry, if under 7 days generate a new 16 char password, set it in AD, save it back to the vault with 90 days expiry and log it (no password in the log). 2) if the ClaimsQueue has more than 500 pending items raise a warning alert. 3) any job still running for more than 2 hours, stop it and log the job id. send a summary mail to rpa-admin@company.com at the end",
+  "key_actions": [
+   "ooa.global_values/get",
+   "ooa.string/split",
+   "core/loop",
+   "ooa.vault/credential_expiry",
+   "core/if",
+   "ooa.string/random_string",
+   "ooa.active_directory/connect",
+   "ooa.active_directory/set_password",
+   "ooa.vault/save_credential",
+   "ooa.log/write",
+   "ooa.workload/counts",
+   "core/if",
+   "ooa.jobs/raise_alert",
+   "ooa.jobs/list_jobs",
+   "core/loop",
+   "ooa.datetime/difference",
+   "core/if",
+   "ooa.jobs/stop_job",
+   "ooa.log/write",
+   "ooa.active_directory/disconnect",
+   "ooa.email/send"
+  ],
+  "check": "Three parts. (1) Loops over the split BotAccounts value with credential_expiry; if fewer than 7 days are left it runs random_string(16), AD set_password and vault/save_credential (90 days) and logs without the password. (2) workload/counts with an if on pending > 500 raises a warning alert. (3) list_jobs active, loops with datetime/difference > 2 h, then stop_job and log. Ends with ooa.email/send to rpa-admin@company.com."
+ }
+]

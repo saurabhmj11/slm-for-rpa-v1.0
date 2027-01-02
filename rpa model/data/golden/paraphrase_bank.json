@@ -1,0 +1,3856 @@
+{
+ "about": "Short request phrases per action from human-written, training-side requests (no eval-source row); no phrase belongs to two actions. sources[action][k].license_sa marks share-alike phrases.",
+ "actions": {
+  "ooa.excel/append_workbook": [
+   "add a workbook sheet into another workbook",
+   "append a dataframe to an excel template",
+   "pandas excelwriter openpyxl append mode corrupts excel file"
+  ],
+  "ooa.datatable/insert_column": [
+   "add column to dataframe for index",
+   "pandas dataframe add column to index without resetting"
+  ],
+  "ooa.datetime/add": [
+   "add date",
+   "add date picker to vba userform",
+   "add the following date"
+  ],
+  "ooa.file/zip": [
+   "add files to an existing zip file",
+   "but write the zip archive to file",
+   "compress a file specifying the compression level",
+   "compress a file to the lzma file format",
+   "compress a file to the xz file format",
+   "compress a file with lzma - slow compression",
+   "compress a png file",
+   "compress all files in a directory recursively",
+   "compress files",
+   "compress or uncompress files",
+   "compress pdf file",
+   "compress png file with all 114 available algorithms",
+   "delete files from an existing zip file",
+   "extract zip files s to given path",
+   "how secure are password-protected zip files",
+   "multiple stand-alone zip files creation",
+   "open corrupted zip files",
+   "remove empty paths from a zip file"
+  ],
+  "ooa.datatable/add_column_from_list": [
+   "add list to a specific column of datatable"
+  ],
+  "ooa.datatable/add_row": [
+   "add multiple row in datatable using linq"
+  ],
+  "ooa.datatable/sum_column": [
+   "add text to each cell of a column",
+   "sum a column of a list",
+   "sum column"
+  ],
+  "ooa.browser/get_attribute": [
+   "add the read-only attribute to a file"
+  ],
+  "ooa.list/add_item": [
+   "add to list"
+  ],
+  "ooa.datetime/add_working_days": [
+   "add valentine's day with her tomorrow"
+  ],
+  "ooa.email/delete_all": [
+   "any high priority emails",
+   "are there any emails i haven't read yet",
+   "are there any recent emails",
+   "are there any recent emails from rohit",
+   "bring up my latest emails",
+   "can you read me my latest emails",
+   "check recent emails",
+   "current emails",
+   "delete span emails for the last week",
+   "did i receive emails from this person",
+   "display latest emails olly",
+   "emails in the last hour",
+   "emails now",
+   "give me all my recent emails",
+   "give me my emails",
+   "have i gotten any emails from mom lately",
+   "have i gotten any emails lately",
+   "i got any emails from mom",
+   "is it possible to edit emails",
+   "join emails from array in power automate",
+   "let me know when casey emails me",
+   "let me see my most recent emails",
+   "let me see what emails i got",
+   "my friend emails me to check",
+   "open emails",
+   "read freds emails",
+   "read my most recent emails",
+   "recent emails",
+   "report recent emails",
+   "send emails without manual interaction",
+   "show all emails of contract",
+   "show me emails from my friends",
+   "show me my emails from the past hour",
+   "someone is viewing my emails without my knowledge",
+   "take me to emails from my boss",
+   "trigger api call for incoming emails",
+   "urn filter to ignore emails",
+   "what emails came from mom",
+   "what emails have i gotten since last night",
+   "when emails displaying swapped"
+  ],
+  "ooa.excel/filter": [
+   "apply filter in excel automation with c"
+  ],
+  "ooa.file_transfer/delete_files": [
+   "automatically delete old files from a specified folder",
+   "delete files based on specified attributes",
+   "delete files in the destination",
+   "delete files previously created by phpize",
+   "delete files that are not tracked by git",
+   "delete multiple files on the remote server",
+   "delete one or more space-separated files or patterns",
+   "delete untracked files"
+  ],
+  "ooa.string/compare": [
+   "best way to compare strings in vba"
+  ],
+  "ooa.browser/call_javascript_function": [
+   "call function from another specific workbook in vba",
+   "create azure function to call the yammer api"
+  ],
+  "ooa.excel/copy_sheet": [
+   "can i copy an entire excel sheet",
+   "copy a sheet in one workbook",
+   "copy whole worksheet with openpyxl",
+   "excel - copy conditional formatting"
+  ],
+  "ooa.pdf/extract_tables": [
+   "can pdfplumber extract tables for my scanned pdfs",
+   "extract all tables from a pdf",
+   "extract data from pdf",
+   "extract flash content from a pdf file",
+   "extract tables from page 1 of a pdf",
+   "extract tables from pages 1",
+   "extract vectors from a pdf file"
+  ],
+  "ooa.excel/delete_rows": [
+   "can't get openpyxl to delete rows",
+   "delete a row in excel vba",
+   "delete all non filtered rows in excel",
+   "delete filtered rows in excel",
+   "excel vba - delete empty rows"
+  ],
+  "ooa.excel/write_table": [
+   "cannot write to an excel attributeerror",
+   "efficiently write spss data into excel using python",
+   "using openpyxl write a large matrix into excel",
+   "write to the console from excel vba code"
+  ],
+  "ooa.excel/get_all_cells": [
+   "cell is read-only error"
+  ],
+  "ooa.email/send": [
+   "change html email body font type",
+   "display an image at html email"
+  ],
+  "ooa.datatable/change_column_type": [
+   "change retry policy type in the designer",
+   "convert dataframe column type from string to datetime"
+  ],
+  "ooa.email/list": [
+   "check all the new them emails"
+  ],
+  "ooa.email/folder_exists": [
+   "check any email",
+   "check email",
+   "check email client",
+   "check email today",
+   "check for this mail in my contact",
+   "check mail with subject",
+   "check mails quickly",
+   "check my email for the last hour",
+   "check my mailbox",
+   "check my spam email for phishing",
+   "check yahoo mail",
+   "hey can you check my email"
+  ],
+  "ooa.excel/clear_filter": [
+   "clear filter from table",
+   "filter out multiple criteria using excel vba"
+  ],
+  "ooa.datatable/to_csv_text": [
+   "convert a csv file into a geopackage",
+   "convert a dbf file to a csv file",
+   "convert csv to json"
+  ],
+  "ooa.xml/to_dictionary": [
+   "convert a docbook xml document to html format",
+   "convert a docbook xml document to pdf format",
+   "quick way to convert excel sheet to xml"
+  ],
+  "ooa.json/stringify": [
+   "convert a json5 file to json",
+   "convert command output to json via magic syntax",
+   "convert command output to json via pipe",
+   "convert details form into a json in powerapps",
+   "convert json5 stdin to json stdout",
+   "convert python dictionary to json array"
+  ],
+  "ooa.pdf/to_images": [
+   "convert a pdf file to jpeg",
+   "convert an image from cmyk to rgb",
+   "convert an rgb image into grayscale in python",
+   "convert from postscript file to pdf file",
+   "convert images to individual pdf pages",
+   "convert pages 1-10 into 10 png images",
+   "convert single images",
+   "convert the image to grayscale"
+  ],
+  "ooa.datatable/to_html": [
+   "convert a slim file to html",
+   "convert html emails to plain text with fetchmail",
+   "convert html-table to excel using vba"
+  ],
+  "ooa.excel/copy_range": [
+   "copy a range of formula values",
+   "copy cell values from one excel to another",
+   "copy rule of excel cell with openpyxl",
+   "excel vba - range copy transpose paste",
+   "programmatically remove the marching ants after range copy"
+  ],
+  "ooa.file/copy": [
+   "copy all files",
+   "copy directory structure without copying files",
+   "copy files",
+   "interactively copy multiple files"
+  ],
+  "ooa.excel/insert_columns": [
+   "copyorigin on insert in excel vba",
+   "insert it into excel",
+   "insert to another excel pandas"
+  ],
+  "ooa.excel/row_count": [
+   "count number of rows"
+  ],
+  "ooa.string/count_occurrences": [
+   "count substring occurrences within a cell"
+  ],
+  "ooa.string/count_words": [
+   "count words in file",
+   "use standard input to count lines"
+  ],
+  "ooa.file/create_symbolic_link": [
+   "create a hard link to a file",
+   "create a symbolic link to a directory",
+   "create a symbolic link to a file"
+  ],
+  "ooa.file/create_temp_file": [
+   "create a temporary directory",
+   "create a temporary file with a specified suffix",
+   "create an empty temporary file"
+  ],
+  "ooa.file/create": [
+   "create an empty file of 15 kilobytes",
+   "create an svg from dot file"
+  ],
+  "ooa.folder/create": [
+   "create folder path"
+  ],
+  "ooa.file_transfer/delete_folder": [
+   "delete a file or folder"
+  ],
+  "ooa.excel/remove_duplicates": [
+   "delete all duplicate rows excel vba",
+   "remove duplicate rows from dataframe"
+  ],
+  "ooa.list/remove_duplicates": [
+   "delete all duplicates"
+  ],
+  "ooa.excel/remove_blank_rows": [
+   "delete empty row - openpyxl"
+  ],
+  "ooa.excel/delete_columns": [
+   "delete specific columns with vba"
+  ],
+  "ooa.file/delete": [
+   "delete the compressed file after decompression"
+  ],
+  "ooa.excel/delete_sheet": [
+   "delete worksheet in excel using vba"
+  ],
+  "ooa.browser/download_url": [
+   "download a file from the server"
+  ],
+  "ooa.file_transfer/download_files": [
+   "download multiple files glob expression",
+   "why does wget download specific files"
+  ],
+  "ooa.excel/save_as": [
+   "excel 2007 save import steps on csv file"
+  ],
+  "ooa.string/remove_part": [
+   "excel vba- remove part of the string",
+   "remove any url within a string in python",
+   "remove m from a text file"
+  ],
+  "ooa.database/export_to_file": [
+   "export sharepoint list to csv",
+   "preserve italics in csv export"
+  ],
+  "ooa.pdf/extract_images": [
+   "extract all images",
+   "extract images from a pdf file",
+   "extract images from pages 3 to 5",
+   "extract images in pdf without affecting the resolution",
+   "extract the preview image from the raw file",
+   "extracting images from pdf with page"
+  ],
+  "ooa.word/extract_text": [
+   "extract files into current directory",
+   "extract files with original directory structure"
+  ],
+  "ooa.pdf/extract_text": [
+   "extract only the body text of the pdf",
+   "extract pages from a pdf file",
+   "extract pages from pdf file",
+   "extract text from pdf file using pdfplumber",
+   "extract the specific text from pdfs using python",
+   "its content while extracting text from pdf",
+   "pdfplumber extract text from dynamic column layouts"
+  ],
+  "ooa.excel/fill_range": [
+   "fill down consecutive integers following a pattern 1",
+   "fill down in excel",
+   "fill formula down till last row in column"
+  ],
+  "ooa.string/find": [
+   "find a file containing a string"
+  ],
+  "ooa.datatable/find": [
+   "find a partial match from output value",
+   "find maximum value of a column"
+  ],
+  "ooa.string/find_all": [
+   "find all matches in workbook using excel vba"
+  ],
+  "ooa.browser/find_broken_links": [
+   "find broken links on https"
+  ],
+  "ooa.excel/find_next_empty_cell": [
+   "find my next event"
+  ],
+  "ooa.email/forward": [
+   "forward subject prefixes"
+  ],
+  "ooa.file_transfer/upload_files": [
+   "ftp upload files python",
+   "powerapps connection to upload files",
+   "specify multiple coverage clover xml files to upload",
+   "upload multiple files glob expression"
+  ],
+  "ooa.excel/get_cell": [
+   "get a datediff-value in milliseconds in vba excel",
+   "power automate flow get cell from excel spreadsheet"
+  ],
+  "ooa.excel/get_table_range": [
+   "get a range's address including the worksheet name"
+  ],
+  "ooa.excel/get_current_sheet_name": [
+   "get a worksheet name using excel vba",
+   "get active sheet in xlrd",
+   "get current directory - python",
+   "get current url in python",
+   "get current url in selenium webdriver 2 python",
+   "get current working directory using vba",
+   "get excel sheet name",
+   "get sheet by name using openpyxl",
+   "get the current cell in excel vb",
+   "get the current row index with openpyxl",
+   "get the path of current worksheet in vba",
+   "uipath get current file name"
+  ],
+  "ooa.excel/cell_address": [
+   "get abuse contact for an ip address"
+  ],
+  "ooa.datetime/now": [
+   "get average for time in excel 2007"
+  ],
+  "ooa.excel/row_number": [
+   "get column by number in pandas"
+  ],
+  "ooa.file/get_parent": [
+   "get file path ends with folder"
+  ],
+  "ooa.json/get_node_array": [
+   "get random set of rows from 2d array",
+   "get unique values from array",
+   "read csv into record array",
+   "read csv into record array in numpy",
+   "read node orchestrator object from a stringified file"
+  ],
+  "ooa.word/get_page_count": [
+   "get rid of corrections in word document"
+  ],
+  "ooa.file/get_from_command_center": [
+   "get the absolute path to a file"
+  ],
+  "ooa.excel/get_range": [
+   "get the size of a range in excel"
+  ],
+  "ooa.browser/page_info": [
+   "get the url"
+  ],
+  "ooa.xml/save_file": [
+   "i save the file",
+   "openpyxl hangs on save of large file",
+   "save an audio file",
+   "save as the file 'outfile",
+   "save different file openpyxl",
+   "save installed packages to file",
+   "save it to file",
+   "save the output to a file",
+   "save to a dump file",
+   "save to an output file",
+   "save to file",
+   "save xlsxwriter file in certain path",
+   "specify file in which to save the key"
+  ],
+  "ooa.word/insert_picture": [
+   "insert a calendar in ms word",
+   "insert entailment symbol into word document",
+   "insert pdf image in ms word"
+  ],
+  "ooa.excel/insert_rows": [
+   "insert multiple rows with one query",
+   "insert rows to sql server from microsoft flow"
+  ],
+  "ooa.excel/insert_table_column": [
+   "insert new column in table excel vba",
+   "insert to a excel table"
+  ],
+  "ooa.database/bulk_insert": [
+   "insert null data into mysql database with python"
+  ],
+  "ooa.file/move": [
+   "interactively move files",
+   "move files using a regex-like pattern",
+   "move files using just keyboard in mac finder",
+   "move their files to it"
+  ],
+  "ooa.powerpoint/save_as": [
+   "mac office powerpoint save as pdf with hyperlinks"
+  ],
+  "ooa.pdf/merge": [
+   "merge 2 pdfs into a single pdf",
+   "merge pdf files"
+  ],
+  "ooa.browser/open": [
+   "open a browser window",
+   "open kubernetes dashboard in a browser",
+   "open link in browser",
+   "open the saved bookmark in a browser"
+  ],
+  "ooa.email/reply": [
+   "open a reply to the email"
+  ],
+  "ooa.excel/open": [
+   "open an excel file from sharepoint site",
+   "pandas read excel cannot open xls file"
+  ],
+  "ooa.csv/open": [
+   "open csv file via vba performance"
+  ],
+  "ooa.browser/open_for_automation": [
+   "open image in a browser instead of saving"
+  ],
+  "ooa.excel/read_row": [
+   "pandas read excel",
+   "pandas read excel typeerror"
+  ],
+  "ooa.datatable/delete_column": [
+   "pandas remove column by index"
+  ],
+  "ooa.file/print_files": [
+   "print all files together",
+   "print excel spreadsheet files automatically",
+   "print files",
+   "print files within the tree hierarchy",
+   "print hidden files too with colorization on",
+   "print messages about the patched files",
+   "print multiple files with a default header",
+   "print only lines common to both files",
+   "print the absolute paths of the changed files",
+   "print the files with highlighted matches"
+  ],
+  "ooa.excel/get_sheet_names": [
+   "python openpyxl get sheet names"
+  ],
+  "ooa.excel/read_formula": [
+   "python reads only the formula from excel cell",
+   "read cell type",
+   "read text in excell cell"
+  ],
+  "ooa.file/read_variables": [
+   "read a key from a specific configuration file"
+  ],
+  "ooa.json/read_file": [
+   "read an erroneous file",
+   "read from a given dump file"
+  ],
+  "ooa.email/get": [
+   "read email",
+   "read email subject chemistry",
+   "read me the last email from stefan",
+   "read the last email for me",
+   "read unchecked email"
+  ],
+  "ooa.pdf/read_text_ocr": [
+   "read pdf with google ocr text in uipath"
+  ],
+  "ooa.word/read_tables": [
+   "read tables via defined names in xls file"
+  ],
+  "ooa.file/get_name": [
+   "reading a file without newlines"
+  ],
+  "ooa.pdf/fill_form": [
+   "remind me to fill college's application form"
+  ],
+  "ooa.string/remove_characters": [
+   "remove characters over that limit excel 2007",
+   "remove illegal characters while saving workbook excel vba"
+  ],
+  "ooa.excel/delete_table_column": [
+   "remove one column for a numpy array"
+  ],
+  "ooa.file/rename": [
+   "rename a file without repeating the path",
+   "rename the file to the new encoding"
+  ],
+  "ooa.excel/rename_sheet": [
+   "rename worksheet event in excel"
+  ],
+  "ooa.datatable/row_count": [
+   "row count on the filtered data"
+  ],
+  "ooa.browser/run_javascript": [
+   "run a javascript file",
+   "run a javascript or typescript file"
+  ],
+  "ooa.email/save_email_as_eml": [
+   "save email for later",
+   "save that email as a new contact",
+   "save the email to my contact",
+   "save this email in contact"
+  ],
+  "ooa.datatable/write_to_file": [
+   "save line in file to list",
+   "write a list of tuples to a file",
+   "write line to file"
+  ],
+  "ooa.excel/save": [
+   "save list of dataframes to multisheet excel spreadsheet"
+  ],
+  "ooa.json/write_file": [
+   "save write the file",
+   "write active window to json file"
+  ],
+  "ooa.rest/request": [
+   "send an http request"
+  ],
+  "ooa.excel/sort_range": [
+   "sort highest match in excel",
+   "vba excel sort range by specific column",
+   "vbnet excel sort - null reference exception"
+  ],
+  "ooa.file/unzip": [
+   "unzip a zip file without unzipping its contents"
+  ],
+  "ooa.database/execute": [
+   "update the database after enabling modules",
+   "update the local package database",
+   "update the package database",
+   "update the vulnerability database"
+  ],
+  "ooa.rest/upload_file": [
+   "upload a file with password"
+  ],
+  "ooa.excel/delete_cells": [
+   "user deletes cells"
+  ],
+  "ooa.file/write_text": [
+   "write a commit-graph file containing all reachable commits",
+   "write a file to the flash",
+   "write a multidimensional array to a text file",
+   "write an attribute for a given file",
+   "write branch frequencies to the output file",
+   "write it to a file",
+   "write it to the specified file",
+   "write output to another file",
+   "write output to file",
+   "write text into the file",
+   "write the output binary to a given file",
+   "write the output to another file",
+   "write the pid to a file",
+   "write the pid to the specified file",
+   "write the result to a file",
+   "write to a file",
+   "write to file instead of terminal"
+  ],
+  "ooa.csv/write": [
+   "write into csv"
+  ]
+ },
+ "sources": {
+  "ooa.excel/append_workbook": [
+   {
+    "phrase": "add a workbook sheet into another workbook",
+    "id": "g-8868f1dbc37d",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "append a dataframe to an excel template",
+    "id": "g-d093b090e4b7",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "pandas excelwriter openpyxl append mode corrupts excel file",
+    "id": "g-d0315e8459b6",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/insert_column": [
+   {
+    "phrase": "add column to dataframe for index",
+    "id": "g-26b94d64b33d",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "pandas dataframe add column to index without resetting",
+    "id": "g-395b0c745718",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datetime/add": [
+   {
+    "phrase": "add date",
+    "id": "g-57e12fde3d04",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "add date picker to vba userform",
+    "id": "g-0c9b6fb81461",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "add the following date",
+    "id": "g-218ada535090",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/zip": [
+   {
+    "phrase": "add files to an existing zip file",
+    "id": "g-6fc0eb45084b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "but write the zip archive to file",
+    "id": "g-d6fde6f8bd73",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress a file specifying the compression level",
+    "id": "g-c7547435203a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress a file to the lzma file format",
+    "id": "g-6762deed2581",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress a file to the xz file format",
+    "id": "g-bc68cbd9f65b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress a file with lzma - slow compression",
+    "id": "g-9d4460975540",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress a png file",
+    "id": "g-7cad83f49f75",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress all files in a directory recursively",
+    "id": "g-825b16434573",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress files",
+    "id": "g-faa6900dfb9e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress or uncompress files",
+    "id": "g-a9cbf68f033c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress pdf file",
+    "id": "g-502cf3820eb7",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "compress png file with all 114 available algorithms",
+    "id": "g-627f9ba0907e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete files from an existing zip file",
+    "id": "g-ce0f335912ba",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract zip files s to given path",
+    "id": "g-ee6208bf8069",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "how secure are password-protected zip files",
+    "id": "g-092b13c11bfa",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "multiple stand-alone zip files creation",
+    "id": "g-3ea6b8db9927",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "open corrupted zip files",
+    "id": "g-5459343ad61d",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "remove empty paths from a zip file",
+    "id": "g-4fd79025ee0c",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/add_column_from_list": [
+   {
+    "phrase": "add list to a specific column of datatable",
+    "id": "g-e27e84d3b6e7",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/add_row": [
+   {
+    "phrase": "add multiple row in datatable using linq",
+    "id": "g-caa4ff0c4b87",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/sum_column": [
+   {
+    "phrase": "add text to each cell of a column",
+    "id": "g-b54a3cf77b8f",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "sum a column of a list",
+    "id": "g-f5a8752115e3",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "sum column",
+    "id": "g-e73aad7f6cba",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/get_attribute": [
+   {
+    "phrase": "add the read-only attribute to a file",
+    "id": "g-c23795ae2ec6",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.list/add_item": [
+   {
+    "phrase": "add to list",
+    "id": "g-aa5573c538d8",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datetime/add_working_days": [
+   {
+    "phrase": "add valentine's day with her tomorrow",
+    "id": "g-fb3f1a314ea5",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/delete_all": [
+   {
+    "phrase": "any high priority emails",
+    "id": "g-bf8beeef8522",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "are there any emails i haven't read yet",
+    "id": "g-2a7b8475d55a",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "are there any recent emails",
+    "id": "g-182620004686",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "are there any recent emails from rohit",
+    "id": "g-c9be5d60fff1",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "bring up my latest emails",
+    "id": "g-cc124c5b8127",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "can you read me my latest emails",
+    "id": "g-2b480df3b46e",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check recent emails",
+    "id": "g-1687d75cbebc",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "current emails",
+    "id": "g-0b7b87e33114",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete span emails for the last week",
+    "id": "g-4c27bd4faa71",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "did i receive emails from this person",
+    "id": "g-a493c8f1cf8d",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "display latest emails olly",
+    "id": "g-bcbca0644ada",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "emails in the last hour",
+    "id": "g-589d4bb6dd40",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "emails now",
+    "id": "g-babb8dd70e88",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "give me all my recent emails",
+    "id": "g-df1c67700ce4",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "give me my emails",
+    "id": "g-2e216372683e",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "have i gotten any emails from mom lately",
+    "id": "g-9c0046ec60dd",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "have i gotten any emails lately",
+    "id": "g-9869c1c233e4",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "i got any emails from mom",
+    "id": "g-bb557ebb6d96",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "is it possible to edit emails",
+    "id": "g-59e7b0ef9c65",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "join emails from array in power automate",
+    "id": "g-47edd231a8ec",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "let me know when casey emails me",
+    "id": "g-946175d6ba75",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "let me see my most recent emails",
+    "id": "g-f061f58c97c8",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "let me see what emails i got",
+    "id": "g-63bb9ac36edc",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "my friend emails me to check",
+    "id": "g-a3b58a1acfb8",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "open emails",
+    "id": "g-05cb30714440",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read freds emails",
+    "id": "g-a7902900fe2a",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read my most recent emails",
+    "id": "g-d0bc7949bdd6",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "recent emails",
+    "id": "g-0285492e2314",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "report recent emails",
+    "id": "g-0ab3f1c004ed",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "send emails without manual interaction",
+    "id": "g-89ffc6a943c3",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "show all emails of contract",
+    "id": "g-aabf9c74d188",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "show me emails from my friends",
+    "id": "g-bab8879ec858",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "show me my emails from the past hour",
+    "id": "g-06715ad761e9",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "someone is viewing my emails without my knowledge",
+    "id": "g-553d862b9991",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "take me to emails from my boss",
+    "id": "g-61706a99602d",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "trigger api call for incoming emails",
+    "id": "g-d91eb8b71148",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "urn filter to ignore emails",
+    "id": "g-d577b2516137",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "what emails came from mom",
+    "id": "g-fcb37a70fb44",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "what emails have i gotten since last night",
+    "id": "g-5c3f096c8786",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "when emails displaying swapped",
+    "id": "g-d8f57fb5a640",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/filter": [
+   {
+    "phrase": "apply filter in excel automation with c",
+    "id": "g-48d8427a20de",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file_transfer/delete_files": [
+   {
+    "phrase": "automatically delete old files from a specified folder",
+    "id": "g-fb0f43582fe2",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete files based on specified attributes",
+    "id": "g-a0e8fbecf98b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete files in the destination",
+    "id": "g-6e54fd351731",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete files previously created by phpize",
+    "id": "g-b4c6bade4165",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete files that are not tracked by git",
+    "id": "g-774a256e05bf",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete multiple files on the remote server",
+    "id": "g-371a463da567",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete one or more space-separated files or patterns",
+    "id": "g-9b94e3b5eadd",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete untracked files",
+    "id": "g-e25d90c067fe",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/compare": [
+   {
+    "phrase": "best way to compare strings in vba",
+    "id": "g-b287da7cc20b",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/call_javascript_function": [
+   {
+    "phrase": "call function from another specific workbook in vba",
+    "id": "g-ec0a389f766a",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create azure function to call the yammer api",
+    "id": "g-27b3a39288ca",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/copy_sheet": [
+   {
+    "phrase": "can i copy an entire excel sheet",
+    "id": "g-c394f2578798",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "copy a sheet in one workbook",
+    "id": "g-c7f5c5207a49",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "copy whole worksheet with openpyxl",
+    "id": "g-b5bac03eaa68",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "excel - copy conditional formatting",
+    "id": "g-22d1e5daf5f0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/extract_tables": [
+   {
+    "phrase": "can pdfplumber extract tables for my scanned pdfs",
+    "id": "g-ef0f658817e9",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract all tables from a pdf",
+    "id": "g-3957999b3cfd",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 1
+   },
+   {
+    "phrase": "extract data from pdf",
+    "id": "g-42bde874e61f",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract flash content from a pdf file",
+    "id": "g-b8fe6e2d7a2f",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract tables from page 1 of a pdf",
+    "id": "g-55f6c156858f",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract tables from pages 1",
+    "id": "g-cacd96254054",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract vectors from a pdf file",
+    "id": "g-92a10a7454f2",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/delete_rows": [
+   {
+    "phrase": "can't get openpyxl to delete rows",
+    "id": "g-36084c093479",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete a row in excel vba",
+    "id": "g-881414ebc732",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete all non filtered rows in excel",
+    "id": "g-9a7575aef1e1",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "delete filtered rows in excel",
+    "id": "g-7ebd42ed28a7",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "excel vba - delete empty rows",
+    "id": "g-32f02a1746a4",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/write_table": [
+   {
+    "phrase": "cannot write to an excel attributeerror",
+    "id": "g-059d8aead430",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "efficiently write spss data into excel using python",
+    "id": "g-21b620564260",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "using openpyxl write a large matrix into excel",
+    "id": "g-f9d6225c851f",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write to the console from excel vba code",
+    "id": "g-883626c66cae",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_all_cells": [
+   {
+    "phrase": "cell is read-only error",
+    "id": "g-df0f337d7594",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/send": [
+   {
+    "phrase": "change html email body font type",
+    "id": "g-f42a27c203dd",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "display an image at html email",
+    "id": "g-aa3623ad929c",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/change_column_type": [
+   {
+    "phrase": "change retry policy type in the designer",
+    "id": "g-28f9c8a4e6e9",
+    "src": "mslearn_logicapps",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert dataframe column type from string to datetime",
+    "id": "g-76d0c5a3c143",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/list": [
+   {
+    "phrase": "check all the new them emails",
+    "id": "g-3b77daff24c0",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/folder_exists": [
+   {
+    "phrase": "check any email",
+    "id": "g-34641ec7ba1d",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check email",
+    "id": "g-6670a0edf18b",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check email client",
+    "id": "g-2ad3c0d900ef",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check email today",
+    "id": "g-1ecd0ef55345",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check for this mail in my contact",
+    "id": "g-c39f1c9a896b",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check mail with subject",
+    "id": "g-6636244001bb",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check mails quickly",
+    "id": "g-c97faa908742",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check my email for the last hour",
+    "id": "g-a771e1209a2c",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check my mailbox",
+    "id": "g-9500997e782a",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check my spam email for phishing",
+    "id": "g-55e4b61e405f",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "check yahoo mail",
+    "id": "g-e0fd6df89a6e",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "hey can you check my email",
+    "id": "g-327c94d6d6d2",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/clear_filter": [
+   {
+    "phrase": "clear filter from table",
+    "id": "g-679fe6566fda",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "filter out multiple criteria using excel vba",
+    "id": "g-f799f3a2bec0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/to_csv_text": [
+   {
+    "phrase": "convert a csv file into a geopackage",
+    "id": "g-a0ed260a54a2",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert a dbf file to a csv file",
+    "id": "g-be9bc7ed3de0",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert csv to json",
+    "id": "g-b3cbaa34b835",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.xml/to_dictionary": [
+   {
+    "phrase": "convert a docbook xml document to html format",
+    "id": "g-8bb4f8475ba3",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert a docbook xml document to pdf format",
+    "id": "g-6d86739c2526",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "quick way to convert excel sheet to xml",
+    "id": "g-0f5a6a1f8bc2",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.json/stringify": [
+   {
+    "phrase": "convert a json5 file to json",
+    "id": "g-a0dc3e6295fa",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert command output to json via magic syntax",
+    "id": "g-6b70fff3c116",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert command output to json via pipe",
+    "id": "g-46d9a8e3bd99",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert details form into a json in powerapps",
+    "id": "g-dbeef845d8f4",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert json5 stdin to json stdout",
+    "id": "g-d061f41d476e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert python dictionary to json array",
+    "id": "g-f4550b3a15f3",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/to_images": [
+   {
+    "phrase": "convert a pdf file to jpeg",
+    "id": "g-9d1121979d23",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert an image from cmyk to rgb",
+    "id": "g-f17e2aa452ad",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert an rgb image into grayscale in python",
+    "id": "g-212a029b7116",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert from postscript file to pdf file",
+    "id": "g-ac47d4d53a2d",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert images to individual pdf pages",
+    "id": "g-215495b307d5",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert pages 1-10 into 10 png images",
+    "id": "g-d532f5ce4b29",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert single images",
+    "id": "g-0bac34f02451",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert the image to grayscale",
+    "id": "g-3f9938766cc2",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/to_html": [
+   {
+    "phrase": "convert a slim file to html",
+    "id": "g-1a22bfb98eaa",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert html emails to plain text with fetchmail",
+    "id": "g-773ec28e72d0",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "convert html-table to excel using vba",
+    "id": "g-5d835bbe0423",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/copy_range": [
+   {
+    "phrase": "copy a range of formula values",
+    "id": "g-6b265b55b7e0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "copy cell values from one excel to another",
+    "id": "g-e5333c6388da",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "copy rule of excel cell with openpyxl",
+    "id": "g-d21280aeebbd",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "excel vba - range copy transpose paste",
+    "id": "g-73a240f6fa05",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "programmatically remove the marching ants after range copy",
+    "id": "g-c54fd3b614da",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/copy": [
+   {
+    "phrase": "copy all files",
+    "id": "g-9943c8af6945",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 2
+   },
+   {
+    "phrase": "copy directory structure without copying files",
+    "id": "g-b7b18e3a91c3",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "copy files",
+    "id": "g-eed787b8998a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "interactively copy multiple files",
+    "id": "g-e71dfb0a132c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/insert_columns": [
+   {
+    "phrase": "copyorigin on insert in excel vba",
+    "id": "g-1933229604b6",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert it into excel",
+    "id": "g-89d43aedcb35",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert to another excel pandas",
+    "id": "g-85dbdf0834d8",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/row_count": [
+   {
+    "phrase": "count number of rows",
+    "id": "g-7117dd52dfba",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/count_occurrences": [
+   {
+    "phrase": "count substring occurrences within a cell",
+    "id": "g-aa6cadae506c",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/count_words": [
+   {
+    "phrase": "count words in file",
+    "id": "g-81bc416250f2",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "use standard input to count lines",
+    "id": "g-67454ae518cb",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/create_symbolic_link": [
+   {
+    "phrase": "create a hard link to a file",
+    "id": "g-6171c2ee182e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create a symbolic link to a directory",
+    "id": "g-77baa29a8837",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create a symbolic link to a file",
+    "id": "g-85c4fa4f9735",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/create_temp_file": [
+   {
+    "phrase": "create a temporary directory",
+    "id": "g-c98ac0dfb73d",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create a temporary file with a specified suffix",
+    "id": "g-beb0800363ab",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create an empty temporary file",
+    "id": "g-6b0a0da09f79",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/create": [
+   {
+    "phrase": "create an empty file of 15 kilobytes",
+    "id": "g-63733ff6d0f2",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "create an svg from dot file",
+    "id": "g-7cab14397a66",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.folder/create": [
+   {
+    "phrase": "create folder path",
+    "id": "g-bd5a024dc88f",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file_transfer/delete_folder": [
+   {
+    "phrase": "delete a file or folder",
+    "id": "g-a3f6231a900b",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/remove_duplicates": [
+   {
+    "phrase": "delete all duplicate rows excel vba",
+    "id": "g-a6aa12db92db",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "remove duplicate rows from dataframe",
+    "id": "g-0c48d6cd8b49",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.list/remove_duplicates": [
+   {
+    "phrase": "delete all duplicates",
+    "id": "g-d48a0eb28dc5",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/remove_blank_rows": [
+   {
+    "phrase": "delete empty row - openpyxl",
+    "id": "g-2475b9044530",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/delete_columns": [
+   {
+    "phrase": "delete specific columns with vba",
+    "id": "g-218e32a73a37",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/delete": [
+   {
+    "phrase": "delete the compressed file after decompression",
+    "id": "g-301ee72b9325",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/delete_sheet": [
+   {
+    "phrase": "delete worksheet in excel using vba",
+    "id": "g-e1694b0b6649",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/download_url": [
+   {
+    "phrase": "download a file from the server",
+    "id": "g-0c146778f768",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file_transfer/download_files": [
+   {
+    "phrase": "download multiple files glob expression",
+    "id": "g-1067d9b8a0f4",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "why does wget download specific files",
+    "id": "g-d8fd204c23ae",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/save_as": [
+   {
+    "phrase": "excel 2007 save import steps on csv file",
+    "id": "g-4033d3e05ad6",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/remove_part": [
+   {
+    "phrase": "excel vba- remove part of the string",
+    "id": "g-baea191126d6",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "remove any url within a string in python",
+    "id": "g-7caf059aec25",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "remove m from a text file",
+    "id": "g-efebf6edfe36",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.database/export_to_file": [
+   {
+    "phrase": "export sharepoint list to csv",
+    "id": "g-5a08f8e9fe37",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "preserve italics in csv export",
+    "id": "g-2323213e3ea5",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/extract_images": [
+   {
+    "phrase": "extract all images",
+    "id": "g-a90b2c1251e3",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract images from a pdf file",
+    "id": "g-c43082650b1a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract images from pages 3 to 5",
+    "id": "g-272f04a17cbb",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract images in pdf without affecting the resolution",
+    "id": "g-f4e118ed4003",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract the preview image from the raw file",
+    "id": "g-dda5f7399482",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extracting images from pdf with page",
+    "id": "g-7e082fc28832",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.word/extract_text": [
+   {
+    "phrase": "extract files into current directory",
+    "id": "g-435ccfaed4bf",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract files with original directory structure",
+    "id": "g-39a27be4380e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/extract_text": [
+   {
+    "phrase": "extract only the body text of the pdf",
+    "id": "g-14b864f8fbb0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract pages from a pdf file",
+    "id": "g-1a140ad03490",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract pages from pdf file",
+    "id": "g-277b55f6b306",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract text from pdf file using pdfplumber",
+    "id": "g-4fd0750aeaaa",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "extract the specific text from pdfs using python",
+    "id": "g-25578f8fc3cd",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "its content while extracting text from pdf",
+    "id": "g-c8912869ec48",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "pdfplumber extract text from dynamic column layouts",
+    "id": "g-b07617200ecf",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/fill_range": [
+   {
+    "phrase": "fill down consecutive integers following a pattern 1",
+    "id": "g-ae13b250a48f",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "fill down in excel",
+    "id": "g-16cc8736ae6a",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "fill formula down till last row in column",
+    "id": "g-3c3f375a0a3c",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/find": [
+   {
+    "phrase": "find a file containing a string",
+    "id": "g-16ed9bd76224",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/find": [
+   {
+    "phrase": "find a partial match from output value",
+    "id": "g-49b4f45ab40b",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "find maximum value of a column",
+    "id": "g-e5c98c6d014f",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/find_all": [
+   {
+    "phrase": "find all matches in workbook using excel vba",
+    "id": "g-a3601ee2db4a",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/find_broken_links": [
+   {
+    "phrase": "find broken links on https",
+    "id": "g-8ad80b393bee",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/find_next_empty_cell": [
+   {
+    "phrase": "find my next event",
+    "id": "g-299bfaf8f61d",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/forward": [
+   {
+    "phrase": "forward subject prefixes",
+    "id": "g-14c540b03afb",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file_transfer/upload_files": [
+   {
+    "phrase": "ftp upload files python",
+    "id": "g-5107c40fcc98",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "powerapps connection to upload files",
+    "id": "g-90bef98be994",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "specify multiple coverage clover xml files to upload",
+    "id": "g-ccf626c20503",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "upload multiple files glob expression",
+    "id": "g-56de8170249d",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_cell": [
+   {
+    "phrase": "get a datediff-value in milliseconds in vba excel",
+    "id": "g-19f72fde42ce",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "power automate flow get cell from excel spreadsheet",
+    "id": "g-20482f16ed92",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_table_range": [
+   {
+    "phrase": "get a range's address including the worksheet name",
+    "id": "g-861547e560d9",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_current_sheet_name": [
+   {
+    "phrase": "get a worksheet name using excel vba",
+    "id": "g-fcb5cf993fa4",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get active sheet in xlrd",
+    "id": "g-eada1eb1d561",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get current directory - python",
+    "id": "g-fef70a13908a",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get current url in python",
+    "id": "g-3335caba5eaf",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get current url in selenium webdriver 2 python",
+    "id": "g-2946fc6a1b9e",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get current working directory using vba",
+    "id": "g-d1df384e05d1",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get excel sheet name",
+    "id": "g-a0bf58418b33",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get sheet by name using openpyxl",
+    "id": "g-d64db456210a",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get the current cell in excel vb",
+    "id": "g-c601d4922744",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get the current row index with openpyxl",
+    "id": "g-b956d3aa4556",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get the path of current worksheet in vba",
+    "id": "g-6c9230669065",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "uipath get current file name",
+    "id": "g-97ecabb97f76",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/cell_address": [
+   {
+    "phrase": "get abuse contact for an ip address",
+    "id": "g-1a29a7ec0850",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datetime/now": [
+   {
+    "phrase": "get average for time in excel 2007",
+    "id": "g-4e433236e43c",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/row_number": [
+   {
+    "phrase": "get column by number in pandas",
+    "id": "g-863136616862",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/get_parent": [
+   {
+    "phrase": "get file path ends with folder",
+    "id": "g-3d40f1d841a3",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.json/get_node_array": [
+   {
+    "phrase": "get random set of rows from 2d array",
+    "id": "g-818c5ded0b4f",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "get unique values from array",
+    "id": "g-5ed758381a0c",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read csv into record array",
+    "id": "g-319aa5a6b30c",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read csv into record array in numpy",
+    "id": "g-7994f1d80823",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read node orchestrator object from a stringified file",
+    "id": "g-59b67a2ff6ba",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.word/get_page_count": [
+   {
+    "phrase": "get rid of corrections in word document",
+    "id": "g-8ed3563d05f0",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/get_from_command_center": [
+   {
+    "phrase": "get the absolute path to a file",
+    "id": "g-36fcff0eecd7",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_range": [
+   {
+    "phrase": "get the size of a range in excel",
+    "id": "g-31b05fdecbc5",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/page_info": [
+   {
+    "phrase": "get the url",
+    "id": "g-0842d7e96599",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.xml/save_file": [
+   {
+    "phrase": "i save the file",
+    "id": "g-fd6d9b14f66f",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "openpyxl hangs on save of large file",
+    "id": "g-621cf2a922eb",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save an audio file",
+    "id": "g-44ae457ff940",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save as the file 'outfile",
+    "id": "g-50d017a0b44b",
+    "src": "odex",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save different file openpyxl",
+    "id": "g-df075e68be2b",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save installed packages to file",
+    "id": "g-52a677c91538",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save it to file",
+    "id": "g-f28c2a98e8b6",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save the output to a file",
+    "id": "g-7273f97f751b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save to a dump file",
+    "id": "g-f554b065c270",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save to an output file",
+    "id": "g-9e723104d257",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 1
+   },
+   {
+    "phrase": "save to file",
+    "id": "g-7d4fb8e6bf0d",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save xlsxwriter file in certain path",
+    "id": "g-7ae4cfecded0",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "specify file in which to save the key",
+    "id": "g-80076b62ca2f",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.word/insert_picture": [
+   {
+    "phrase": "insert a calendar in ms word",
+    "id": "g-4f0f63771e8c",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert entailment symbol into word document",
+    "id": "g-61287144ed05",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert pdf image in ms word",
+    "id": "g-b581b082e165",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/insert_rows": [
+   {
+    "phrase": "insert multiple rows with one query",
+    "id": "g-5d6cc727f8f7",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert rows to sql server from microsoft flow",
+    "id": "g-09eb52fb2fdc",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/insert_table_column": [
+   {
+    "phrase": "insert new column in table excel vba",
+    "id": "g-83be386cde23",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "insert to a excel table",
+    "id": "g-8ffc8de14f13",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.database/bulk_insert": [
+   {
+    "phrase": "insert null data into mysql database with python",
+    "id": "g-963dace4b20b",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/move": [
+   {
+    "phrase": "interactively move files",
+    "id": "g-926cb06f29ce",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "move files using a regex-like pattern",
+    "id": "g-5b43b14a5519",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "move files using just keyboard in mac finder",
+    "id": "g-6f7e9b5fecf9",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "move their files to it",
+    "id": "g-e4586879d8e5",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.powerpoint/save_as": [
+   {
+    "phrase": "mac office powerpoint save as pdf with hyperlinks",
+    "id": "g-f9921c604b5a",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/merge": [
+   {
+    "phrase": "merge 2 pdfs into a single pdf",
+    "id": "g-373712e1fd1a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "merge pdf files",
+    "id": "g-39ca31096ab8",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/open": [
+   {
+    "phrase": "open a browser window",
+    "id": "g-3a357fddcd9c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "open kubernetes dashboard in a browser",
+    "id": "g-62028388f573",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "open link in browser",
+    "id": "g-223454dcde3a",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "open the saved bookmark in a browser",
+    "id": "g-5b651256efed",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/reply": [
+   {
+    "phrase": "open a reply to the email",
+    "id": "g-6975c5493a6a",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/open": [
+   {
+    "phrase": "open an excel file from sharepoint site",
+    "id": "g-5fc7be587c75",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "pandas read excel cannot open xls file",
+    "id": "g-08029147de27",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.csv/open": [
+   {
+    "phrase": "open csv file via vba performance",
+    "id": "g-57724c911089",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/open_for_automation": [
+   {
+    "phrase": "open image in a browser instead of saving",
+    "id": "g-ec474dc1170c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/read_row": [
+   {
+    "phrase": "pandas read excel",
+    "id": "g-628331edec74",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "pandas read excel typeerror",
+    "id": "g-82d38d8483e0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/delete_column": [
+   {
+    "phrase": "pandas remove column by index",
+    "id": "g-5369a902c9f0",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/print_files": [
+   {
+    "phrase": "print all files together",
+    "id": "g-edd34837d8d1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print excel spreadsheet files automatically",
+    "id": "g-6f7c4751f39f",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print files",
+    "id": "g-88bd2e5ea1e1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print files within the tree hierarchy",
+    "id": "g-32b13e4e5f22",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print hidden files too with colorization on",
+    "id": "g-6b86faff4563",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print messages about the patched files",
+    "id": "g-bc55b6b76af1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print multiple files with a default header",
+    "id": "g-2e6124fa9c9a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print only lines common to both files",
+    "id": "g-29c0077e1af1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 1
+   },
+   {
+    "phrase": "print the absolute paths of the changed files",
+    "id": "g-b773b41d1cf0",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "print the files with highlighted matches",
+    "id": "g-718ce8fd9484",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/get_sheet_names": [
+   {
+    "phrase": "python openpyxl get sheet names",
+    "id": "g-06da3f1703ec",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/read_formula": [
+   {
+    "phrase": "python reads only the formula from excel cell",
+    "id": "g-ea8f0b2decab",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read cell type",
+    "id": "g-de69676f6ffc",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read text in excell cell",
+    "id": "g-d6c0a2ac7b1b",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/read_variables": [
+   {
+    "phrase": "read a key from a specific configuration file",
+    "id": "g-1faaf304f6df",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.json/read_file": [
+   {
+    "phrase": "read an erroneous file",
+    "id": "g-46d2fa1381ad",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read from a given dump file",
+    "id": "g-82fe7d5e5355",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/get": [
+   {
+    "phrase": "read email",
+    "id": "g-db9225c994cf",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read email subject chemistry",
+    "id": "g-366fd6963b0d",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read me the last email from stefan",
+    "id": "g-86b2e190e71b",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read the last email for me",
+    "id": "g-20112041a0c9",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "read unchecked email",
+    "id": "g-4a96a5465c96",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/read_text_ocr": [
+   {
+    "phrase": "read pdf with google ocr text in uipath",
+    "id": "g-4fe7cf20b81b",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.word/read_tables": [
+   {
+    "phrase": "read tables via defined names in xls file",
+    "id": "g-db3b64e732a9",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/get_name": [
+   {
+    "phrase": "reading a file without newlines",
+    "id": "g-4d6a90e449cf",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.pdf/fill_form": [
+   {
+    "phrase": "remind me to fill college's application form",
+    "id": "g-c9a5d3e4e583",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.string/remove_characters": [
+   {
+    "phrase": "remove characters over that limit excel 2007",
+    "id": "g-14e19c4dde81",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "remove illegal characters while saving workbook excel vba",
+    "id": "g-cc2173bff186",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/delete_table_column": [
+   {
+    "phrase": "remove one column for a numpy array",
+    "id": "g-4a400670ade2",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/rename": [
+   {
+    "phrase": "rename a file without repeating the path",
+    "id": "g-20bb22efa85c",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "rename the file to the new encoding",
+    "id": "g-14b559916402",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/rename_sheet": [
+   {
+    "phrase": "rename worksheet event in excel",
+    "id": "g-a6bd17ef71d5",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/row_count": [
+   {
+    "phrase": "row count on the filtered data",
+    "id": "g-4aa540c70ded",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.browser/run_javascript": [
+   {
+    "phrase": "run a javascript file",
+    "id": "g-8b6c9c3c53d9",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "run a javascript or typescript file",
+    "id": "g-8ea1083be53e",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.email/save_email_as_eml": [
+   {
+    "phrase": "save email for later",
+    "id": "g-041105bbcacf",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save that email as a new contact",
+    "id": "g-1ac73eb3af6a",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save the email to my contact",
+    "id": "g-7adbbdac82fd",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "save this email in contact",
+    "id": "g-4608f8f2dc41",
+    "src": "massive_en",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.datatable/write_to_file": [
+   {
+    "phrase": "save line in file to list",
+    "id": "g-9e72fa03ea9c",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write a list of tuples to a file",
+    "id": "g-4003f16d3353",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write line to file",
+    "id": "g-def25c731679",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/save": [
+   {
+    "phrase": "save list of dataframes to multisheet excel spreadsheet",
+    "id": "g-bce4058168a9",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.json/write_file": [
+   {
+    "phrase": "save write the file",
+    "id": "g-18c2fa7f6c91",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write active window to json file",
+    "id": "g-6a139f039160",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.rest/request": [
+   {
+    "phrase": "send an http request",
+    "id": "g-e933bd1648a8",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/sort_range": [
+   {
+    "phrase": "sort highest match in excel",
+    "id": "g-ec016bddecc7",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "vba excel sort range by specific column",
+    "id": "g-e4de6708afc0",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "vbnet excel sort - null reference exception",
+    "id": "g-6938964e5285",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/unzip": [
+   {
+    "phrase": "unzip a zip file without unzipping its contents",
+    "id": "g-5b6a5faf795d",
+    "src": "hftb_superuser",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.database/execute": [
+   {
+    "phrase": "update the database after enabling modules",
+    "id": "g-0f22869f2e4c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "update the local package database",
+    "id": "g-544d1977b28f",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "update the package database",
+    "id": "g-3761869de9f2",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "update the vulnerability database",
+    "id": "g-810555c4d83c",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.rest/upload_file": [
+   {
+    "phrase": "upload a file with password",
+    "id": "g-403e8bc0b7e1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.excel/delete_cells": [
+   {
+    "phrase": "user deletes cells",
+    "id": "g-9dfe60ed6125",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.file/write_text": [
+   {
+    "phrase": "write a commit-graph file containing all reachable commits",
+    "id": "g-965a669d1ba3",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write a file to the flash",
+    "id": "g-0fc2cd1b30fb",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write a multidimensional array to a text file",
+    "id": "g-75da7ca9f651",
+    "src": "conala",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write an attribute for a given file",
+    "id": "g-592ca3318a39",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write branch frequencies to the output file",
+    "id": "g-465cfa2f4e01",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write it to a file",
+    "id": "g-14d76f8dbc3a",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 2
+   },
+   {
+    "phrase": "write it to the specified file",
+    "id": "g-31c407cd8dfb",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write output to another file",
+    "id": "g-e62ba2e59bfc",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write output to file",
+    "id": "g-a638d1d6f037",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write text into the file",
+    "id": "g-8daffe4cc274",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write the output binary to a given file",
+    "id": "g-394c8be2fc08",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write the output to another file",
+    "id": "g-5c1fc355e25b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write the pid to a file",
+    "id": "g-550da8fb2ab7",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write the pid to the specified file",
+    "id": "g-fa672c64ee64",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write the result to a file",
+    "id": "g-f22f1efcf8f1",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 1
+   },
+   {
+    "phrase": "write to a file",
+    "id": "g-9dec5b569249",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   },
+   {
+    "phrase": "write to file instead of terminal",
+    "id": "g-a85a61d0c33b",
+    "src": "tldr_pages",
+    "license_sa": false,
+    "via": "bm25",
+    "also": 0
+   }
+  ],
+  "ooa.csv/write": [
+   {
+    "phrase": "write into csv",
+    "id": "g-5e2cfb405b79",
+    "src": "stackexchange_api",
+    "license_sa": true,
+    "via": "bm25",
+    "also": 0
+   }
+  ]
+ },
+ "under_10": [
+  "ooa.browser/call_javascript_function",
+  "ooa.browser/download_url",
+  "ooa.browser/find_broken_links",
+  "ooa.browser/get_attribute",
+  "ooa.browser/open",
+  "ooa.browser/open_for_automation",
+  "ooa.browser/page_info",
+  "ooa.browser/run_javascript",
+  "ooa.csv/open",
+  "ooa.csv/write",
+  "ooa.database/bulk_insert",
+  "ooa.database/execute",
+  "ooa.database/export_to_file",
+  "ooa.datatable/add_column_from_list",
+  "ooa.datatable/add_row",
+  "ooa.datatable/change_column_type",
+  "ooa.datatable/delete_column",
+  "ooa.datatable/find",
+  "ooa.datatable/insert_column",
+  "ooa.datatable/row_count",
+  "ooa.datatable/sum_column",
+  "ooa.datatable/to_csv_text",
+  "ooa.datatable/to_html",
+  "ooa.datatable/write_to_file",
+  "ooa.datetime/add",
+  "ooa.datetime/add_working_days",
+  "ooa.datetime/now",
+  "ooa.email/forward",
+  "ooa.email/get",
+  "ooa.email/list",
+  "ooa.email/reply",
+  "ooa.email/save_email_as_eml",
+  "ooa.email/send",
+  "ooa.excel/append_workbook",
+  "ooa.excel/cell_address",
+  "ooa.excel/clear_filter",
+  "ooa.excel/copy_range",
+  "ooa.excel/copy_sheet",
+  "ooa.excel/delete_cells",
+  "ooa.excel/delete_columns",
+  "ooa.excel/delete_rows",
+  "ooa.excel/delete_sheet",
+  "ooa.excel/delete_table_column",
+  "ooa.excel/fill_range",
+  "ooa.excel/filter",
+  "ooa.excel/find_next_empty_cell",
+  "ooa.excel/get_all_cells",
+  "ooa.excel/get_cell",
+  "ooa.excel/get_range",
+  "ooa.excel/get_sheet_names",
+  "ooa.excel/get_table_range",
+  "ooa.excel/insert_columns",
+  "ooa.excel/insert_rows",
+  "ooa.excel/insert_table_column",
+  "ooa.excel/open",
+  "ooa.excel/read_formula",
+  "ooa.excel/read_row",
+  "ooa.excel/remove_blank_rows",
+  "ooa.excel/remove_duplicates",
+  "ooa.excel/rename_sheet",
+  "ooa.excel/row_count",
+  "ooa.excel/row_number",
+  "ooa.excel/save",
+  "ooa.excel/save_as",
+  "ooa.excel/sort_range",
+  "ooa.excel/write_table",
+  "ooa.file/copy",
+  "ooa.file/create",
+  "ooa.file/create_symbolic_link",
+  "ooa.file/create_temp_file",
+  "ooa.file/delete",
+  "ooa.file/get_from_command_center",
+  "ooa.file/get_name",
+  "ooa.file/get_parent",
+  "ooa.file/move",
+  "ooa.file/read_variables",
+  "ooa.file/rename",
+  "ooa.file/unzip",
+  "ooa.file_transfer/delete_files",
+  "ooa.file_transfer/delete_folder",
+  "ooa.file_transfer/download_files",
+  "ooa.file_transfer/upload_files",
+  "ooa.folder/create",
+  "ooa.json/get_node_array",
+  "ooa.json/read_file",
+  "ooa.json/stringify",
+  "ooa.json/write_file",
+  "ooa.list/add_item",
+  "ooa.list/remove_duplicates",
+  "ooa.pdf/extract_images",
+  "ooa.pdf/extract_tables",
+  "ooa.pdf/extract_text",
+  "ooa.pdf/fill_form",
+  "ooa.pdf/merge",
+  "ooa.pdf/read_text_ocr",
+  "ooa.pdf/to_images",
+  "ooa.powerpoint/save_as",
+  "ooa.rest/request",
+  "ooa.rest/upload_file",
+  "ooa.string/compare",
+  "ooa.string/count_occurrences",
+  "ooa.string/count_words",
+  "ooa.string/find",
+  "ooa.string/find_all",
+  "ooa.string/remove_characters",
+  "ooa.string/remove_part",
+  "ooa.word/extract_text",
+  "ooa.word/get_page_count",
+  "ooa.word/insert_picture",
+  "ooa.word/read_tables",
+  "ooa.xml/to_dictionary"
+ ],
+ "stats": {
+  "actions": 118,
+  "phrases": 362,
+  "dropped_shared": 0,
+  "actions_with_10": 7
+ }
+}

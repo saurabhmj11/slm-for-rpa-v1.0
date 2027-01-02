@@ -1,0 +1,449 @@
+# Golden dataset sources (notes/GOLDEN_DATA_DESIGN.md, sections 1 and 5).
+#
+# Human-written data only. Every source names its upstream URL, a pinned revision, its license, whether it is
+# share-alike (sa: rows go only to train_sa.jsonl / eval rows flagged license_sa) and whether it is eval only
+# (eval_only: never reaches training). `fetch` says how fetch_sources.py downloads it; `reader` says how
+# filter_human.py parses it; `filters` are the per-source human-origin rules of design section 5; `relevance`
+# says how extract_requests.py keeps office-automation rows ("all" keeps every row, "keywords" needs an office
+# noun and an action verb). `sample` maps the vetted local samples (used by --offline) to their upstream paths.
+#
+# Raw downloads never go into the repository: fetch_sources.py writes to --out (default outside the repo).
+
+# The vetted local samples (--offline and download fallback); $OOA_GOLDEN_SAMPLES overrides it.
+samples_dir: ""   # a local folder of downloaded samples: set it, or pass --samples DIR / OOA_GOLDEN_SAMPLES
+
+cutoff_date: "2022-11-30"          # Stack Exchange: created AND last edited before this day (UTC)
+
+sources:
+  stackexchange_api:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: Stack Overflow (API), office-automation tags
+    url: https://stackoverflow.com
+    license: CC BY-SA (per post content_license)
+    sa: true
+    eval_only: false
+    revision: "api-2.3"             # the API has no revision; todate pins creation, filters pin edits
+    copyright: Stack Exchange, Inc. and the post authors
+    fetch:
+      method: se_api
+      site: stackoverflow
+      tagged: ["uipath", "power-automate", "openpyxl", "pdfplumber", "excel;vba"]
+      todate: 1669766400            # 2022-11-30T00:00:00Z
+      pagesize: 100
+      max_pages: 10                 # 5 tags x 10 pages = 50 calls (the keyless API allows 300 a day)
+    reader: se_api
+    filters:
+      se_cutoff: true
+    relevance: keywords
+    group_key: question_id
+    sample:
+      dir: stackexchange_api
+      revision: unknown-sample
+      fields_complete: false        # saved without last_edit_date / owner: edit date cannot be checked
+      files:
+        questions.jsonl: null
+
+  hftb_superuser:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: Super User (HuggingFaceTB stackexchange_2025_md mirror)
+    url: https://huggingface.co/datasets/HuggingFaceTB/stackexchange_2025_md
+    license: CC BY-SA (per post ContentLicense)
+    sa: true
+    eval_only: false
+    revision: fe382c48856f4eae5d8402cd4aa9be55ee1e1ee0
+    copyright: Stack Exchange, Inc. and the post authors
+    fetch:
+      method: hf_rows
+      dataset: HuggingFaceTB/stackexchange_2025_md
+      config: superuser.com
+      split: train
+      limit: 20000                  # Super User questions; the date and relevance filters cut most
+      drop_columns: ["Answers", "Comments", "ThreadText", "Body"]
+    reader: se_dump
+    filters:
+      se_cutoff: true
+      tags_any: ["microsoft-excel", "microsoft-outlook", "microsoft-word", "vba", "csv", "pdf", "automation",
+                 "batch-file", "powershell", "email", "zip", "microsoft-access", "google-spreadsheets",
+                 "libreoffice-calc", "file-management", "rename", "scheduled-tasks", "outlook", "excel"]
+    relevance: keywords
+    group_key: Id
+    sample:
+      dir: hftb_stackexchange_2025_md
+      revision: unknown-sample
+      fields_complete: false        # saved without LastEditDate / owner columns
+      files:
+        questions.jsonl: null
+        questions_automate_titles.jsonl: null
+
+  osworld:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: OSWorld
+    url: https://github.com/xlang-ai/OSWorld
+    license: Apache-2.0
+    sa: false
+    eval_only: true
+    revision: ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42
+    copyright: XLANG Lab, The University of Hong Kong
+    fetch:
+      method: git_sparse
+      repo: https://github.com/xlang-ai/OSWorld
+      patterns: ["evaluation_examples/test_all.json", "evaluation_examples/examples/*/*.json"]
+    reader: osworld
+    filters:
+      osworld_source_drop_prefixes: ["sheetcopilot", "nl2bash", "gaia", "mind2web"]
+      osworld_drop_empty_source: true
+    relevance: keywords
+    group_key: id
+    sample:
+      dir: osworld
+      revision: unknown-sample
+      files:
+        sample_instructions.json: null
+        test_all.json: evaluation_examples/test_all.json
+
+  massive_en:
+    name: MASSIVE en-US (email_* and calendar_* intents)
+    url: https://github.com/alexa/massive
+    license: CC-BY-4.0
+    sa: false
+    eval_only: false                # the test split is eval only (per-row, see filters.massive_eval_splits)
+    revision: 940fd47a81eaa7f2cc7b129674d945d618ac38c2
+    copyright: Amazon.com, Inc. or its affiliates
+    fetch:
+      method: hf_file
+      dataset: mteb/amazon_massive_intent       # en mirror of the official release (same utterances)
+      files:
+        test/en.json.gz: test
+        train/en.json.gz: train
+        validation/en.json.gz: validation
+    reader: massive
+    filters:
+      massive_label_prefixes: ["email_", "calendar_"]
+      massive_eval_splits: ["test", "unknown"]  # rows whose split is unknown are kept out of training
+    relevance: all
+    group_key: split
+    sample:
+      dir: massive_en
+      revision: unknown-sample
+      files:
+        email_rows.json: null       # split not recorded -> "unknown" -> eval only
+        rows_sample.json: null
+
+  spider:
+    name: Spider (question field only)
+    url: https://huggingface.co/datasets/xlangai/spider
+    license: CC-BY-SA-4.0
+    sa: true
+    eval_only: false
+    revision: 0c350918f3f29ec754f1181c65cdce76cd6c133c
+    copyright: Yale LILY Lab and the Spider annotators
+    fetch:
+      method: hf_rows
+      dataset: xlangai/spider
+      config: spider
+      split: train
+      limit: 7000                   # the whole train split (7,000 questions)
+      drop_columns: ["query_toks", "query_toks_no_value", "question_toks"]
+    reader: spider
+    filters: {}
+    relevance: all
+    family_hint: web_rest_db       # a database step; used when no word rule matches
+    group_key: db_id
+    sample:
+      dir: spider
+      revision: unknown-sample
+      files:
+        rows_sample.json: null
+        sample_100.json: null
+
+  bird_mini_dev:
+    name: BIRD Mini-Dev, 2025 archive, SQLite only
+    url: https://huggingface.co/datasets/birdsql/bird_mini_dev
+    license: CC-BY-SA-4.0
+    sa: true
+    eval_only: true
+    revision: 5b256b5a9c17478f06ed6912612e9a14d17065c8
+    copyright: The BIRD team (HKU and Alibaba DAMO)
+    fetch:
+      method: hf_file
+      dataset: birdsql/bird_mini_dev
+      files:
+        archive/bird_mini_dev_2025-07-04/data/mini_dev_sqlite-00000-of-00001.json: dev
+    reader: bird
+    filters:
+      bird_path_must_match: "archive/bird_mini_dev_2025"
+      bird_path_must_contain: "sqlite"
+    relevance: all
+    family_hint: web_rest_db       # a database step; used when no word rule matches
+    group_key: db_id
+    sample:
+      dir: bird_mini_dev
+      revision: unknown-sample
+      files:
+        archive_2025_sqlite.json: archive/bird_mini_dev_2025-07-04/data/mini_dev_sqlite-00000-of-00001.json
+
+  webarena:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: WebArena intents
+    url: https://github.com/web-arena-x/webarena
+    license: Apache-2.0
+    sa: false
+    eval_only: true
+    revision: dce04686a56253aefba7b18a4fa0937cf1dc987b
+    copyright: The WebArena authors (Carnegie Mellon University)
+    fetch:
+      method: http
+      url_template: https://raw.githubusercontent.com/web-arena-x/webarena/{revision}/{path}
+      files:
+        config_files/test.raw.json: test
+    reader: webarena
+    filters:
+      webarena_max_per_template: 2
+    relevance: keywords
+    group_key: intent_template_id
+    sample:
+      dir: webarena
+      revision: unknown-sample
+      files:
+        intents.json: config_files/test.raw.json
+
+  conala:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: CoNaLa curated
+    url: https://huggingface.co/datasets/neulab/conala
+    license: MIT (intents are Stack Overflow titles, CC BY-SA)
+    sa: true
+    eval_only: false
+    revision: fbc749f1c537e5c3834e93b15784302e331debe2
+    copyright: CMU NeuLab and Stack Overflow authors
+    fetch:
+      method: hf_file
+      dataset: neulab/conala
+      files:
+        data/conala-paired-train.json: train
+        data/conala-paired-test.json: test
+    reader: conala
+    filters:
+      conala_curated_only: true     # drops conala-mined and rows without an annotator rewrite
+    relevance: keywords
+    group_key: question_id
+    sample:
+      dir: conala
+      revision: unknown-sample
+      files:
+        conala-paired-train.json: data/conala-paired-train.json
+
+  odex:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: ODEX English
+    url: https://huggingface.co/datasets/neulab/odex
+    license: CC-BY-SA-4.0
+    sa: true
+    eval_only: false
+    revision: c3741a66c486b1a23beefdf6c75b06dba288d4f9
+    copyright: CMU NeuLab and Stack Overflow authors
+    fetch:
+      method: hf_file
+      dataset: neulab/odex
+      files:
+        en_test.jsonl: test
+    reader: odex
+    filters: {}
+    relevance: keywords
+    group_key: task_id
+    sample:
+      dir: odex
+      revision: unknown-sample
+      files:
+        rows_sample.json: en_test.jsonl
+
+  tldr_pages:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: tldr-pages, pinned pre-2023 commit (tag v1.5b, 2021-05-01)
+    url: https://github.com/tldr-pages/tldr
+    license: CC-BY-4.0
+    sa: false
+    eval_only: false
+    revision: 6a058b56fe090debff720d06196c02199ea5644c
+    copyright: tldr-pages contributors
+    fetch:
+      method: git_sparse
+      repo: https://github.com/tldr-pages/tldr
+      patterns: ["pages/common/*.md", "pages/linux/*.md", "pages/windows/*.md", "pages/osx/*.md"]
+    reader: tldr
+    filters:
+      require_pinned_revision: true # rows from any other (or unknown) revision are dropped
+    relevance: keywords
+    group_key: page
+    sample:
+      dir: tldr_pages
+      revision: unknown-sample      # origin commit not recorded -> dropped by require_pinned_revision
+      files:
+        tldr-pages.csv: null
+
+  pnp_powerautomate:
+    name: PnP Power Automate samples
+    url: https://github.com/pnp/powerautomate-samples
+    license: MIT
+    sa: false
+    eval_only: false
+    revision: e5cd64c1e12aa38cf0a8b397b8ef791c572d1f94
+    copyright: Microsoft 365 Community (PnP) and the named sample authors
+    fetch:
+      method: git_sparse
+      repo: https://github.com/pnp/powerautomate-samples
+      patterns: ["samples/*/assets/sample.json", "samples/*/README.md"]
+    reader: pnp
+    filters:
+      created_before: "2022-11-30" # stricter than the design table: samples first published in the AI era are dropped
+    relevance: all
+    group_key: name
+    sample:
+      dir: pnp_powerautomate_samples
+      revision: unknown-sample
+      files:
+        samples.json: null
+        sample.jsonl: null
+
+  logicapps_templates:
+    name: Azure Logic Apps templates (AI and RAG templates dropped)
+    url: https://github.com/Azure/LogicAppsTemplates
+    license: MIT
+    sa: false
+    eval_only: false
+    revision: e6b7d87e120a400b3e321caacf858c08fa4d060f
+    copyright: Microsoft Corporation
+    fetch:
+      method: git_sparse
+      repo: https://github.com/Azure/LogicAppsTemplates
+      patterns: ["*/manifest.json", "*/*/manifest.json"]
+    reader: logicapps_templates
+    filters:
+      logicapps_drop_ai: ["openai", "rag", "vector", "vectorize", "embedding", "ai search", "aisearch", "gpt",
+                          "document intelligence", "docintelligence", "chat with", "chat-with", "agent", "ai-",
+                          "copilot", "llm", "cosmos db for nosql"]
+    relevance: all
+    group_key: path
+    sample:
+      dir: azure_logicapps_templates
+      revision: unknown-sample
+      files:
+        sample.jsonl: null
+
+  mslearn_logicapps:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: Microsoft Learn, Azure Logic Apps articles (no ai-usage tag)
+    url: https://github.com/MicrosoftDocs/azure-docs
+    license: CC-BY-4.0
+    sa: false
+    eval_only: false
+    revision: b14ab79c38d6a923abce3222f3c8a24aa89fd70d
+    copyright: Microsoft Corporation
+    fetch:
+      method: http
+      url_template: https://raw.githubusercontent.com/MicrosoftDocs/azure-docs/{revision}/{path}
+      files:
+        articles/logic-apps/logic-apps-perform-data-operations.md: doc
+        articles/logic-apps/logic-apps-control-flow-loops.md: doc
+        articles/logic-apps/logic-apps-control-flow-conditional-statement.md: doc
+        articles/logic-apps/logic-apps-control-flow-switch-statement.md: doc
+        articles/logic-apps/logic-apps-control-flow-run-steps-group-scopes.md: doc
+        articles/logic-apps/error-exception-handling.md: doc
+        articles/logic-apps/tutorial-process-email-attachments-workflow.md: doc
+        articles/logic-apps/tutorial-process-mailing-list-subscriptions-workflow.md: doc
+        articles/logic-apps/tutorial-build-schedule-recurring-logic-app-workflow.md: doc
+    reader: mslearn
+    filters:
+      mslearn_drop_ai_usage: true
+    relevance: all
+    group_key: path
+    sample:
+      dir: azure_docs_logicapps
+      revision: unknown-sample
+      files:
+        logic-apps-perform-data-operations.md: articles/logic-apps/logic-apps-perform-data-operations.md
+        logic-apps-control-flow-loops.md: articles/logic-apps/logic-apps-control-flow-loops.md
+        tutorial-process-email-attachments-workflow.md: articles/logic-apps/tutorial-process-email-attachments-workflow.md
+        tutorial-process-mailing-list-subscriptions-workflow.md: articles/logic-apps/tutorial-process-mailing-list-subscriptions-workflow.md
+        tutorial-build-schedule-recurring-logic-app-workflow.md: articles/logic-apps/tutorial-build-schedule-recurring-logic-app-workflow.md
+
+  nodered_cookbook:
+    name: Node-RED cookbook
+    url: https://github.com/node-red/cookbook.nodered.org
+    license: Apache-2.0
+    sa: false
+    eval_only: false
+    revision: fb7093115e01b16a52b84af4acd043c49162d672
+    copyright: OpenJS Foundation and Node-RED contributors
+    fetch:
+      method: git_sparse
+      repo: https://github.com/node-red/cookbook.nodered.org
+      patterns: ["basic/*.md", "http/*.md", "mqtt/*.md"]
+    reader: nodered
+    filters: {}
+    relevance: all
+    group_key: path
+    sample:
+      dir: nodered_cookbook
+      revision: unknown-sample
+      files:
+        sample.jsonl: null
+
+  api_bank:
+    auto_gold: false              # its rows are questions / CLI flags / doc headings: a person builds the flow (audit 21 Dec)
+    name: API-Bank, test-data only
+    url: https://huggingface.co/datasets/liminghao1630/API-Bank
+    license: MIT
+    sa: false
+    eval_only: true
+    revision: 12e8158b7628c168f07e8f31fbbe3445e99f44cf
+    copyright: The API-Bank authors (Alibaba DAMO Academy)
+    fetch:
+      method: hf_file
+      dataset: liminghao1630/API-Bank
+      files:
+        test-data/level-1-api.json: test
+        test-data/level-2-api.json: test
+    reader: api_bank
+    filters:
+      api_bank_path_prefix: "test-data/"
+    relevance: keywords
+    group_key: file
+    sample:
+      dir: api_bank
+      revision: unknown-sample
+      files:
+        level-1-api.json: test-data/level-1-api.json
+
+  wikisql:
+    separate: true                # fetched only by name: export_more.py makes its own file from it
+    name: WikiSQL, train split (crowd workers' questions)
+    url: https://github.com/salesforce/WikiSQL
+    license: BSD-3-Clause
+    sa: false
+    eval_only: false              # only the train split is read; dev and test stay for evaluation
+    revision: cffb423077756d04c1bac5bcd45167c86903fbcb
+    copyright: Copyright (c) 2017, Salesforce Research
+    fetch:
+      method: http
+      url_template: https://raw.githubusercontent.com/salesforce/WikiSQL/{revision}/{path}
+      files:
+        data.tar.bz2: data
+    reader: wikisql
+    filters: {}                   # checked row by row in wikisql.py
+    relevance: all
+    family_hint: web_rest_db
+    group_key: table_id
+
+# Never fetched or read (design section 1). fetch_sources.py and filter_human.py refuse these names.
+excluded:
+  mind2web: AI-made or not human-origin
+  sheetcopilot: AI-made or not human-origin
+  nl2bash: AI-made or not human-origin
+  nl2sh_alfa: AI-made or not human-origin
+  toolbench: AI-made or not human-origin
+  zie619_n8n_workflows: GPL / AI-made
+  spreadsheetbench: AI-made or not human-origin
+  assistantbench: AI-made or not human-origin
+  common_pile: no date field, AI-era posts cannot be removed
+  workarena: templated wording

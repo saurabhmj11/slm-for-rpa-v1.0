@@ -1,0 +1,42 @@
+{
+ "step": 20000,
+ "requests": 150,
+ "configs": {
+  "whole": {
+   "right": 2,
+   "verified": 149,
+   "by_set": "composed: 2/150 right (149 verified, 53% of needed actions)",
+   "answered_in_jobs": 0,
+   "cut": 0,
+   "loop": 34
+  },
+  "split": {
+   "right": 19,
+   "verified": 149,
+   "by_set": "composed: 19/150 right (149 verified, 68% of needed actions)",
+   "answered_in_jobs": 149,
+   "cut": 0,
+   "loop": 3
+  }
+ },
+ "gained": [
+  "composed:8",
+  "composed:13",
+  "composed:14",
+  "composed:20",
+  "composed:33",
+  "composed:49",
+  "composed:50",
+  "composed:53",
+  "composed:77",
+  "composed:87",
+  "composed:91",
+  "composed:101",
+  "composed:103",
+  "composed:111",
+  "composed:112",
+  "composed:116",
+  "composed:144"
+ ],
+ "lost": []
+}

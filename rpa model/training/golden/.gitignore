@@ -1,0 +1,6 @@
+# golden ingest outputs never go in the repo (raw downloads, clean rows, requests)
+raw/
+clean/
+review_queue/
+*.jsonl
+*.report.json
