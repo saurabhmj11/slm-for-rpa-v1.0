@@ -425,6 +425,39 @@ def round4_decision(new_nums, ref_nums, paired=None, least=R4_MIN_289):
     return out
 
 
+R4_BEGINNER_SET = "beginner"       # the 289 set's everyday-wording requests (eval/beginner_requests.jsonl)
+R4_BEGINNER_SLACK = 0.0            # the new model's mean of them may not fall below the reference's by more than this
+
+
+def beginner_mean(runs, set_name=R4_BEGINNER_SET):
+    """Mean over the runs of the requests of one set answered right (per-request answer dicts, s289.json), or None
+    when no run holds that set."""
+    counts = []
+    for r in runs or ():
+        rows = [v for v in r.values() if isinstance(v, dict) and v.get("set") == set_name]
+        if rows:
+            counts.append(sum(1 for v in rows if v.get("right")))
+    return round(sum(counts) / len(counts), 2) if counts else None
+
+
+def beginner_rule(dec, new_runs, ref_runs, slack=R4_BEGINNER_SLACK):
+    """The round-4 RFT / RPO install rule's short-request guard: the beginner set (short everyday wording) may not
+    drop against the reference. 4one gained 17.5 long requests but lost 3.5 of these (56.5 -> 53.0), dropping the
+    one action a short request needs; a model that trades them away is no install candidate. Missing answers: the
+    rule cannot be read, so it does not pass. -> dec with beginner_* keys, install and why updated."""
+    dec = dict(dec or {})
+    new_b, ref_b = beginner_mean(new_runs), beginner_mean(ref_runs)
+    ok = new_b is not None and ref_b is not None and new_b >= ref_b - slack
+    dec.update(beginner_mean=new_b, ref_beginner_mean=ref_b, beginner_ok=ok)
+    if not ok:
+        dec["install"] = False
+        why = (f"beginner set {new_b} below the reference's {ref_b}" if new_b is not None and ref_b is not None
+               else "beginner set answers missing")
+        prev = dec.get("why")
+        dec["why"] = why if not prev or prev == "289 and composed pass" else f"{prev}; {why}"
+    return dec
+
+
 def load_paired_delta():
     """round3_gate.paired_delta from the gate file beside this runner (the kit's own), or None when that file has no
     such function or cannot be loaded (an older kit: the decision then reads the mean composed numbers)."""
@@ -2834,7 +2867,8 @@ class Run:
                 paired = fn(new_a, ref_a, "composed", "recall")
             except Exception as e:                    # noqa: BLE001 (no paired result: the rule does not pass)
                 log(f"(the paired composed delta failed: {e}; without it the rule does not pass)")
-        return round4_decision([read_json(self.at(n)) for n in new], [read_json(self.at(n)) for n in ref], paired)
+        dec = round4_decision([read_json(self.at(n)) for n in new], [read_json(self.at(n)) for n in ref], paired)
+        return beginner_rule(dec, new_a, ref_a)
 
     def two_seeds(self, name, pack, d):
         """The suite on pack, seed 1 (every set) and seed 2 (SEED2_SETS), the self-check off as round 4 scores."""
@@ -2850,7 +2884,7 @@ class Run:
         chains data -> the 4one model answers about 3,000 composed requests job by job (each job given its own earlier
         answers' variables), k = 8 at T 0.7, kept when the checker passes and in-order exact -> recipe 5rft from 4one
         -> the suite (2 seeds, self-check off) -> the rule against 4one (289 mean >= 108, paired composed recall CI
-        lower bound > 0) -> RPO (beta 0.1, NLL 0.2, 600 steps, dpo_pc) on the kept-or-gold vs own-failure pairs, from
+        lower bound > 0, the beginner set's mean not lower: beginner_rule) -> RPO (beta 0.1, NLL 0.2, 600 steps, dpo_pc) on the kept-or-gold vs own-failure pairs, from
         the RFT model -> the same rule against the RFT model -> report. Every step is kept (data.json, sampled.json,
         train_stage's trained.json, the suites tied to their packs, rpo.json, the stamp), so a run stopped for the
         budget continues and a finished one does nothing again; a new 4one (round 4's stamp id) starts it over.
@@ -2938,7 +2972,7 @@ class Run:
                           "model's round-4 runs are the paired reference")
                 n = self.two_seeds("round4rft", t["pack"], R / "train")
                 self.step(f"round 4 RFT 5/6 the rule against 4one: 289 mean of 2 runs >= {R4_MIN_289}, paired "
-                          "composed recall CI lower bound above 0")
+                          "composed recall CI lower bound above 0, beginner set not lower")
                 dec_rft = self.paired_decision(n, ref, "round4rft")
                 rep["rft"] = dict(dec_rft, pack=t["pack"], model=t.get("model"), numbers=n,
                                   new=[read_json(self.at(x)) for x in n])

@@ -1587,10 +1587,16 @@ def test_round4_decision_rules():
 
 # ------------------------------------------------------------------------------------------------- --round4-rft
 # per-request composed recall: 4one 0.7 (round 4: the installed model 0.5), the RFT model 0.85, the RPO model 0.95
-def _rft_answers(rft=0.85, rpo=0.95):
+def _beginner(right):
+    """10 beginner-set answers, `right` of them right (the RFT rule's short-request guard reads them)."""
+    return {f"b{i}": {"set": "beginner", "recall": 1.0 if i < right else 0.0, "right": i < right} for i in range(10)}
+
+
+def _rft_answers(rft=0.85, rpo=0.95, beginner=None):
     one = {"round4/train/suite": 0.7, "round4/ref/": 0.5, "round4rft/train/": rft, "round4rft/rpo/": rpo}
-    return {k: {f"c{i}": {"set": "composed", "recall": v, "right": v > 0.8} for i in range(20)}
-            for k, v in one.items()}
+    beg = dict({k: 8 for k in one}, **(beginner or {}))
+    return {k: dict({f"c{i}": {"set": "composed", "recall": v, "right": v > 0.8} for i in range(20)},
+                    **_beginner(beg[k])) for k, v in one.items()}
 
 
 R4RFT_NUMS = {"round4/train/suite": {"s289": 110, "composed_split": 25}, "round4/ref/": {"s289": 102,
@@ -1688,7 +1694,8 @@ def test_round4_rft_when_4one_failed_round4_is_judged_against_the_installed_mode
         t = tempfile.mkdtemp()
         try:
             ans = _rft_answers(rft=0.85, rpo=rpo)
-            ans["round4/ref/"] = {f"c{i}": {"set": "composed", "recall": 0.9, "right": True} for i in range(20)}
+            ans["round4/ref/"] = dict({f"c{i}": {"set": "composed", "recall": 0.9, "right": True} for i in range(20)},
+                                      **_beginner(8))
             root, kit = _round4_done(t, ans)
             assert not R.read_json(root / "rpa model" / "local_run" / "round3" / "round4" / "report.json")["install"]
             fake = _rft_fake(ans)
@@ -2057,3 +2064,31 @@ def test_code_check_id_covers_every_file_an_answer_depends_on():
         before = R.serving_code_id(t)
         (Path(t) / "assistant/model_backend.py").write_text("y", encoding="utf-8")
         assert R.serving_code_id(t) != before
+
+
+
+def test_beginner_rule_blocks_a_model_that_drops_short_requests():
+    """The RFT / RPO install rule's guard: the beginner set's mean may not fall below the reference's."""
+    passed = {"install": True, "why": "289 and composed pass"}
+    ok = R.beginner_rule(passed, [_beginner(8), _beginner(7)], [_beginner(7), _beginner(8)])
+    assert ok["install"] and ok["beginner_ok"] and ok["beginner_mean"] == ok["ref_beginner_mean"] == 7.5
+    drop = R.beginner_rule(passed, [_beginner(6), _beginner(7)], [_beginner(8), _beginner(8)])
+    assert not drop["install"] and not drop["beginner_ok"] and drop["why"] == "beginner set 6.5 below the reference's 8.0"
+    gone = R.beginner_rule(passed, [{"c0": {"set": "composed", "right": True}}], [_beginner(8)])
+    assert not gone["install"] and gone["why"] == "beginner set answers missing"
+    failed = R.beginner_rule({"install": False, "why": "289 mean 100 below 108"}, [_beginner(5)], [_beginner(8)])
+    assert failed["why"] == "289 mean 100 below 108; beginner set 5.0 below the reference's 8.0"
+
+
+def test_round4_rft_better_on_long_requests_but_worse_on_beginner_is_no_install_and_runs_no_rpo():
+    with tempfile.TemporaryDirectory() as t:
+        ans = _rft_answers(beginner={"round4rft/train/": 6})        # RFT: composed up, beginner 6 of 10 (4one 8)
+        root, kit = _round4_done(t, ans)
+        fake = _rft_fake(ans)
+        rc, out = run(root, kit, fake, "--round4-rft")
+        assert rc == 0, out[-3000:]
+        rep = _rft_report(t)
+        assert not rep["rft"]["install"] and not rep["rft"]["beginner_ok"]
+        assert rep["rft"]["beginner_mean"] == 6.0 and rep["rft"]["ref_beginner_mean"] == 8.0
+        assert "beginner set 6.0 below" in rep["why"] and rep["pick"] == "4one" and not rep.get("rpo")
+        assert not any("dpo_pc.py" in " ".join(c) for c in fake.calls)
